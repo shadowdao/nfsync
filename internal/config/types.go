@@ -250,7 +250,7 @@ type Manifest struct {
 
 // Filter is the filter stanza: policies and the lists they reference.
 type Filter struct {
-	Policies []Policy          `json:"policies"`
+	Policies []Policy           `json:"policies"`
 	Lists    map[string]ListRef `json:"lists"`
 }
 
