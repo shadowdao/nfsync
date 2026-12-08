@@ -339,26 +339,38 @@ func TestDatapathNeverOpensDuringUpdates(t *testing.T) {
 	const budget = 15 * time.Second
 	const minUpdates, maxUpdates = 4, 400
 
-	// Alternating two disjoint lists rewrites (nearly) every element, which
-	// by default is a full replace (most elements changed); the element
-	// subtest turns that fallback off to exercise the element path.
+	// Alternating two disjoint lists rewrites (nearly) every element; by
+	// default that is still an element update.
 	def := tp.applier(t, nftables.Options{})
 	mustApply(t, def, rs1)
 	mustApply(t, def, rs2)
-	if st := def.LastApplyStats(); st.Mode != nftables.ModeFull || !strings.HasPrefix(st.Reason, "most elements changed") {
-		t.Fatalf("default applier alternating the lists: mode %q (%s), want full", st.Mode, st.Reason)
+	if st := def.LastApplyStats(); st.Mode != nftables.ModeElements {
+		t.Fatalf("default applier alternating the lists: mode %q (%s), want elements", st.Mode, st.Reason)
 	}
-	elem := tp.applier(t, nftables.Options{ElementSyncMaxChangePercent: 100})
+	elem := tp.applier(t, nftables.Options{})
 	full := tp.applier(t, nftables.Options{DisableElementSync: true})
 	mustApply(t, elem, rs0) // validates once; Apply is used below
 
+	// Set rebuilds: list 2's deny set has a different size, so every
+	// update has to rebuild that set (staging name, then final name; see
+	// internal/apply/nftables/replace.go), which is the path that used to
+	// create a set and reference it in one transaction.
+	rs2Resized := dpRuleset(l2)
+	for i := range rs2Resized.Sets {
+		if rs2Resized.Sets[i].Name == "list_dp_deny_v4" {
+			rs2Resized.Sets[i].Size *= 2
+		}
+	}
 	for _, tc := range []struct {
-		name string
-		a    *nftables.Applier
-		mode string
+		name  string
+		a     *nftables.Applier
+		mode  string
+		other *ir.Ruleset // alternates with rs1
+		txs   int         // kernel transactions per update, 0: don't check
 	}{
-		{"element updates", elem, nftables.ModeElements},
-		{"full replaces", full, nftables.ModeFull},
+		{"element updates", elem, nftables.ModeElements, rs2, 1},
+		{"full replaces", full, nftables.ModeFull, rs2, 1},
+		{"full replaces rebuilding the set", full, nftables.ModeFull, rs2Resized, 4},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// C not denied yet: establish the flows (echoed by the listener).
@@ -406,7 +418,7 @@ func TestDatapathNeverOpensDuringUpdates(t *testing.T) {
 			overlapD, overlapE := 0, 0
 			start := time.Now()
 			for i := 0; i < maxUpdates && (i < minUpdates || time.Since(start) < budget); i++ {
-				rs := rs2
+				rs := tc.other
 				if i%2 == 1 {
 					rs = rs1
 				}
@@ -420,9 +432,9 @@ func TestDatapathNeverOpensDuringUpdates(t *testing.T) {
 					t.Fatalf("update %d: %v", i, err)
 				}
 				st := tc.a.LastApplyStats()
-				if st.Mode != tc.mode || st.ElementsWritten < n {
+				if st.Mode != tc.mode || st.ElementsWritten < n || (tc.txs > 0 && st.Transactions != tc.txs) {
 					p.close(t)
-					t.Fatalf("update %d: stats %+v, want mode %q writing >= %d elements", i, st, tc.mode, n)
+					t.Fatalf("update %d: stats %+v, want mode %q writing >= %d elements in %d transactions", i, st, tc.mode, n, tc.txs)
 				}
 				durs = append(durs, st.Duration)
 				reads = append(reads, st.ReadDuration)

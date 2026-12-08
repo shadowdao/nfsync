@@ -135,16 +135,17 @@ func TestElementSyncFallsBackWhenMostElementsChange(t *testing.T) {
 		reason string
 	}{
 		// list_bad_v4 holds 3000 of 5001 elements: rewriting it is 59.99%.
-		{name: "60% default", next: big(a2, b), mode: ModeFull, reason: "most elements changed (59%: the changed sets hold 3000 of 5001 elements; threshold 50%)"},
+		{name: "60% threshold 50", pct: 50, next: big(a2, b), mode: ModeFull, reason: "most elements changed (59%: the changed sets hold 3000 of 5001 elements; threshold 50%)"},
 		{name: "60% threshold 70", pct: 70, next: big(a2, b), mode: ModeElements},
 		{name: "60% threshold 100", pct: 100, next: big(a2, b), mode: ModeElements},
 		// safe_ssh_v4 holds 2000 of 5001: 39.99%.
-		{name: "40% default", next: big(a1, manyV4([4]byte{12, 0, 0, 0}, 2000)), mode: ModeElements},
+		{name: "60% default (off)", next: big(a2, b), mode: ModeElements},
+		{name: "40% threshold 50", pct: 50, next: big(a1, manyV4([4]byte{12, 0, 0, 0}, 2000)), mode: ModeElements},
 		{name: "40% threshold 39", pct: 39, next: big(a1, manyV4([4]byte{12, 0, 0, 0}, 2000)), mode: ModeFull, reason: "most elements changed (39%"},
 		// One element changed in the big set: still the whole set (60%).
-		{name: "one element", next: big(append(slices.Clone(a1[1:]), netip.MustParsePrefix("100.66.0.1/32")), b), mode: ModeFull, reason: "most elements changed (59%"},
+		{name: "one element", pct: 50, next: big(append(slices.Clone(a1[1:]), netip.MustParsePrefix("100.66.0.1/32")), b), mode: ModeFull, reason: "most elements changed (59%"},
 		// At or below the floor: never.
-		{name: "small ruleset", next: func() *ir.Ruleset {
+		{name: "small ruleset", pct: 50, next: func() *ir.Ruleset {
 			rs := sampleRuleset()
 			rs.Sets[2].Elements = pfx("198.51.100.0/24")
 			return rs
@@ -358,7 +359,9 @@ func TestApplyWithoutKernelTimeoutSupport(t *testing.T) {
 	if err := a2.Apply(ctx, rs); !errors.Is(err, unix.ENOMEM) {
 		t.Fatalf("err %v", err)
 	}
-	if n := slices.Index(k2.calls, "add chain nfsync prerouting base=true"); n < 0 || strings.Count(strings.Join(k2.calls, "\n"), "add chain nfsync prerouting") != 1 {
+	// One attempt: the first transaction (creating the sets) fails, and
+	// nothing is retried.
+	if n := strings.Count(strings.Join(k2.calls, "\n"), "add set nfsync list_bad_v4 "); n != 1 {
 		t.Fatalf("calls %q", k2.calls)
 	}
 }
@@ -379,7 +382,7 @@ func TestExpiredElementsNotWritten(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := cur.Sets[2].Elements; !reflect.DeepEqual(got, pfx("0.0.0.0/8", "203.0.113.0/24", "255.255.255.255/32")) {
+	if got := setByName(t, cur, "list_bad_v4").Elements; !reflect.DeepEqual(got, pfx("0.0.0.0/8", "203.0.113.0/24", "255.255.255.255/32")) {
 		t.Fatalf("elements %v", got)
 	}
 
@@ -401,4 +404,15 @@ func TestExpiredElementsNotWritten(t *testing.T) {
 		!reflect.DeepEqual(left, map[netip.Prefix]time.Duration{netip.MustParsePrefix("10.0.2.0/24"): time.Minute}) {
 		t.Fatalf("decoded %v %v", ps, left)
 	}
+}
+
+func setByName(t *testing.T, rs *ir.Ruleset, name string) ir.Set {
+	t.Helper()
+	for _, s := range rs.Sets {
+		if s.Name == name {
+			return s
+		}
+	}
+	t.Fatalf("no set %q", name)
+	return ir.Set{}
 }

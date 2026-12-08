@@ -220,16 +220,13 @@ func TestElementSyncAtomicForReaders(t *testing.T) {
 	const n = 50000
 	l1, l2 := largeV4(n, false), largeV4(n, true)
 	rs1, rs2 := bigRuleset(l1), bigRuleset(l2)
-	// Replacing every element is a full replace by default (most elements
-	// changed); this test is about the element path, so it disables that
-	// fallback.
+	// Replacing every element takes the element path by default (the
+	// "most elements changed" fallback is off).
 	def := newApplier(t, nftables.Options{NetNSFd: ns.fd})
 	mustApply(t, def, rs1)
 	mustApply(t, def, rs2)
-	if st := expectMode(t, def, nftables.ModeFull); !strings.HasPrefix(st.Reason, "most elements changed (") {
-		t.Fatalf("default applier: reason %q", st.Reason)
-	}
-	a := newApplier(t, nftables.Options{NetNSFd: ns.fd, ElementSyncMaxChangePercent: 100})
+	expectMode(t, def, nftables.ModeElements)
+	a := newApplier(t, nftables.Options{NetNSFd: ns.fd})
 	mustApply(t, a, rs1)
 	r := newApplier(t, nftables.Options{NetNSFd: ns.fd})
 
@@ -479,7 +476,7 @@ func TestElementSyncTiming(t *testing.T) {
 	v4b, v6b := largeV4(50000, true), largeV6(10000, true)
 	join := func(a, b []netip.Prefix) []netip.Prefix { return append(slices.Clone(a), b...) }
 	a := newApplier(t, nftables.Options{NetNSFd: ns.fd})
-	e100 := newApplier(t, nftables.Options{NetNSFd: ns.fd, ElementSyncMaxChangePercent: 100})
+	e100 := newApplier(t, nftables.Options{NetNSFd: ns.fd, ElementSyncMaxChangePercent: 100}) // same as the default; separate memory
 	full := newApplier(t, nftables.Options{NetNSFd: ns.fd, DisableElementSync: true})
 
 	type step struct {
@@ -493,15 +490,13 @@ func TestElementSyncTiming(t *testing.T) {
 	const mem, kern = nftables.PlannedMemory, nftables.PlannedKernel
 	steps := []step{
 		{"initial load", a, bigRuleset(join(v4, v6)), nftables.ModeFull, kern, "table does not exist"},
-		// The v4 set holds 50000 of the 60000 elements: rewriting it whole
-		// is more than half the data.
-		{"one v4 prefix removed (default)", a, bigRuleset(join(v4[1:], v6)), nftables.ModeFull, mem, "most elements changed (83%"},
+		{"one v4 prefix removed (default)", a, bigRuleset(join(v4[1:], v6)), nftables.ModeElements, mem, ""},
 		{"one v4 prefix removed (fallback off)", e100, bigRuleset(join(v4[2:], v6)), nftables.ModeElements, kern, ""},
 		{"one v4 prefix removed (fallback off)", e100, bigRuleset(join(v4[3:], v6)), nftables.ModeElements, mem, ""},
 		{"one v4 and one v6 prefix removed (fallback off)", e100, bigRuleset(join(v4[4:], v6[1:])), nftables.ModeElements, mem, ""},
 		{"one v6 prefix removed (default)", a, bigRuleset(join(v4[4:], v6[2:])), nftables.ModeElements, kern, ""},
 		{"one v6 prefix removed (default)", a, bigRuleset(join(v4[4:], v6[3:])), nftables.ModeElements, mem, ""},
-		{"every prefix replaced (default)", a, bigRuleset(join(v4b, v6b)), nftables.ModeFull, mem, "most elements changed (99%"},
+		{"every prefix replaced (default)", a, bigRuleset(join(v4b, v6b)), nftables.ModeElements, mem, ""},
 		{"every prefix replaced (fallback off)", e100, bigRuleset(join(v4, v6)), nftables.ModeElements, kern, ""},
 		{"unchanged", e100, bigRuleset(join(v4, v6)), nftables.ModeNoop, mem, ""},
 		{"full replace: one v4 prefix removed", full, bigRuleset(join(v4[1:], v6)), nftables.ModeFull, "", ""},

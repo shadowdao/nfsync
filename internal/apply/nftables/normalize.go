@@ -22,6 +22,8 @@ import (
 //     related, new, untracked); port ranges are sorted; ICMP types are sorted
 //     by type number.
 //
+// Sets and chains are sorted by name (see sortByName).
+//
 // The marker chain (MetaChain) is never part of the IR.
 func Normalize(rs *ir.Ruleset) *ir.Ruleset {
 	if rs == nil {
@@ -57,7 +59,17 @@ func Normalize(rs *ir.Ruleset) *ir.Ruleset {
 		c.Rules = rules
 		out.Chains = append(out.Chains, c)
 	}
+	sortByName(out)
 	return out
+}
+
+// sortByName puts rs's sets and chains in name order. Their order has no
+// meaning to the kernel (lookups and jumps are by name), and the kernel
+// lists them in creation order, which a full replace does not preserve
+// (sets are created before the rules that use them; see replace.go).
+func sortByName(rs *ir.Ruleset) {
+	slices.SortStableFunc(rs.Sets, func(a, b ir.Set) int { return cmp.Compare(a.Name, b.Name) })
+	slices.SortStableFunc(rs.Chains, func(a, b ir.Chain) int { return cmp.Compare(a.Name, b.Name) })
 }
 
 // normalizeMatch puts m into normal form in place (see Normalize).

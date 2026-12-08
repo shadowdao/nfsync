@@ -45,6 +45,9 @@ type ApplyStats struct {
 	// those sets. (Each prefix is one or two interval elements in the
 	// kernel.)
 	ElementsWritten int
+	// Transactions is the number of kernel transactions the apply took: 1
+	// for the element path; 1-4 for a full replace (see replace.go).
+	Transactions int
 	// Planned says what the path was chosen against: PlannedMemory (the
 	// ruleset this Applier applied last; only the generation marker was
 	// read), PlannedKernel (the table was read back), or "" (element sync
@@ -131,13 +134,17 @@ type memState struct {
 
 func newMemState(rs *ir.Ruleset, gen string) *memState {
 	m := &memState{gen: gen, rs: Normalize(rs), comments: map[string]string{}, timeoutSets: map[string]bool{}}
-	for i, s := range rs.Sets {
+	byName := make(map[string]int, len(m.rs.Sets)) // Normalize sorts sets by name
+	for i, s := range m.rs.Sets {
+		byName[s.Name] = i
+	}
+	for _, s := range rs.Sets {
 		if s.Comment != "" {
 			m.comments[s.Name] = s.Comment
 		}
 		if s.HasTimeouts() {
 			m.timeoutSets[s.Name] = true
-			m.rs.Sets[i].Expires = maps.Clone(s.Expires)
+			m.rs.Sets[byName[s.Name]].Expires = maps.Clone(s.Expires)
 		}
 	}
 	return m
@@ -287,13 +294,21 @@ func (a *Applier) planAgainst(cur *ir.Ruleset, info *kernelInfo, rs *ir.Ruleset,
 			return &elemPlan{full: fmt.Sprintf("set %q: timeout flag differs (kernel %v, desired %v)", s.Name, got, s.HasTimeouts())}
 		}
 	}
+	// want and cur are in name order (Normalize); pl.changed holds indices
+	// into rs.Sets (the order the program's sets are compiled in).
+	index := make(map[string]int, len(rs.Sets))
+	for i, s := range rs.Sets {
+		index[s.Name] = i
+	}
 	pl := &elemPlan{}
-	for i := range want.Sets {
-		if !slices.Equal(cur.Sets[i].Elements, want.Sets[i].Elements) ||
+	for k := range want.Sets {
+		i := index[want.Sets[k].Name]
+		if !slices.Equal(cur.Sets[k].Elements, want.Sets[k].Elements) ||
 			!expiriesEqual(info.expires[rs.Sets[i].Name], rs.Sets[i].Expires, tolerance) {
 			pl.changed = append(pl.changed, i)
 		}
 	}
+	slices.Sort(pl.changed)
 	pl.noop = len(pl.changed) == 0 && info.marker == gen
 	if pct := a.opts.ElementSyncMaxChangePercent; pct < 100 && len(pl.changed) > 0 {
 		total, written := 0, 0
@@ -403,7 +418,7 @@ func (a *Applier) applyElements(ctx context.Context, rs *ir.Ruleset, p *program,
 		if err != nil {
 			return st, false, "element update failed: " + err.Error(), nil
 		}
-		st.Mode = ModeElements
+		st.Mode, st.Transactions = ModeElements, 1
 		st.SetsChanged = len(pl.changed)
 		for _, i := range pl.changed {
 			st.ChangedSets = append(st.ChangedSets, rs.Sets[i].Name)

@@ -307,9 +307,14 @@ func TestDecodeRoundTrip(t *testing.T) {
 			anon[a.set.Name+string(rune(a.set.ID))] = anonContents{interval: a.set.Interval, elems: a.elems}
 		}
 	}
-	norm := Normalize(rs)
-	i := 0
+	norm := Normalize(rs) // chains in name order; p.rules in rs order
+	normChain := map[string]ir.Chain{}
 	for _, ch := range norm.Chains {
+		normChain[ch.Name] = ch
+	}
+	i := 0
+	for _, rch := range rs.Chains {
+		ch := normChain[rch.Name]
 		for _, want := range ch.Rules {
 			rp := p.rules[i]
 			i++
@@ -353,11 +358,22 @@ func TestApplyBatchShape(t *testing.T) {
 	if len(calls) < 2 || calls[0] != "add table 1 nfsync" || slices.Contains(calls, "delete table 1 nfsync") {
 		t.Fatalf("batch must start with add table and never delete it, got %q", calls)
 	}
-	if calls[len(calls)-1] != "flush" || slices.Index(calls, "flush") != len(calls)-1 {
-		t.Fatalf("exactly one flush at the end: %q", calls)
+	// Two transactions: the named sets are created and committed before any
+	// rule that references them is added (see replace.go).
+	if calls[len(calls)-1] != "flush" || strings.Count(strings.Join(calls, "\n"), "\nflush\n") != 1 {
+		t.Fatalf("want exactly two transactions: %q", calls)
+	}
+	first := slices.Index(calls, "flush")
+	for i, c := range calls {
+		if strings.HasPrefix(c, "add rule ") && i < first {
+			t.Fatalf("rule added before the sets were committed: %q", calls)
+		}
+		if strings.HasPrefix(c, "add set ") && !strings.Contains(c, "anon=true") && i > first {
+			t.Fatalf("named set created in the rules' transaction: %q", calls)
+		}
 	}
 	for _, c := range calls[:len(calls)-1] {
-		if !strings.Contains(c, " nfsync") {
+		if c != "flush" && !strings.Contains(c, " nfsync") {
 			t.Errorf("call touches another table: %q", c)
 		}
 	}

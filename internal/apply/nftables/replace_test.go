@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
+
+	"github.com/shadowdao/nfsync/internal/ir"
 )
 
 // A full replace over an existing table never deletes the table or a base
@@ -47,7 +50,7 @@ func TestFullReplaceKeepsBaseChain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if Fingerprint(got) != Fingerprint(rs2) {
+	if Fingerprint(got) != Fingerprint(Normalize(rs2)) {
 		t.Fatalf("kernel after replace differs from desired")
 	}
 
@@ -89,7 +92,81 @@ func TestFullReplaceReadErrorKeepsKernel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if Fingerprint(got) != Fingerprint(rs) {
+	if Fingerprint(got) != Fingerprint(Normalize(rs)) {
 		t.Fatal("kernel changed")
+	}
+}
+
+// A set whose properties change (size here) is rebuilt under a staging name
+// and then under its final name, so that no rule ever looks up a set created
+// in the same transaction; afterwards only the final name remains.
+func TestFullReplaceStagesChangedSet(t *testing.T) {
+	k := newFakeKernel()
+	a := mustNew(t, Options{Dial: k.dial})
+	ctx := context.Background()
+	if err := a.Apply(ctx, sampleRuleset()); err != nil {
+		t.Fatal(err)
+	}
+	k.calls = nil
+	rs := sampleRuleset()
+	rs.Sets[2].Size = 2048
+	rs.Sets[2].Elements = pfx("198.51.100.0/24", "203.0.113.0/24")
+	if err := a.Apply(ctx, rs); err != nil {
+		t.Fatal(err)
+	}
+	st := a.LastApplyStats()
+	if st.Mode != ModeFull || st.Transactions != 4 {
+		t.Fatalf("stats %+v, want a full replace in 4 transactions", st)
+	}
+	joined := strings.Join(k.calls, "\n")
+	for _, want := range []string{"add set nfsync list_bad_v4__stage ", "delete set nfsync list_bad_v4\n", "add set nfsync list_bad_v4 ", "delete set nfsync list_bad_v4__stage"} {
+		if !strings.Contains(joined+"\n", want) {
+			t.Errorf("no %q in %q", want, k.calls)
+		}
+	}
+	if len(k.sameTxLookups) > 0 {
+		t.Fatalf("rules looked up sets created in the same transaction: %q", k.sameTxLookups)
+	}
+	got, err := a.Current(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if Fingerprint(got) != Fingerprint(Normalize(rs)) {
+		t.Fatalf("kernel after replace differs from desired:\n%+v", got)
+	}
+	// And the next apply of the same ruleset is a noop.
+	if err := a.Apply(ctx, rs); err != nil {
+		t.Fatal(err)
+	}
+	if st := a.LastApplyStats(); st.Mode != ModeNoop {
+		t.Fatalf("second apply %+v", st)
+	}
+}
+
+// No apply path, from an empty kernel or over an existing table, adds a
+// rule that looks up a named set created in the same transaction.
+func TestNoSameTransactionSetLookups(t *testing.T) {
+	ctx := context.Background()
+	for _, disable := range []bool{false, true} {
+		k := newFakeKernel()
+		a := mustNew(t, Options{Dial: k.dial, DisableElementSync: disable})
+		steps := []func(*ir.Ruleset){
+			func(*ir.Ruleset) {},
+			func(rs *ir.Ruleset) { rs.Sets[2].Elements = pfx("198.51.100.0/24") },
+			func(rs *ir.Ruleset) {
+				rs.Sets = append(rs.Sets, ir.Set{Name: "list_new_v4", Family: ir.IPv4, Size: 1024, Elements: pfx("192.0.2.0/24")})
+			},
+			func(rs *ir.Ruleset) { rs.Sets[2].Size = 4096 },
+		}
+		for i, f := range steps {
+			rs := sampleRuleset()
+			f(rs)
+			if err := a.Apply(ctx, rs); err != nil {
+				t.Fatalf("disable=%v step %d: %v", disable, i, err)
+			}
+		}
+		if len(k.sameTxLookups) > 0 {
+			t.Fatalf("disable=%v: %q", disable, k.sameTxLookups)
+		}
 	}
 }

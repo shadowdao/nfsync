@@ -187,14 +187,15 @@ type Options struct {
 	DisableElementSync bool
 	// ElementSyncMaxChangePercent: when an element-only update would write
 	// at least this percentage of all set elements (prefixes) of the
-	// desired ruleset, Apply does a full replace instead, which is cheaper
-	// than flushing and refilling most of the data (it resets rule
+	// desired ruleset, Apply does a full replace instead (it resets rule
 	// counters; ApplyStats.Reason says "most elements changed (..%)").
 	// Every element of a changed set counts as written, because the
 	// element path flushes and refills changed sets whole (decision D6).
 	// Rulesets with at most ElementSyncFallbackFloor elements are never
-	// switched, so small rulesets keep their counters. 0 means the default,
-	// 50; 100 or more disables the fallback.
+	// switched. 0 means the default, 100: off. Since a full replace refills
+	// existing sets in place like the element path and also re-adds every
+	// rule (replace.go), it is never cheaper; the option remains for tests
+	// and experiments.
 	ElementSyncMaxChangePercent int
 	// Now returns the current time; default time.Now (tests inject a
 	// clock). Expiring set elements (ir.Set.Expires) are dropped and given
@@ -205,7 +206,7 @@ type Options struct {
 const (
 	// DefaultElementSyncMaxChangePercent is the default for
 	// Options.ElementSyncMaxChangePercent.
-	DefaultElementSyncMaxChangePercent = 50
+	DefaultElementSyncMaxChangePercent = 100
 	// ElementSyncFallbackFloor: rulesets with at most this many set
 	// elements always take the element path when it applies.
 	ElementSyncFallbackFloor = 1000
@@ -461,17 +462,15 @@ func (a *Applier) applyPrepared(ctx context.Context, rs *ir.Ruleset, now time.Ti
 		return ApplyStats{}, "", fmt.Errorf("nftables: netlink: %w", err)
 	}
 	defer func() { _ = c.CloseLasting() }()
-	inv, err := readInventory(c, p.table)
+	rst, err := a.fullReplace(c, rs, gen, now)
 	if err != nil {
-		return ApplyStats{}, "", fmt.Errorf("nftables: %w", err)
+		return ApplyStats{}, "", err
 	}
-	if err := p.enqueueReplace(c, inv, a.opts.ElementsPerMessage); err != nil {
-		return ApplyStats{}, "", fmt.Errorf("nftables: building batch: %w", err)
-	}
-	if err := c.Flush(); err != nil {
-		return ApplyStats{}, "", &ApplyError{Table: rs.Table, Err: err}
-	}
-	st := ApplyStats{Mode: ModeFull, Reason: reason, Planned: planned, SetsChanged: len(rs.Sets), ReadDuration: readTime}
+	// Every set's prefixes are written exactly once (created, refilled, or
+	// written under a staging name and then created under the final name:
+	// twice for those).
+	st := ApplyStats{Mode: ModeFull, Reason: reason, Planned: planned, SetsChanged: len(rs.Sets), ReadDuration: readTime,
+		Transactions: rst.transactions}
 	for _, s := range rs.Sets {
 		st.ChangedSets = append(st.ChangedSets, s.Name)
 		st.ElementsWritten += len(s.Elements)
@@ -501,19 +500,10 @@ func (e *ApplyError) Error() string {
 
 func (e *ApplyError) Unwrap() error { return e.Err }
 
-// enqueueBody adds the program's sets, chains and rules to c's pending
-// batch (the table itself is enqueued by enqueueReplace).
-func (p *program) enqueueBody(c Conn, perMsg int) error {
-	for _, sp := range p.sets {
-		if err := c.AddSet(sp.set, nil); err != nil {
-			return fmt.Errorf("set %q: %w", sp.set.Name, err)
-		}
-		for i := 0; i < len(sp.elems); i += perMsg {
-			if err := c.SetAddElements(sp.set, sp.elems[i:min(i+perMsg, len(sp.elems))]); err != nil {
-				return fmt.Errorf("set %q: %w", sp.set.Name, err)
-			}
-		}
-	}
+// enqueueChainsAndRules adds the program's chains and rules (with their
+// anonymous sets) to c's pending batch. The named sets the rules reference
+// must already exist in the kernel (see replace.go).
+func (p *program) enqueueChainsAndRules(c Conn) error {
 	for _, ch := range p.chains {
 		c.AddChain(ch)
 	}
@@ -974,6 +964,7 @@ func (a *Applier) readState(c Conn, comments bool) (*ir.Ruleset, *kernelInfo, er
 			return nil, nil, fmt.Errorf("nftables: set comments: %w", err)
 		}
 	}
+	sortByName(rs)
 	return rs, info, nil
 }
 

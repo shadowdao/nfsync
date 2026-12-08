@@ -41,6 +41,12 @@ type fakeKernel struct {
 	// pendingTimeoutSet: the pending batch creates a set with the timeout
 	// flag.
 	pendingTimeoutSet bool
+	// pendingSets: named sets created in the pending batch.
+	pendingSets map[string]bool
+	// sameTxLookups records rules that look up a named set created in the
+	// same transaction, which some kernels do not match for a while after
+	// the commit (see replace.go). The applier must never do it.
+	sameTxLookups []string
 }
 
 func (k *fakeKernel) now() time.Time {
@@ -110,6 +116,12 @@ func (c *fakeConn) DelTable(t *nft.Table) {
 }
 
 func (c *fakeConn) AddSet(s *nft.Set, vals []nft.SetElement) error {
+	if !s.Anonymous {
+		if c.k.pendingSets == nil {
+			c.k.pendingSets = map[string]bool{}
+		}
+		c.k.pendingSets[s.Name] = true
+	}
 	if s.HasTimeout {
 		c.k.pendingTimeoutSet = true
 		c.rec("add set %s %s id=%d anon=%v interval=%v timeout=true n=%d", s.Table.Name, s.Name, s.ID, s.Anonymous, s.Interval, len(vals))
@@ -301,6 +313,11 @@ func usesSet(r *nft.Rule, set string) bool {
 }
 
 func (c *fakeConn) AddRule(r *nft.Rule) *nft.Rule {
+	for _, e := range r.Exprs {
+		if l, ok := e.(*expr.Lookup); ok && c.k.pendingSets[l.SetName] {
+			c.k.sameTxLookups = append(c.k.sameTxLookups, fmt.Sprintf("chain %s looks up set %s", r.Chain.Name, l.SetName))
+		}
+	}
 	c.rec("add rule %s %s n=%d", r.Table.Name, r.Chain.Name, len(r.Exprs))
 	cp := *r
 	c.queue(func(ts map[string]*fakeTable) error {
@@ -347,7 +364,7 @@ func (c *fakeConn) AddRule(r *nft.Rule) *nft.Rule {
 func (c *fakeConn) Flush() error {
 	c.rec("flush")
 	pending := c.k.pending
-	c.k.pending = nil
+	c.k.pending, c.k.pendingSets = nil, nil
 	defer func() { c.k.pendingTimeoutSet = false }()
 	if c.k.beforeFlush != nil {
 		c.k.beforeFlush()

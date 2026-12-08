@@ -150,12 +150,12 @@ func TestElementSyncFallbacks(t *testing.T) {
 			rs.Chains = append(rs.Chains, ir.Chain{Name: "pol_x", Rules: []ir.Rule{{Match: ir.Match{SrcSet: "list_x_v4"}, Verdict: ir.Drop}}})
 			rs.Chains[1].Rules = append(rs.Chains[1].Rules, ir.Rule{Match: ir.Match{L4Proto: ir.TCP, DPorts: []ir.PortRange{{From: 9, To: 9}}}, Verdict: ir.Jump, Target: "pol_x"})
 		}, reason: "structure differs: 4 sets in the kernel, 5 desired"},
-		{name: "set size growth", mutate: func(rs *ir.Ruleset) { rs.Sets[2].Size = 2048 }, reason: "structure differs: set 2"},
+		{name: "set size growth", mutate: func(rs *ir.Ruleset) { rs.Sets[2].Size = 2048 }, reason: `structure differs: set 0: kernel "list_bad_v4" (family 4, size 1024), desired "list_bad_v4" (family 4, size 2048)`},
 		{name: "set renamed", mutate: func(rs *ir.Ruleset) {
 			rs.Sets[3].Name = "list_worse_v6"
 			rs.Chains[2].Rules[1].Match.SrcSet = "list_worse_v6"
-		}, reason: "structure differs: set 3"},
-		{name: "chain policy", mutate: func(rs *ir.Ruleset) { rs.Chains[0].Policy = ir.Drop }, reason: "structure differs: chain 0"},
+		}, reason: `desired "list_worse_v6"`},
+		{name: "chain policy", mutate: func(rs *ir.Ruleset) { rs.Chains[0].Policy = ir.Drop }, reason: `structure differs: chain 2: kernel "prerouting"`},
 		{name: "rule comment", mutate: func(rs *ir.Ruleset) { rs.Chains[2].Rules[2].Comment = "x" }, reason: `chain "pol_web" rule 2 differs`},
 		{name: "set comment", mutate: func(rs *ir.Ruleset) { rs.Sets[0].Comment = "hello" }, reason: `set "safe_ssh_v4" comment differs`},
 		{name: "elements exceed size", mutate: func(rs *ir.Ruleset) {
@@ -211,7 +211,10 @@ func TestElementSyncFallbacks(t *testing.T) {
 			}
 		}, mutate: func(rs *ir.Ruleset) { rs.Sets[2].Elements = pfx("198.51.100.0/24") }, reason: "element update failed: ruleset changed between reading and writing",
 			check: func(t *testing.T, k *fakeKernel) {
-				if n := strings.Count(strings.Join(k.calls, "\n"), "flush set"); n != elementRetries {
+				// Element batches only: the full replace that follows
+				// refills the existing sets with flush set too.
+				calls := k.calls[:slices.Index(k.calls, "flush chain nfsync prerouting")]
+				if n := strings.Count(strings.Join(calls, "\n"), "flush set"); n != elementRetries {
 					t.Errorf("%d element batches built, want %d", n, elementRetries)
 				}
 			}},
