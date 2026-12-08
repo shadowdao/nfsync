@@ -37,9 +37,22 @@ type Status struct {
 	Policies          []PolicyStatus    `json:"policies,omitempty"`
 	Warnings          []string          `json:"warnings,omitempty"`
 	DriftEvents       uint64            `json:"drift_events"`
+	Lists             []ListStatus      `json:"lists,omitempty"`
+	LastApplyMode     string            `json:"last_apply_mode,omitempty"` // full | elements | noop
 	FlowsKilled       uint64            `json:"flows_killed_last_apply"`
 	SocketsKilled     uint64            `json:"sockets_killed_last_apply"`
 	AgentVersion      string            `json:"agent_version"`
+}
+
+// ListStatus describes one applied list and its change in the last apply
+// that changed it (prefix granularity, see lists.Diff).
+type ListStatus struct {
+	Name    string `json:"name"`
+	SHA256  string `json:"sha256"`
+	V4      int    `json:"v4_prefixes"`
+	V6      int    `json:"v6_prefixes"`
+	Added   int    `json:"added_last_change"`
+	Removed int    `json:"removed_last_change"`
 }
 
 // Reporter holds the current Status. Safe for concurrent use.
@@ -78,6 +91,7 @@ func (r *Reporter) Snapshot() Status {
 	s.SectionHashes = cloneMap(s.SectionHashes)
 	s.Policies = append([]PolicyStatus(nil), s.Policies...)
 	s.Warnings = append([]string(nil), s.Warnings...)
+	s.Lists = append([]ListStatus(nil), s.Lists...)
 	if s.SourceLastSuccess != nil {
 		s.StaleSeconds = int64(r.now().Sub(*s.SourceLastSuccess) / time.Second)
 	}

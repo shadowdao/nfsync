@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/netip"
 	"sort"
 	"sync"
 	"time"
@@ -55,6 +56,7 @@ type Agent struct {
 	generation   uint64
 	sourceOK     time.Time // last successful contact with the source
 	lastSizes    map[string]int
+	listStatus   map[string]report.ListStatus // by list name, from the last apply
 }
 
 // desired is a verified, validated manifest with its list contents.
@@ -63,6 +65,7 @@ type desired struct {
 	manifestRaw []byte
 	sigRaw      []byte
 	listsByName map[string]lists.List
+	shaByName   map[string]string
 	listsBySHA  map[string][]byte
 	warnings    []string
 }
@@ -312,6 +315,10 @@ func (d *desired) addList(name, sha string, raw []byte) error {
 		d.warnings = append(d.warnings, w.String())
 	}
 	d.listsByName[name] = l
+	if d.shaByName == nil {
+		d.shaByName = map[string]string{}
+	}
+	d.shaByName[name] = sha
 	d.listsBySHA[sha] = raw
 	return nil
 }
@@ -352,6 +359,7 @@ func (a *Agent) checkLists(des *desired) error {
 		sizes[name] = l.Len()
 		des.warnings = append(des.warnings, config.WarnDenyAll(m, name, lists.ContainsDefaultRoute(l))...)
 	}
+	des.warnings = append(des.warnings, safeListConflicts(m, des.listsByName, a.d.Config.SafeList)...)
 	shrink := 50
 	if p := a.d.Config.AllowlistShrinkPercent; p != nil {
 		shrink = *p
@@ -378,12 +386,17 @@ func (a *Agent) enforceLocked(ctx context.Context, des *desired) error {
 			return fmt.Errorf("apply: %w", err)
 		}
 	}
+	listStats := a.listStats(des) // before a.current moves to des
 	a.current = des
 	sizes := make(map[string]int, len(des.listsByName))
 	for n, l := range des.listsByName {
 		sizes[n] = l.Len()
 	}
 	a.lastSizes = sizes
+	mode := ""
+	if m, ok := a.d.Applier.(interface{ LastApplyMode() string }); ok {
+		mode = m.LastApplyMode()
+	}
 	now := a.d.Now()
 	a.d.Reporter.Update(func(s *report.Status) {
 		if !s.Configured || s.ConfigVersion != des.manifest.Version || s.AppliedAt == nil {
@@ -396,6 +409,10 @@ func (a *Agent) enforceLocked(ctx context.Context, des *desired) error {
 		s.Enforcement = enforcement
 		s.Policies = statuses
 		s.Warnings = des.warnings
+		s.Lists = listStats
+		if mode != "" {
+			s.LastApplyMode = mode
+		}
 	})
 	return nil
 }
@@ -520,4 +537,83 @@ func sortedKeys[V any](m map[string]V) []string {
 	}
 	sort.Strings(ks)
 	return ks
+}
+
+// listStats computes per-list counts and, for lists whose content changed
+// since the previous apply, the prefix-level diff (spec 4.4, M2).
+func (a *Agent) listStats(des *desired) []report.ListStatus {
+	prev := a.listStatus
+	cur := make(map[string]report.ListStatus, len(des.listsByName))
+	var out []report.ListStatus
+	for _, name := range sortedKeys(des.listsByName) {
+		l := des.listsByName[name]
+		st := report.ListStatus{Name: name, SHA256: des.shaByName[name], V4: len(l.V4), V6: len(l.V6)}
+		switch p, ok := prev[name]; {
+		case ok && p.SHA256 == st.SHA256:
+			st.Added, st.Removed = p.Added, p.Removed
+		case ok && a.current != nil:
+			if old, ok := a.current.listsByName[name]; ok {
+				added, removed := lists.Diff(old, l)
+				st.Added, st.Removed = added.Len(), removed.Len()
+			}
+		default:
+			st.Added = l.Len()
+		}
+		cur[name] = st
+		out = append(out, st)
+	}
+	a.listStatus = cur
+	return out
+}
+
+// safeListConflicts warns when a deny list overlaps a safe-list source. The
+// safe list is evaluated first and wins, so the deny entry has no effect for
+// that range; authors usually want to know (spec 5, M2 validators).
+func safeListConflicts(m *config.Manifest, byName map[string]lists.List, safe []config.SafeEntry) []string {
+	if m.Filter == nil || len(safe) == 0 {
+		return nil
+	}
+	type sp struct {
+		entry string
+		p     netip.Prefix
+	}
+	var safes []sp
+	for _, e := range safe {
+		for _, src := range e.Sources {
+			p, err := netip.ParsePrefix(src)
+			if err != nil {
+				a, aerr := netip.ParseAddr(src)
+				if aerr != nil {
+					continue
+				}
+				p = netip.PrefixFrom(a, a.BitLen())
+			}
+			safes = append(safes, sp{e.Name, p.Masked()})
+		}
+	}
+	denyLists := map[string]bool{}
+	for _, p := range m.Filter.Policies {
+		for _, d := range p.Deny {
+			denyLists[d] = true
+		}
+	}
+	var warns []string
+	for _, name := range sortedKeys(denyLists) {
+		l := byName[name]
+		for _, fam := range [][]netip.Prefix{l.V4, l.V6} {
+			for _, p := range fam {
+				for _, s := range safes {
+					if p.Overlaps(s.p) {
+						warns = append(warns, fmt.Sprintf(
+							"deny list %q entry %s overlaps safe-list entry %q (%s); the safe list wins for the overlap",
+							name, p, s.entry, s.p))
+						if len(warns) >= 50 {
+							return append(warns, "more safe-list overlaps not shown")
+						}
+					}
+				}
+			}
+		}
+	}
+	return warns
 }

@@ -12,12 +12,10 @@ permissions:
   contents: read
 
 jobs:
+  # amd64 gates the build. arm64 runs in parallel but does not block it,
+  # so an unavailable arm64 runner cannot hold up the pipeline.
   test:
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [ephemeral, arm64]
-    runs-on: ${{ matrix.runner }}
+    runs-on: ephemeral
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -39,7 +37,23 @@ jobs:
           diff -u schema/v1.json /tmp/schema.json
       - name: integration tests (nftables in a container)
         run: |
-          if docker info >/dev/null 2>&1; then make integration; else echo "::warning::docker unavailable on ${{ matrix.runner }}; integration tests skipped"; fi
+          if docker info >/dev/null 2>&1; then make integration; else echo "::warning::docker unavailable; integration tests skipped"; fi
+
+  test-arm64:
+    runs-on: arm64
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+      - name: unit tests
+        run: go test ./...
+      - name: integration tests (nftables in a container)
+        run: |
+          if docker info >/dev/null 2>&1; then make integration; else echo "::warning::docker unavailable on arm64 runner; integration tests skipped"; fi
 
   build:
     needs: test

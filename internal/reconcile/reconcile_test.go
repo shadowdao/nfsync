@@ -396,3 +396,45 @@ func TestAntiRollback(t *testing.T) {
 		t.Fatalf("forced rollback: version = %d, want 2", v)
 	}
 }
+
+func TestSafeListOverlapWarned(t *testing.T) {
+	f := newFixture(t)
+	// 10.1.0.0/16 is inside the safe-list source 10.0.0.0/8.
+	f.publish(map[string]string{"block": "10.1.0.0/16\n192.0.2.0/24\n", "office": defaultLists["office"]}, nil)
+	f.mustReconcile()
+	var found bool
+	for _, w := range f.rep.Snapshot().Warnings {
+		if strings.Contains(w, "10.1.0.0/16") && strings.Contains(w, `"ssh"`) {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("no safe-list overlap warning: %q", f.rep.Snapshot().Warnings)
+	}
+}
+
+func TestListStats(t *testing.T) {
+	f := newFixture(t)
+	f.publish(defaultLists, nil)
+	f.mustReconcile()
+	byName := func() map[string]report.ListStatus {
+		m := map[string]report.ListStatus{}
+		for _, l := range f.rep.Snapshot().Lists {
+			m[l.Name] = l
+		}
+		return m
+	}
+	s := byName()
+	if s["office"].V4 != 1 || s["office"].V6 != 1 || s["office"].Added != 2 {
+		t.Fatalf("initial office stats %+v", s["office"])
+	}
+	f.publish(map[string]string{"block": "192.0.2.0/24\n203.0.113.0/24\n", "office": defaultLists["office"]}, nil)
+	f.mustReconcile()
+	s = byName()
+	if b := s["block"]; b.Added != 1 || b.Removed != 0 || b.V4 != 2 {
+		t.Fatalf("block stats after change %+v", b)
+	}
+	if o := s["office"]; o.Added != 2 {
+		t.Fatalf("unchanged office stats should be kept, got %+v", o)
+	}
+}
