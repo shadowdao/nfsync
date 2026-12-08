@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+# End-to-end test of the real binary, run inside the integration container
+# (CAP_NET_ADMIN) by run.sh after the Go tests. Exercises: keygen, sign,
+# validate, apply-baseline, run --once (file source), last-known-good reload,
+# rejection of a tampered manifest, and the /healthz semantics.
+set -euo pipefail
+
+bin=/tmp/nfsync
+go build -buildvcs=false -o "$bin" ./cmd/nfsync
+w=$(mktemp -d)
+src=$w/src
+mkdir -p "$src/lists" "$w/state"
+fail() { echo "E2E FAIL: $*" >&2; nft list table inet nfsync >&2 || true; exit 1; }
+
+# Signing key and agent config.
+"$bin" keygen --key-id e2e --out "$w/key.pem" >"$w/keygen.out"
+pub=$(sed -n 's/.*"public_key": "\(.*\)".*/\1/p' "$w/keygen.out")
+cat >"$w/agent.json" <<JSON
+{
+  "environment": "e2e",
+  "source": { "type": "file", "url": "$src" },
+  "signing": { "public_keys": [ { "key_id": "e2e", "public_key": "$pub" } ] },
+  "safe_list": [ { "name": "ssh", "proto": "tcp", "ports": [22], "sources": ["10.0.0.0/8"] } ],
+  "state_dir": "$w/state",
+  "listen": "127.0.0.1:19180"
+}
+JSON
+
+publish() { # version blocklist-content
+	printf '%s\n' "$2" >"$w/block.txt"
+	sha=$("$bin" hash "$w/block.txt" | cut -d' ' -f1)
+	cp "$w/block.txt" "$src/lists/block.$sha.txt"
+	expires=$(date -u -d '+1 day' +%Y-%m-%dT%H:%M:%SZ)
+	cat >"$src/config.json" <<JSON
+{
+  "schema_version": 1, "version": $1, "environment": "e2e", "expires": "$expires",
+  "filter": {
+    "policies": [ { "name": "web", "ports": { "tcp": [443] }, "mode": "deny_listed", "deny": ["block"] } ],
+    "lists": { "block": { "ref": "lists/block.$sha.txt", "sha256": "$sha" } }
+  }
+}
+JSON
+	"$bin" validate --environment e2e "$src/config.json" >/dev/null
+	"$bin" sign --key "$w/key.pem" "$src/config.json" >/dev/null
+}
+
+nft delete table inet nfsync 2>/dev/null || true
+
+# 1. Baseline: no state yet → drop-all plus the safe list.
+"$bin" apply-baseline --config "$w/agent.json"
+nft list chain inet nfsync inbound | grep -q 'default_inbound:drop' || fail "baseline has no final drop"
+nft list table inet nfsync | grep -q 'pol_' && fail "baseline has policies"
+
+# 2. run --once applies the signed manifest.
+publish 1 "192.0.2.0/24"
+"$bin" run --once --config "$w/agent.json"
+nft list set inet nfsync list_block_v4 | grep -q '192.0.2.0/24' || fail "deny list not applied"
+[ -f "$w/state/state.json" ] || fail "last-known-good not persisted"
+
+# 3. Reboot: kernel state gone; apply-baseline restores last-known-good.
+nft delete table inet nfsync
+"$bin" apply-baseline --config "$w/agent.json"
+nft list set inet nfsync list_block_v4 | grep -q '192.0.2.0/24' || fail "LKG not restored at boot"
+
+# 4. A tampered manifest is rejected and enforcement is unchanged.
+publish 2 "198.51.100.0/24"
+sed -i 's/"version": 2/"version": 3/' "$src/config.json" # breaks the signature
+if "$bin" run --once --config "$w/agent.json" 2>"$w/err"; then fail "tampered manifest accepted"; fi
+grep -qi signature "$w/err" || fail "unexpected error: $(cat "$w/err")"
+nft list set inet nfsync list_block_v4 | grep -q '192.0.2.0/24' || fail "enforcement changed after rejection"
+
+# 5. A correctly signed update applies.
+publish 3 "198.51.100.0/24"
+"$bin" run --once --config "$w/agent.json"
+nft list set inet nfsync list_block_v4 | grep -q '198.51.100.0/24' || fail "update not applied"
+
+# 6. Daemon: healthz 200 with config, status shows version 3; source outage
+#    keeps enforcing and stays healthy.
+rm -rf "$src"
+"$bin" run --config "$w/agent.json" 2>"$w/daemon.log" &
+pid=$!
+trap 'kill $pid 2>/dev/null || true' EXIT
+for _ in $(seq 50); do curl -fsS http://127.0.0.1:19180/healthz >/dev/null 2>&1 && break; sleep 0.1; done
+curl -fsS http://127.0.0.1:19180/healthz >/dev/null || fail "healthz not 200 with last-known-good"
+curl -fsS http://127.0.0.1:19180/status | grep -q '"config_version": 3' || fail "status: $(curl -s http://127.0.0.1:19180/status)"
+curl -fsS http://127.0.0.1:19180/status | grep -q '"last_error"' || fail "source outage not reported"
+nft list set inet nfsync list_block_v4 | grep -q '198.51.100.0/24' || fail "outage changed enforcement"
+kill $pid
+wait $pid 2>/dev/null || true
+nft list table inet nfsync >/dev/null || fail "table removed on shutdown"
+echo "E2E PASS"

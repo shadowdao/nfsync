@@ -1,0 +1,249 @@
+package nftables
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+
+	nft "github.com/google/nftables"
+	"github.com/google/nftables/expr"
+)
+
+// fakeKernel is an in-memory stand-in for nf_tables that understands the
+// subset of operations the applier batches. It records every call and, on
+// Flush, commits the batch to its state (or fails it whole when failFlush is
+// set), so tests can check batch shape and read-back without privileges.
+type fakeKernel struct {
+	calls     []string
+	failFlush error
+	tables    map[string]*fakeTable // committed state, by name (inet only)
+	pending   []func(map[string]*fakeTable) error
+	anonSeq   int
+	gen       uint32
+}
+
+type fakeTable struct {
+	sets   []*fakeSet
+	chains []*nft.Chain
+	rules  map[string][]*nft.Rule
+}
+
+type fakeSet struct {
+	set   nft.Set
+	elems []nft.SetElement
+}
+
+func newFakeKernel() *fakeKernel { return &fakeKernel{tables: map[string]*fakeTable{}} }
+
+func (k *fakeKernel) dial(int) (Conn, error) { return &fakeConn{k: k}, nil }
+
+type fakeConn struct{ k *fakeKernel }
+
+func (c *fakeConn) rec(format string, args ...any) {
+	c.k.calls = append(c.k.calls, fmt.Sprintf(format, args...))
+}
+func (c *fakeConn) queue(f func(map[string]*fakeTable) error) {
+	c.k.pending = append(c.k.pending, f)
+}
+
+func (c *fakeConn) AddTable(t *nft.Table) *nft.Table {
+	c.rec("add table %d %s", t.Family, t.Name)
+	c.queue(func(ts map[string]*fakeTable) error {
+		if ts[t.Name] == nil {
+			ts[t.Name] = &fakeTable{rules: map[string][]*nft.Rule{}}
+		}
+		return nil
+	})
+	return t
+}
+
+func (c *fakeConn) DelTable(t *nft.Table) {
+	c.rec("delete table %d %s", t.Family, t.Name)
+	c.queue(func(ts map[string]*fakeTable) error {
+		if ts[t.Name] == nil {
+			return errors.New("ENOENT")
+		}
+		delete(ts, t.Name)
+		return nil
+	})
+}
+
+func (c *fakeConn) AddSet(s *nft.Set, vals []nft.SetElement) error {
+	c.rec("add set %s %s id=%d anon=%v interval=%v n=%d", s.Table.Name, s.Name, s.ID, s.Anonymous, s.Interval, len(vals))
+	cp := *s
+	vs := slices.Clone(vals)
+	c.queue(func(ts map[string]*fakeTable) error {
+		t := ts[cp.Table.Name]
+		if t == nil {
+			return errors.New("ENOENT table")
+		}
+		if cp.Anonymous {
+			cp.Name = fmt.Sprintf("__set%d", c.k.anonSeq)
+			c.k.anonSeq++
+		}
+		t.sets = append(t.sets, &fakeSet{set: cp, elems: vs})
+		return nil
+	})
+	return nil
+}
+
+func (c *fakeConn) SetAddElements(s *nft.Set, vals []nft.SetElement) error {
+	c.rec("add elements %s %s n=%d", s.Table.Name, s.Name, len(vals))
+	vs := slices.Clone(vals)
+	name, table := s.Name, s.Table.Name
+	c.queue(func(ts map[string]*fakeTable) error {
+		t := ts[table]
+		if t == nil {
+			return errors.New("ENOENT table")
+		}
+		for _, fs := range t.sets {
+			if fs.set.Name == name {
+				fs.elems = append(fs.elems, vs...)
+				return nil
+			}
+		}
+		return errors.New("ENOENT set")
+	})
+	return nil
+}
+
+func (c *fakeConn) AddChain(ch *nft.Chain) *nft.Chain {
+	c.rec("add chain %s %s base=%v", ch.Table.Name, ch.Name, ch.Hooknum != nil)
+	cp := *ch
+	c.queue(func(ts map[string]*fakeTable) error {
+		t := ts[cp.Table.Name]
+		if t == nil {
+			return errors.New("ENOENT table")
+		}
+		t.chains = append(t.chains, &cp)
+		return nil
+	})
+	return ch
+}
+
+func (c *fakeConn) AddRule(r *nft.Rule) *nft.Rule {
+	c.rec("add rule %s %s n=%d", r.Table.Name, r.Chain.Name, len(r.Exprs))
+	cp := *r
+	c.queue(func(ts map[string]*fakeTable) error {
+		t := ts[cp.Table.Name]
+		if t == nil {
+			return errors.New("ENOENT table")
+		}
+		found := false
+		for _, ch := range t.chains {
+			found = found || ch.Name == cp.Chain.Name
+		}
+		if !found {
+			return errors.New("ENOENT chain")
+		}
+		// Resolve anonymous lookups ("__set%d" + ID) to the kernel name, and
+		// check jump targets.
+		exprs := make([]expr.Any, len(cp.Exprs))
+		for i, e := range cp.Exprs {
+			switch e := e.(type) {
+			case *expr.Lookup:
+				l := *e
+				for _, fs := range t.sets {
+					if fs.set.ID == e.SetID && (fs.set.Anonymous || fs.set.Name == e.SetName) {
+						l.SetName = fs.set.Name
+					}
+				}
+				exprs[i] = &l
+			case *expr.Verdict:
+				if e.Kind == expr.VerdictJump && !slices.ContainsFunc(t.chains, func(ch *nft.Chain) bool { return ch.Name == e.Chain }) {
+					return errors.New("ENOENT jump target")
+				}
+				exprs[i] = e
+			default:
+				exprs[i] = e
+			}
+		}
+		cp.Exprs = exprs
+		t.rules[cp.Chain.Name] = append(t.rules[cp.Chain.Name], &cp)
+		return nil
+	})
+	return r
+}
+
+func (c *fakeConn) Flush() error {
+	c.rec("flush")
+	pending := c.k.pending
+	c.k.pending = nil
+	if c.k.failFlush != nil {
+		return c.k.failFlush
+	}
+	// Transaction: apply to a copy, commit only on success.
+	work := map[string]*fakeTable{}
+	for n, t := range c.k.tables {
+		work[n] = t
+	}
+	for _, f := range pending {
+		if err := f(work); err != nil {
+			return err
+		}
+	}
+	c.k.tables = work
+	c.k.gen++
+	return nil
+}
+
+func (c *fakeConn) RulesetGen() (uint32, error) { return c.k.gen, nil }
+
+func (c *fakeConn) ListTablesOfFamily(f nft.TableFamily) ([]*nft.Table, error) {
+	var out []*nft.Table
+	for n := range c.k.tables {
+		out = append(out, &nft.Table{Name: n, Family: nft.TableFamilyINet})
+	}
+	return out, nil
+}
+
+func (c *fakeConn) ListChainsOfTableFamily(nft.TableFamily) ([]*nft.Chain, error) {
+	var out []*nft.Chain
+	for n, t := range c.k.tables {
+		for _, ch := range t.chains {
+			cp := *ch
+			cp.Table = &nft.Table{Name: n, Family: nft.TableFamilyINet}
+			out = append(out, &cp)
+		}
+	}
+	return out, nil
+}
+
+func (c *fakeConn) GetSets(t *nft.Table) ([]*nft.Set, error) {
+	ft := c.k.tables[t.Name]
+	if ft == nil {
+		return nil, errors.New("ENOENT")
+	}
+	var out []*nft.Set
+	for _, fs := range ft.sets {
+		s := fs.set
+		out = append(out, &s)
+	}
+	return out, nil
+}
+
+func (c *fakeConn) GetSetElements(s *nft.Set) ([]nft.SetElement, error) {
+	ft := c.k.tables[s.Table.Name]
+	if ft == nil {
+		return nil, errors.New("ENOENT")
+	}
+	for _, fs := range ft.sets {
+		if fs.set.Name == s.Name {
+			// The kernel dumps rbtree sets in descending order.
+			out := slices.Clone(fs.elems)
+			slices.Reverse(out)
+			return out, nil
+		}
+	}
+	return nil, errors.New("ENOENT set")
+}
+
+func (c *fakeConn) GetRules(t *nft.Table, ch *nft.Chain) ([]*nft.Rule, error) {
+	ft := c.k.tables[t.Name]
+	if ft == nil {
+		return nil, errors.New("ENOENT")
+	}
+	return ft.rules[ch.Name], nil
+}
+
+func (c *fakeConn) CloseLasting() error { return nil }
