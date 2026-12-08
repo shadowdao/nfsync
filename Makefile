@@ -3,7 +3,7 @@ VERSION   ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo de
 LDFLAGS   := -s -w -X main.version=$(VERSION)
 export CGO_ENABLED=0
 
-.PHONY: build build-all test vet integration schema clean
+.PHONY: build build-all test vet integration s3-integration schema clean
 
 build:
 	$(GO) build -trimpath -ldflags '$(LDFLAGS)' -o bin/nfsync ./cmd/nfsync
@@ -21,6 +21,10 @@ test:
 # Integration tests need CAP_NET_ADMIN; run them in a throwaway container.
 integration:
 	./test/integration/run.sh
+
+# s3 source tests against a real MinIO; runs in throwaway containers.
+s3-integration:
+	./test/s3/run.sh
 
 schema: build
 	./bin/nfsync schema > schema/v1.json

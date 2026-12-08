@@ -19,6 +19,7 @@ import (
 	"github.com/shadowdao/nfsync/internal/lists"
 	"github.com/shadowdao/nfsync/internal/report"
 	"github.com/shadowdao/nfsync/internal/sign"
+	"github.com/shadowdao/nfsync/internal/source"
 	"github.com/shadowdao/nfsync/internal/source/file"
 	"github.com/shadowdao/nfsync/internal/state"
 )
@@ -436,5 +437,43 @@ func TestListStats(t *testing.T) {
 	}
 	if o := s["office"]; o.Added != 2 {
 		t.Fatalf("unchanged office stats should be kept, got %+v", o)
+	}
+}
+
+func TestListSourceOverride(t *testing.T) {
+	f := newFixture(t)
+	other := t.TempDir()
+	body := "192.0.2.0/24\n"
+	sha := lists.SHA256Hex([]byte(body))
+	ref := "lists/block." + sha + ".txt"
+	os.MkdirAll(filepath.Join(other, "lists"), 0o755)
+	os.WriteFile(filepath.Join(other, ref), []byte(body), 0o644)
+	var asked []string
+	f.agent.d.ListSource = func(_ context.Context, o string) (source.Source, error) {
+		asked = append(asked, o)
+		return file.New(o), nil
+	}
+	f.publish(map[string]string{"office": defaultLists["office"]}, func(m map[string]any) {
+		m["filter"].(map[string]any)["lists"].(map[string]any)["block"] =
+			map[string]any{"ref": ref, "sha256": sha, "source": other}
+	})
+	f.mustReconcile()
+	if len(asked) != 1 || asked[0] != other {
+		t.Fatalf("override source not used: %v", asked)
+	}
+	if got := setElems(f.app.kernel, "list_block_v4"); got != 1 {
+		t.Fatalf("list_block_v4 = %d", got)
+	}
+
+	// The same manifest against an http main source: local override refused.
+	f2 := newFixture(t)
+	f2.cfg.Source.Type = config.SourceHTTP
+	f2.agent.d.ListSource = f.agent.d.ListSource
+	f2.publish(map[string]string{"office": defaultLists["office"]}, func(m map[string]any) {
+		m["filter"].(map[string]any)["lists"].(map[string]any)["block"] =
+			map[string]any{"ref": ref, "sha256": sha, "source": other}
+	})
+	if err := f2.agent.Reconcile(context.Background()); err == nil || !strings.Contains(err.Error(), "local paths") {
+		t.Fatalf("err = %v, want local-path refusal", err)
 	}
 }

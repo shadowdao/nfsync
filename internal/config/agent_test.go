@@ -255,7 +255,24 @@ func TestLoadAgentConfigErrors(t *testing.T) {
 		{name: "proxy mode", env: with("NFSYNC_MODE", "proxy"), want: []string{`mode: "proxy" is not yet implemented`}, sentinel: ErrNotImplemented},
 		{name: "iptables backend", env: with("NFSYNC_BACKEND", "iptables"), want: []string{`backend: "iptables" is not yet implemented`}, sentinel: ErrNotImplemented},
 		{name: "watch trigger", flags: AgentFlags{TriggerType: "watch"}, env: base, want: []string{`trigger.type: "watch" is not yet implemented`}, sentinel: ErrNotImplemented},
-		{name: "s3 source inferred", env: with("NFSYNC_SOURCE_URL", "s3://bucket/prod"), want: []string{`source.type: "s3" is not yet implemented`}, sentinel: ErrNotImplemented},
+		{name: "consul source", env: with("NFSYNC_SOURCE_TYPE", "consul"), want: []string{`source.type: "consul" is not yet implemented`}, sentinel: ErrNotImplemented},
+		{
+			name: "bad s3 settings",
+			env: with("NFSYNC_SOURCE_URL", "s3://Bad_Bucket/x", "NFSYNC_SOURCE_REGION", "EU West",
+				"NFSYNC_SOURCE_ENDPOINT", "minio:9000"),
+			want: []string{
+				`source.url: URL "s3://Bad_Bucket/x": invalid bucket name`,
+				`source.region: invalid region "EU West"`,
+				`source.endpoint: URL "minio:9000" must be http or https`,
+			},
+		},
+		{name: "s3 prefix traversal", env: with("NFSYNC_SOURCE_URL", "s3://bucket/a/../b"), want: []string{`source.url: URL "s3://bucket/a/../b": invalid key prefix`}},
+		{
+			name: "s3 settings on file source",
+			env:  with("NFSYNC_SOURCE_REGION", "eu-west-1", "NFSYNC_SOURCE_PATH_STYLE", "true"),
+			want: []string{`source.region: only valid for source.type "s3"`, `source.path_style: only valid for source.type "s3"`},
+		},
+		{name: "bad http url", env: with("NFSYNC_SOURCE_TYPE", "http", "NFSYNC_SOURCE_URL", "https:///x?y=1"), want: []string{`source.url: URL "https:///x?y=1" has no host`}},
 		{name: "negative flag duration", env: base, flags: AgentFlags{TriggerInterval: new(-time.Second)}, want: []string{"flag --interval: duration must not be negative"}},
 		{
 			name: "file syntax error",
@@ -322,5 +339,45 @@ func TestParseSafeListSpec(t *testing.T) {
 	}
 	if _, err := ParseSafeListSpec("x:tcp:0:1.2.3.4"); err == nil || !strings.Contains(err.Error(), `invalid port "0"`) {
 		t.Errorf("err = %v", err)
+	}
+}
+
+func TestLoadAgentConfigS3(t *testing.T) {
+	cfg, err := LoadAgentConfig("", map[string]string{
+		"NFSYNC_ENVIRONMENT":       "prod",
+		"NFSYNC_SOURCE_URL":        "s3://nfsync-config/prod/",
+		"NFSYNC_SOURCE_ENDPOINT":   "https://acct.r2.cloudflarestorage.com",
+		"NFSYNC_SOURCE_REGION":     "auto",
+		"NFSYNC_SOURCE_PATH_STYLE": "true",
+		"NFSYNC_PUBLIC_KEYS":       "k:" + testKey,
+	}, AgentFlags{SourceProfile: "nfsync"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := SourceConfig{Type: SourceS3, URL: "s3://nfsync-config/prod/", Manifest: "config.json",
+		Timeout: &Duration{DefaultSourceTimeout}, Region: "auto",
+		Endpoint: "https://acct.r2.cloudflarestorage.com", PathStyle: true, Profile: "nfsync"}
+	if !reflect.DeepEqual(cfg.Source, want) {
+		t.Errorf("source = %+v, want %+v", cfg.Source, want)
+	}
+}
+
+func TestParseS3URL(t *testing.T) {
+	for _, tc := range []struct{ in, bucket, prefix string }{
+		{"s3://bucket", "bucket", ""},
+		{"s3://bucket/", "bucket", ""},
+		{"s3://bucket/prod", "bucket", "prod/"},
+		{"s3://my.bucket-1/a/b/", "my.bucket-1", "a/b/"},
+	} {
+		b, p, err := ParseS3URL(tc.in)
+		if err != nil || b != tc.bucket || p != tc.prefix {
+			t.Errorf("ParseS3URL(%q) = %q, %q, %v", tc.in, b, p, err)
+		}
+	}
+	for _, bad := range []string{"http://bucket/x", "s3://", "s3://ab", "s3://UPPER", "s3://b..b/x", "s3://bucket//x",
+		"s3://bucket/./x", "s3://bucket/x?y", "s3://bucket:9000/x", "s3://u@bucket/x", "s3:bucket"} {
+		if _, _, err := ParseS3URL(bad); err == nil {
+			t.Errorf("ParseS3URL(%q) accepted", bad)
+		}
 	}
 }

@@ -183,16 +183,35 @@ type AgentConfig struct {
 
 // SourceConfig says where to fetch the remote manifest from.
 type SourceConfig struct {
-	// Type: "file" | "http" (M1); "s3" (M2); "consul" (later).
+	// Type: "file" | "http" | "s3"; "consul" (later).
 	Type string `json:"type"`
 	// URL is the base location: a directory path for "file", a base URL for
-	// "http". The manifest is <URL>/config.json, its signature
-	// <URL>/config.json.sig, and lists are resolved relative to <URL>.
+	// "http", "s3://bucket/prefix/" for "s3". The manifest is
+	// <URL>/config.json, its signature <URL>/config.json.sig, and lists are
+	// resolved relative to <URL>.
 	URL string `json:"url"`
 	// Manifest overrides the manifest file name (default "config.json").
 	Manifest string `json:"manifest,omitempty"`
 	// Timeout for a single fetch. Default 30s.
 	Timeout *Duration `json:"timeout,omitempty"`
+
+	// The fields below apply to type "s3" only. Credentials always come from
+	// the AWS SDK default chain (environment, shared config/credentials
+	// files, web identity / IRSA, ECS task role, EC2 instance role via
+	// IMDSv2); they are never stored in this file.
+
+	// Region of the bucket. Default: from the SDK chain (AWS_REGION, shared
+	// config, EC2 instance metadata); "us-east-1" when Endpoint is set and
+	// nothing else resolves. Cloudflare R2 uses "auto".
+	Region string `json:"region,omitempty"`
+	// Endpoint overrides the S3 endpoint for S3-compatible services, e.g.
+	// "https://<account>.r2.cloudflarestorage.com" or "http://minio:9000".
+	Endpoint string `json:"endpoint,omitempty"`
+	// PathStyle selects path-style addressing (endpoint/bucket/key) instead
+	// of virtual-hosted style (bucket.endpoint/key). Usually needed for MinIO.
+	PathStyle bool `json:"path_style,omitempty"`
+	// Profile selects a named profile from the shared AWS config files.
+	Profile string `json:"profile,omitempty"`
 }
 
 // Trigger types.

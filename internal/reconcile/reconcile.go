@@ -16,6 +16,7 @@ import (
 	"log/slog"
 	"net/netip"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -35,14 +36,17 @@ const SignatureSuffix = ".sig"
 
 // Deps are the agent's collaborators.
 type Deps struct {
-	Config   *config.AgentConfig
-	Source   source.Source // may be nil for apply-baseline
-	Applier  apply.Applier
-	Store    *state.Store
-	Verifier *sign.Verifier
-	Reporter *report.Reporter
-	Log      *slog.Logger
-	Now      func() time.Time
+	Config *config.AgentConfig
+	Source source.Source // may be nil for apply-baseline
+	// ListSource opens the source for a list's `source` override (spec 4.4).
+	// Nil means overrides are not supported and such lists are rejected.
+	ListSource func(ctx context.Context, override string) (source.Source, error)
+	Applier    apply.Applier
+	Store      *state.Store
+	Verifier   *sign.Verifier
+	Reporter   *report.Reporter
+	Log        *slog.Logger
+	Now        func() time.Time
 }
 
 // Agent holds the in-memory view of what is applied.
@@ -326,15 +330,25 @@ func (d *desired) addList(name, sha string, raw []byte) error {
 // listBytes returns a list's content from the local cache or the source,
 // verifying its hash before caching (spec 4.4).
 func (a *Agent) listBytes(ctx context.Context, name string, ref config.ListRef) ([]byte, error) {
+	src := a.d.Source
 	if ref.Source != "" {
-		return nil, fmt.Errorf("list %q: per-list source override is not supported yet", name)
+		if err := a.checkOverride(ref.Source); err != nil {
+			return nil, fmt.Errorf("list %q: %w", name, err)
+		}
+		if a.d.ListSource == nil {
+			return nil, fmt.Errorf("list %q: per-list source overrides are not supported", name)
+		}
+		var err error
+		if src, err = a.d.ListSource(ctx, ref.Source); err != nil {
+			return nil, fmt.Errorf("list %q source: %w", name, err)
+		}
 	}
 	if b, err := a.d.Store.GetList(ref.SHA256); err == nil {
 		return b, nil
 	} else if !errors.Is(err, state.ErrNotFound) && !errors.Is(err, state.ErrCorrupt) {
 		return nil, fmt.Errorf("list %q cache: %w", name, err)
 	}
-	b, _, _, err := a.d.Source.Fetch(ctx, ref.Ref, "")
+	b, _, _, err := src.Fetch(ctx, ref.Ref, "")
 	if err != nil {
 		return nil, fmt.Errorf("fetch list %q: %w", name, err)
 	}
@@ -616,4 +630,17 @@ func safeListConflicts(m *config.Manifest, byName map[string]lists.List, safe []
 		}
 	}
 	return warns
+}
+
+// checkOverride limits where a signed manifest may point list downloads.
+// Lists are hash-pinned, so an override cannot change what is enforced, but
+// the agent should not read arbitrary local files on a remote document's
+// say-so: local paths are only allowed when the main source is itself local.
+func (a *Agent) checkOverride(override string) error {
+	lower := strings.ToLower(override)
+	local := strings.HasPrefix(lower, "file://") || !strings.Contains(lower, "://")
+	if local && a.d.Config.Source.Type != config.SourceFile {
+		return fmt.Errorf("list source %q: local paths are only allowed when the agent's source is a file source", override)
+	}
+	return nil
 }

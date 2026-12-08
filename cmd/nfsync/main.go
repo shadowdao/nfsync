@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -28,8 +29,7 @@ import (
 	"github.com/shadowdao/nfsync/internal/report"
 	"github.com/shadowdao/nfsync/internal/sign"
 	"github.com/shadowdao/nfsync/internal/source"
-	"github.com/shadowdao/nfsync/internal/source/file"
-	"github.com/shadowdao/nfsync/internal/source/httpsrc"
+	"github.com/shadowdao/nfsync/internal/source/open"
 	"github.com/shadowdao/nfsync/internal/state"
 	"github.com/shadowdao/nfsync/internal/trigger"
 )
@@ -103,15 +103,40 @@ func agentFlags(fs *flag.FlagSet) (cfgPath *string, get func() config.AgentFlags
 	table := fs.String("table-name", "", "nftables table to own")
 	listen := fs.String("listen", "", "status listen address")
 	inbound := fs.String("default-inbound", "", "drop|accept")
+	region := fs.String("source-region", "", "s3 source region")
+	endpoint := fs.String("source-endpoint", "", "s3 endpoint override (R2, MinIO)")
+	profile := fs.String("source-profile", "", "AWS shared-config profile for the s3 source")
+	var pathStyle optBool
+	fs.Var(&pathStyle, "source-path-style", "s3 path-style addressing (true|false)")
 	var keys, safe multiFlag
 	fs.Var(&keys, "public-key", "trusted key as key_id:base64 (repeatable)")
 	fs.Var(&safe, "safe-list", "safe-list entry name:proto:ports:sources (repeatable)")
 	return cfgPath, func() config.AgentFlags {
 		return config.AgentFlags{Environment: *env, SourceURL: *srcURL, StateDir: *stateDir,
 			TableName: *table, Listen: *listen, DefaultInbound: *inbound,
-			PublicKeys: keys, SafeList: safe}
+			PublicKeys: keys, SafeList: safe, SourceRegion: *region, SourceEndpoint: *endpoint,
+			SourceProfile: *profile, SourcePathStyle: pathStyle.p}
 	}
 }
+
+// optBool is a bool flag that records whether it was set.
+type optBool struct{ p *bool }
+
+func (o *optBool) String() string {
+	if o.p == nil {
+		return ""
+	}
+	return strconv.FormatBool(*o.p)
+}
+func (o *optBool) Set(v string) error {
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		return err
+	}
+	o.p = &b
+	return nil
+}
+func (o *optBool) IsBoolFlag() bool { return true }
 
 type multiFlag []string
 
@@ -164,14 +189,18 @@ func buildAgent(cfg *config.AgentConfig, log *slog.Logger, withSource bool) (*re
 		return nil, nil, err
 	}
 	var src source.Source
+	var listSource func(context.Context, string) (source.Source, error)
 	if withSource {
-		if src, err = newSource(cfg); err != nil {
+		cache, err := open.NewCache(context.Background(), cfg.Source, open.Options{UserAgent: "nfsync/" + version})
+		if err != nil {
 			return nil, nil, err
 		}
+		src = cache.Main()
+		listSource = cache.For
 	}
 	rep := report.New(version)
-	a := reconcile.New(reconcile.Deps{Config: cfg, Source: src, Applier: app, Store: store,
-		Verifier: verifier, Reporter: rep, Log: log})
+	a := reconcile.New(reconcile.Deps{Config: cfg, Source: src, ListSource: listSource, Applier: app,
+		Store: store, Verifier: verifier, Reporter: rep, Log: log})
 	return a, rep, nil
 }
 
@@ -181,21 +210,6 @@ func newApplier(cfg *config.AgentConfig) (apply.Applier, error) {
 		return nftables.New(nftables.Options{Table: cfg.TableName, TextRenderer: render.Text})
 	default:
 		return nil, fmt.Errorf("backend %q: %w", cfg.Backend, config.ErrNotImplemented)
-	}
-}
-
-func newSource(cfg *config.AgentConfig) (source.Source, error) {
-	timeout := 30 * time.Second
-	if cfg.Source.Timeout != nil {
-		timeout = cfg.Source.Timeout.Duration
-	}
-	switch cfg.Source.Type {
-	case config.SourceFile:
-		return file.New(strings.TrimPrefix(cfg.Source.URL, "file://")), nil
-	case config.SourceHTTP:
-		return httpsrc.New(cfg.Source.URL, httpsrc.Options{Timeout: timeout, UserAgent: "nfsync/" + version})
-	default:
-		return nil, fmt.Errorf("source type %q: %w", cfg.Source.Type, config.ErrNotImplemented)
 	}
 }
 

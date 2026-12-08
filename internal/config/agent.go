@@ -34,7 +34,7 @@ const (
 const (
 	SourceFile   = "file"
 	SourceHTTP   = "http"
-	SourceS3     = "s3"     // M2, not yet implemented
+	SourceS3     = "s3"
 	SourceConsul = "consul" // later, not yet implemented
 )
 
@@ -55,6 +55,10 @@ type AgentFlags struct {
 	SourceURL              string         // --source-url
 	SourceManifest         string         // --source-manifest
 	SourceTimeout          *time.Duration // --source-timeout
+	SourceRegion           string         // --source-region (s3)
+	SourceEndpoint         string         // --source-endpoint (s3)
+	SourcePathStyle        *bool          // --source-path-style (s3)
+	SourceProfile          string         // --source-profile (s3)
 	TriggerType            string         // --trigger
 	TriggerInterval        *time.Duration // --interval
 	JitterPercent          *int           // --jitter-percent
@@ -96,10 +100,14 @@ type AgentFlags struct {
 //	NFSYNC_ENVIRONMENT               environment
 //	NFSYNC_MODE                      mode ("filter")
 //	NFSYNC_BACKEND                   backend ("nftables")
-//	NFSYNC_SOURCE_TYPE               source.type ("file" | "http")
+//	NFSYNC_SOURCE_TYPE               source.type ("file" | "http" | "s3")
 //	NFSYNC_SOURCE_URL                source.url
 //	NFSYNC_SOURCE_MANIFEST           source.manifest
 //	NFSYNC_SOURCE_TIMEOUT            source.timeout (Go duration, "30s")
+//	NFSYNC_SOURCE_REGION             source.region (s3)
+//	NFSYNC_SOURCE_ENDPOINT           source.endpoint (s3)
+//	NFSYNC_SOURCE_PATH_STYLE         source.path_style (s3; true/false)
+//	NFSYNC_SOURCE_PROFILE            source.profile (s3)
 //	NFSYNC_TRIGGER_TYPE              trigger.type ("static" | "pull")
 //	NFSYNC_TRIGGER_INTERVAL          trigger.interval (Go duration)
 //	NFSYNC_TRIGGER_JITTER_PERCENT    trigger.jitter_percent (integer)
@@ -240,6 +248,10 @@ func applyEnv(c *AgentConfig, env map[string]string, errs *Errors) []safeOrigin 
 	str("NFSYNC_SOURCE_URL", &c.Source.URL)
 	str("NFSYNC_SOURCE_MANIFEST", &c.Source.Manifest)
 	dur("NFSYNC_SOURCE_TIMEOUT", &c.Source.Timeout)
+	str("NFSYNC_SOURCE_REGION", &c.Source.Region)
+	str("NFSYNC_SOURCE_ENDPOINT", &c.Source.Endpoint)
+	boolean("NFSYNC_SOURCE_PATH_STYLE", &c.Source.PathStyle)
+	str("NFSYNC_SOURCE_PROFILE", &c.Source.Profile)
 	str("NFSYNC_TRIGGER_TYPE", &c.Trigger.Type)
 	dur("NFSYNC_TRIGGER_INTERVAL", &c.Trigger.Interval)
 	integer("NFSYNC_TRIGGER_JITTER_PERCENT", &c.Trigger.JitterPercent)
@@ -295,6 +307,12 @@ func applyFlags(c *AgentConfig, f AgentFlags, errs *Errors) []safeOrigin {
 	str(f.SourceURL, &c.Source.URL)
 	str(f.SourceManifest, &c.Source.Manifest)
 	dur(f.SourceTimeout, &c.Source.Timeout, "--source-timeout")
+	str(f.SourceRegion, &c.Source.Region)
+	str(f.SourceEndpoint, &c.Source.Endpoint)
+	if f.SourcePathStyle != nil {
+		c.Source.PathStyle = *f.SourcePathStyle
+	}
+	str(f.SourceProfile, &c.Source.Profile)
 	str(f.TriggerType, &c.Trigger.Type)
 	dur(f.TriggerInterval, &c.Trigger.Interval, "--interval")
 	if f.JitterPercent != nil {
@@ -565,17 +583,20 @@ func ValidateAgentConfig(c *AgentConfig) error {
 	}
 
 	switch c.Source.Type {
-	case SourceFile, SourceHTTP:
-	case SourceS3, SourceConsul:
+	case SourceFile, SourceHTTP, SourceS3:
+	case SourceConsul:
 		errs.addf("source.type", ErrNotImplemented, "%q is %v", c.Source.Type, ErrNotImplemented)
 	case "":
 		errs.add("source.type", "must be set (or inferable from source.url)", nil)
 	default:
-		errs.addf("source.type", nil, "invalid source type %q: must be %q or %q", c.Source.Type, SourceFile, SourceHTTP)
+		errs.addf("source.type", nil, "invalid source type %q: must be %q, %q or %q", c.Source.Type, SourceFile, SourceHTTP, SourceS3)
 	}
 	if strings.TrimSpace(c.Source.URL) == "" {
 		errs.add("source.url", "must not be empty", nil)
+	} else {
+		validateSourceURL(&c.Source, &errs)
 	}
+	validateS3Settings(&c.Source, &errs)
 	if m := c.Source.Manifest; m == "" || strings.ContainsAny(m, `/\`) || m == "." || m == ".." {
 		errs.addf("source.manifest", nil, "must be a plain file name, got %q", m)
 	}
