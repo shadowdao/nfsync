@@ -1,24 +1,154 @@
 # nfsync
 
-Keeps nftables IP allow/deny filtering in sync across Linux hosts from a central,
-version-controlled, signed configuration source, without redeploying infrastructure.
+nfsync keeps nftables IP filtering (allow lists and block lists) in sync across many Linux hosts.
+You author policies and IP lists in git, sign them, and publish them to a file share, a web server or
+an S3 bucket. An agent on each host pulls the published config, checks it, and applies it to the
+kernel atomically. Nothing is redeployed and no cloud firewall API is involved.
 
-**Status:** early development (milestone M1). See [`nfsync-spec.md`](nfsync-spec.md) for the
-design; section 18 records the decisions made so far.
+> **Status:** under active development (milestone M2 of 6). Interfaces may still change. The design is
+> in [`nfsync-spec.md`](nfsync-spec.md); section 18 records the decisions made so far.
 
-- Single static Go binary (`linux/amd64`, `linux/arm64`), no runtime dependencies: rules are
-  applied over netlink.
-- Owns only `table inet nfsync`; coexists with Docker, Kubernetes, fail2ban and others.
-- Fails closed by default, with a local, never-remote safe list for management access.
+## Why
 
-## Building
+- Cloud security groups have rule limits, are tied to one provider, and need API access or a deploy to
+  change.
+- nfsync works the same on AWS, other clouds and bare metal: anything running Linux with nf_tables.
+- Lists are reviewed in pull requests, validated in CI, signed, and versioned. Hosts only ever enforce
+  a config that a trusted key signed.
+
+## How it works
+
+```
+ author (git + CI)                   publish                       every host
+ ─────────────────                   ───────                       ──────────
+ policies + IP lists  ── sign ──►  config.json        ◄── pull ──  nfsync agent
+                                    config.json.sig                 verify → validate → apply
+                                    lists/<name>.<sha256>.txt       (one atomic nftables transaction)
+```
+
+On every pass the agent:
+
+1. Fetches `config.json` (skipped cheaply if unchanged) and its detached signature `config.json.sig`.
+2. Verifies the ed25519 signature **before** parsing anything, then checks the environment name, the
+   expiry date and that the version is not older than the last applied one.
+3. Downloads only the lists whose sha256 it doesn't already have, and checks each hash.
+4. Validates everything (unknown fields, missing lists, empty allow lists, overlapping ports, ...).
+5. Renders the ruleset and applies it to the kernel in one atomic transaction.
+6. Saves the bundle as *last-known-good*, so a reboot or a source outage keeps enforcing it.
+
+If any step fails, the running rules stay exactly as they were and the error shows up in `/status`.
+
+### What gets enforced
+
+nfsync owns one table, `table inet nfsync`, and never touches other tables, so it coexists with
+Docker, Kubernetes, fail2ban and firewalld. For traffic addressed to the host, evaluation order is:
+
+1. Loopback and essential ICMP/ICMPv6/DHCP: accepted.
+2. **Safe list** (local only, never from the remote config): accepted. This keeps SSH, health checks
+   and the like reachable no matter what the remote config says.
+3. Per policy, on the policy's ports: **deny** lists drop, then **allow** lists accept, then the
+   policy's default (`allow_listed` drops, `deny_listed` accepts).
+4. Established and related traffic: accepted.
+5. Everything else: dropped (or accepted with `default_inbound: accept`).
+
+Policies are checked on every packet, before established traffic is accepted. So blocking an IP also
+cuts its connections that are already open, on the very next packet.
+
+Filtering happens before Docker or kube-proxy redirect traffic to containers. Ports published by
+containers and Kubernetes NodePorts are therefore filtered on the port the client actually used.
+
+### Failure behaviour
+
+| Situation | What happens |
+|---|---|
+| First boot, nothing applied yet | Baseline: drop all inbound except the safe list. `/healthz` returns 503. |
+| Config source unreachable | Keep enforcing last-known-good. Healthy, but `/status` reports `stale_seconds`. |
+| New config is invalid, badly signed or tampered | Rejected; running rules unchanged; error in `/status`. |
+| Agent crashes or restarts | Kernel rules stay in place. |
+| Host reboots | `nfsync-baseline.service` restores last-known-good early in boot (re-verified), otherwise the baseline. |
+| A policy's `max_staleness` is exceeded | That policy fails closed (or open, only if the local config allows it). |
+
+## Install
+
+nfsync is a single static binary with no runtime dependencies (it talks to the kernel over netlink; the
+`nft` tool is optional). Supported: Ubuntu 20.04+, Debian 11+, Amazon Linux 2023+, AlmaLinux 8+,
+Rocky Linux 8+, on `amd64` and `arm64`. It needs `CAP_NET_ADMIN`.
 
 ```sh
-make build        # bin/nfsync
-make build-all    # dist/nfsync-linux-{amd64,arm64}
-make test         # unit tests
-make integration  # nftables tests in a disposable container (needs Docker)
+make build-all                         # dist/nfsync-linux-amd64, dist/nfsync-linux-arm64
+install -m 0755 dist/nfsync-linux-amd64 /usr/bin/nfsync
+install -d -m 0700 /etc/nfsync
+install -m 0600 packaging/examples/agent.json /etc/nfsync/agent.json   # then edit it
+install -m 0644 packaging/systemd/*.service /etc/systemd/system/
+systemctl enable --now nfsync-baseline.service nfsync.service
 ```
+
+Packages (`.deb`/`.rpm`) and release binaries will come with the first tagged release.
+
+## Quick start
+
+On your workstation or in CI:
+
+```sh
+nfsync keygen --key-id prod-2026 --out prod-2026.pem    # keep the .pem secret; prints the public key
+nfsync hash lists/blocklist.txt                         # sha256 to put in config.json
+nfsync validate config.json                             # offline checks, with JSON paths in errors
+nfsync sign --key prod-2026.pem config.json             # writes config.json.sig
+```
+
+Then publish the files to your source (see the source guides below) and point the agents at it in
+`/etc/nfsync/agent.json`:
+
+```json
+{
+  "environment": "prod",
+  "source": { "url": "https://config.example.com/nfsync/prod/" },
+  "signing": { "public_keys": [ { "key_id": "prod-2026", "public_key": "<printed by keygen>" } ] },
+  "safe_list": [ { "name": "ssh", "proto": "tcp", "ports": [22], "sources": ["10.0.0.0/8"] } ]
+}
+```
+
+On a host:
+
+```sh
+nfsync render --config /etc/nfsync/agent.json config.json   # dry run: print the ruleset
+nfsync run --once                                           # one reconcile, then exit
+nfsync status                                               # what the running agent enforces
+```
+
+## Documentation
+
+- [Config sources](docs/sources/README.md): how the agent finds the config, and what to publish.
+  - [Local directory (`file`)](docs/sources/file.md)
+  - [HTTP / HTTPS (`http`)](docs/sources/http.md)
+  - [S3, Cloudflare R2, MinIO (`s3`)](docs/sources/s3.md)
+- [Agent configuration reference](docs/agent-config.md): every setting, its env var and default.
+- [Writing and publishing a config](docs/publishing.md): manifest, lists, signing, publish order.
+- [Design specification](nfsync-spec.md)
+
+## Commands
+
+| Command | Purpose |
+|---|---|
+| `nfsync run [--once]` | The agent: reconcile on a timer (or once), serve `/healthz` and `/status`, repair drift. |
+| `nfsync apply-baseline` | Early-boot oneshot: last-known-good if valid, otherwise drop-all plus the safe list. |
+| `nfsync status` | Print the local agent's `/status`. |
+| `nfsync validate <config.json>` | Offline validation; checks local list files and hashes too. |
+| `nfsync render <config.json>` | Print the nftables ruleset for a config (or `--baseline`). |
+| `nfsync keygen` / `sign` / `hash` | Signing keys, detached signatures, list hashes. |
+| `nfsync schema [--agent]` | JSON Schema for the manifest (or the agent config). |
+
+Planned (M3): `build`, `diff` and `publish` for CI pipelines.
+
+## Development
+
+```sh
+make test            # unit tests, no privileges
+make integration     # real nftables in a disposable Docker container (CAP_NET_ADMIN)
+make s3-integration  # S3 source against MinIO in Docker
+```
+
+CI runs on Gitea Actions for `amd64` and `arm64`.
 
 ## Licence
 

@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/shadowdao/nfsync/internal/source"
@@ -77,5 +78,31 @@ func TestHTTPSource(t *testing.T) {
 	}
 	if _, err := httpsrc.New("ftp://x", httpsrc.Options{}); err == nil {
 		t.Fatal("ftp accepted")
+	}
+}
+
+// Credentials in the base URL are sent as HTTP basic auth and never appear
+// in error messages.
+func TestHTTPSourceBasicAuth(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if u, p, ok := r.BasicAuth(); !ok || u != "agent" || p != "s3cret" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+	authed := strings.Replace(srv.URL, "http://", "http://agent:s3cret@", 1)
+	s, err := httpsrc.New(authed+"/base", httpsrc.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data, _, _, err := s.Fetch(context.Background(), "config.json", ""); err != nil || string(data) != "ok" {
+		t.Fatalf("authed fetch: %q %v", data, err)
+	}
+	bad, _ := httpsrc.New(strings.Replace(srv.URL, "http://", "http://agent:wrong@", 1)+"/base", httpsrc.Options{})
+	_, _, _, err = bad.Fetch(context.Background(), "config.json", "")
+	if err == nil || strings.Contains(err.Error(), "wrong") {
+		t.Fatalf("want 401 error without the password, got %v", err)
 	}
 }
