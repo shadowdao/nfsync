@@ -358,7 +358,7 @@ func TestApplyWithoutKernelTimeoutSupport(t *testing.T) {
 	if err := a2.Apply(ctx, rs); !errors.Is(err, unix.ENOMEM) {
 		t.Fatalf("err %v", err)
 	}
-	if n := slices.Index(k2.calls, "delete table 1 nfsync"); n < 0 || strings.Count(strings.Join(k2.calls, "\n"), "delete table") != 1 {
+	if n := slices.Index(k2.calls, "add chain nfsync prerouting base=true"); n < 0 || strings.Count(strings.Join(k2.calls, "\n"), "add chain nfsync prerouting") != 1 {
 		t.Fatalf("calls %q", k2.calls)
 	}
 }

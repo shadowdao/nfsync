@@ -129,6 +129,8 @@ const (
 type Conn interface {
 	AddTable(*nft.Table) *nft.Table
 	DelTable(*nft.Table)
+	DelSet(*nft.Set)
+	DelChain(*nft.Chain)
 	AddSet(*nft.Set, []nft.SetElement) error
 	SetAddElements(*nft.Set, []nft.SetElement) error
 	FlushSet(*nft.Set)
@@ -459,7 +461,11 @@ func (a *Applier) applyPrepared(ctx context.Context, rs *ir.Ruleset, now time.Ti
 		return ApplyStats{}, "", fmt.Errorf("nftables: netlink: %w", err)
 	}
 	defer func() { _ = c.CloseLasting() }()
-	if err := p.enqueue(c, a.opts.ElementsPerMessage); err != nil {
+	inv, err := readInventory(c, p.table)
+	if err != nil {
+		return ApplyStats{}, "", fmt.Errorf("nftables: %w", err)
+	}
+	if err := p.enqueueReplace(c, inv, a.opts.ElementsPerMessage); err != nil {
 		return ApplyStats{}, "", fmt.Errorf("nftables: building batch: %w", err)
 	}
 	if err := c.Flush(); err != nil {
@@ -495,11 +501,9 @@ func (e *ApplyError) Error() string {
 
 func (e *ApplyError) Unwrap() error { return e.Err }
 
-// enqueue adds the whole program to c's pending batch.
-func (p *program) enqueue(c Conn, perMsg int) error {
-	c.AddTable(p.table)
-	c.DelTable(p.table)
-	c.AddTable(p.table)
+// enqueueBody adds the program's sets, chains and rules to c's pending
+// batch (the table itself is enqueued by enqueueReplace).
+func (p *program) enqueueBody(c Conn, perMsg int) error {
 	for _, sp := range p.sets {
 		if err := c.AddSet(sp.set, nil); err != nil {
 			return fmt.Errorf("set %q: %w", sp.set.Name, err)

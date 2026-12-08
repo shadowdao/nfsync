@@ -203,6 +203,8 @@ func (c *fakeConn) SetComments(t *nft.Table) (map[string]string, error) {
 	return out, nil
 }
 
+// AddChain creates the chain or, like the kernel (no NLM_F_EXCL), updates
+// an existing one in place; changing a base chain's hook is refused.
 func (c *fakeConn) AddChain(ch *nft.Chain) *nft.Chain {
 	c.rec("add chain %s %s base=%v", ch.Table.Name, ch.Name, ch.Hooknum != nil)
 	cp := *ch
@@ -211,10 +213,91 @@ func (c *fakeConn) AddChain(ch *nft.Chain) *nft.Chain {
 		if t == nil {
 			return errors.New("ENOENT table")
 		}
+		for i, have := range t.chains {
+			if have.Name != cp.Name {
+				continue
+			}
+			if (have.Hooknum == nil) != (cp.Hooknum == nil) || (cp.Hooknum != nil && !sameHook(have, &cp)) {
+				return errors.New("EEXIST/EOPNOTSUPP: chain hook change")
+			}
+			t.chains[i] = &cp
+			return nil
+		}
 		t.chains = append(t.chains, &cp)
 		return nil
 	})
 	return ch
+}
+
+func (c *fakeConn) DelChain(ch *nft.Chain) {
+	c.rec("delete chain %s %s", ch.Table.Name, ch.Name)
+	name, table := ch.Name, ch.Table.Name
+	c.queue(func(ts map[string]*fakeTable) error {
+		t := ts[table]
+		if t == nil {
+			return errors.New("ENOENT table")
+		}
+		if len(t.rules[name]) > 0 {
+			return errors.New("EBUSY: chain has rules")
+		}
+		for _, rs := range t.rules {
+			for _, r := range rs {
+				if jumpsTo(r, name) {
+					return errors.New("EBUSY: chain is a jump target")
+				}
+			}
+		}
+		i := slices.IndexFunc(t.chains, func(ch *nft.Chain) bool { return ch.Name == name })
+		if i < 0 {
+			return errors.New("ENOENT chain")
+		}
+		t.chains = slices.Delete(t.chains, i, i+1)
+		delete(t.rules, name)
+		return nil
+	})
+}
+
+func (c *fakeConn) DelSet(s *nft.Set) {
+	c.rec("delete set %s %s", s.Table.Name, s.Name)
+	name, table := s.Name, s.Table.Name
+	c.queue(func(ts map[string]*fakeTable) error {
+		t := ts[table]
+		if t == nil {
+			return errors.New("ENOENT table")
+		}
+		for _, rs := range t.rules {
+			for _, r := range rs {
+				if usesSet(r, name) {
+					return errors.New("EBUSY: set in use")
+				}
+			}
+		}
+		i := slices.IndexFunc(t.sets, func(fs *fakeSet) bool { return fs.set.Name == name && !fs.set.Anonymous })
+		if i < 0 {
+			return errors.New("ENOENT set")
+		}
+		t.sets = slices.Delete(t.sets, i, i+1)
+		return nil
+	})
+}
+
+// jumpsTo / usesSet: does r reference chain / named set?
+func jumpsTo(r *nft.Rule, chain string) bool {
+	for _, e := range r.Exprs {
+		if v, ok := e.(*expr.Verdict); ok && v.Chain == chain {
+			return true
+		}
+	}
+	return false
+}
+
+func usesSet(r *nft.Rule, set string) bool {
+	for _, e := range r.Exprs {
+		if l, ok := e.(*expr.Lookup); ok && l.SetName == set {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *fakeConn) AddRule(r *nft.Rule) *nft.Rule {

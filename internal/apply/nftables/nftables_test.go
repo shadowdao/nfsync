@@ -350,8 +350,8 @@ func TestApplyBatchShape(t *testing.T) {
 		t.Fatal(err)
 	}
 	calls := k.calls
-	if len(calls) < 3 || calls[0] != "add table 1 nfsync" || calls[1] != "delete table 1 nfsync" || calls[2] != "add table 1 nfsync" {
-		t.Fatalf("batch must start add/delete/add table, got %q", calls[:3])
+	if len(calls) < 2 || calls[0] != "add table 1 nfsync" || slices.Contains(calls, "delete table 1 nfsync") {
+		t.Fatalf("batch must start with add table and never delete it, got %q", calls)
 	}
 	if calls[len(calls)-1] != "flush" || slices.Index(calls, "flush") != len(calls)-1 {
 		t.Fatalf("exactly one flush at the end: %q", calls)

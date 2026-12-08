@@ -190,8 +190,6 @@ func TestElementSyncFallbacks(t *testing.T) {
 		}, mutate: func(rs *ir.Ruleset) { rs.Sets[2].Elements = pfx("198.51.100.0/24") }, reason: "marker chain nfsync_meta missing"},
 		{name: "table gone", kernel: func(k *fakeKernel) { delete(k.tables, "nfsync") },
 			mutate: func(rs *ir.Ruleset) {}, reason: "table does not exist"},
-		{name: "read error", kernel: func(k *fakeKernel) { k.failList = errors.New("EPERM") },
-			mutate: func(rs *ir.Ruleset) { rs.Sets[2].Elements = pfx("198.51.100.0/24") }, reason: "reading kernel state"},
 		{name: "element batch rejected", kernel: func(k *fakeKernel) {
 			n := 0
 			k.beforeFlush = func() {
@@ -243,8 +241,8 @@ func TestElementSyncFallbacks(t *testing.T) {
 				t.Errorf("SetsChanged %d", st.SetsChanged)
 			}
 			// The (last) batch is a full replace.
-			last := slices.Index(k.calls, "delete table 1 nfsync")
-			if last < 0 {
+			last := slices.Index(k.calls, "add chain nfsync prerouting base=true")
+			if last < 0 || slices.Contains(k.calls, "delete table 1 nfsync") {
 				t.Fatalf("no full replace in %q", k.calls)
 			}
 			if tc.check != nil {
