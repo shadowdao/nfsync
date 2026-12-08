@@ -4,7 +4,7 @@
 # validate, apply-baseline, run --once (file source), last-known-good reload,
 # rejection of a tampered manifest, the rollback timer (a structural change
 # whose self-check fails is reverted and not persisted), and the /healthz
-# semantics.
+# semantics and the /metrics endpoint.
 set -euo pipefail
 
 bin=/tmp/nfsync
@@ -110,6 +110,18 @@ grep -A3 '"conntrack": {' <<<"$status" | grep -q '"supported": true' || fail "co
 grep -q 'revocation capabilities' "$w/daemon.log" || fail "capability detection not logged"
 grep -q '"last_error"' <<<"$status" || fail "source outage not reported"
 nftq '198.51.100.0/24' list set inet nfsync list_block_v4 || fail "outage changed enforcement"
+# Prometheus metrics on the same listener (spec 11).
+ctype=$(curl -fsS -o "$w/metrics" -w '%{content_type}' http://127.0.0.1:19180/metrics) || fail "GET /metrics failed"
+grep -q 'version=0.0.4' <<<"$ctype" || fail "metrics content type: $ctype"
+metric() { grep -E "^$1 " "$w/metrics" | awk '{print $2}'; }
+[ "$(metric nfsync_configured)" = 1 ] || fail "metrics: configured != 1: $(cat "$w/metrics")"
+[ "$(metric nfsync_config_version)" = 5 ] || fail "metrics: config_version != 5: $(cat "$w/metrics")"
+[ "$(metric 'nfsync_enforcement\{mode="closed"\}')" = 1 ] || fail "metrics: enforcement not closed"
+applies=$(grep -E '^nfsync_apply_total\{mode="(full|elements|noop)"\} ' "$w/metrics" | awk '{s += $2} END {print s + 0}')
+[ "$applies" -ge 1 ] || fail "metrics: apply_total = $applies: $(cat "$w/metrics")"
+grep -q '^# TYPE nfsync_apply_total counter$' "$w/metrics" || fail "metrics: apply_total not a counter"
+grep -q '^nfsync_build_info{version=' "$w/metrics" || fail "metrics: no build_info"
+[ "$(metric 'nfsync_revocation_capability\{method="conntrack"\}')" = 1 ] || fail "metrics: conntrack capability not 1"
 kill $pid
 wait $pid 2>/dev/null || true
 nft list table inet nfsync >/dev/null || fail "table removed on shutdown"

@@ -1,4 +1,4 @@
-// Package report serves /healthz and /status (spec section 11) and holds the
+// Package report serves /healthz, /status and /metrics (spec section 11) and holds the
 // agent's observable state.
 package report
 
@@ -129,12 +129,14 @@ type ListStatus struct {
 type Reporter struct {
 	mu  sync.RWMutex
 	st  Status
+	c   counters // cumulative, for /metrics only
 	now func() time.Time
 }
 
 // New returns a Reporter in the baseline (never configured) state.
 func New(agentVersion string) *Reporter {
-	return &Reporter{st: Status{Enforcement: EnforcementBaseline, AgentVersion: agentVersion}, now: time.Now}
+	return &Reporter{st: Status{Enforcement: EnforcementBaseline, AgentVersion: agentVersion},
+		c: counters{startTime: time.Now()}, now: time.Now}
 }
 
 // Update mutates the status under the lock.
@@ -179,7 +181,8 @@ func (r *Reporter) Snapshot() Status {
 	return s
 }
 
-// Handler serves /healthz and /status.
+// Handler serves /healthz, /status and /metrics (Prometheus text format,
+// see metrics.go).
 //
 // /healthz is 503 only when the agent has never applied a config (baseline);
 // a stale but enforced config is healthy (spec 6, "Health semantics").
@@ -201,6 +204,7 @@ func (r *Reporter) Handler() http.Handler {
 		enc.SetIndent("", "  ")
 		enc.Encode(r.Snapshot())
 	})
+	mux.HandleFunc("GET /metrics", r.serveMetrics)
 	return mux
 }
 

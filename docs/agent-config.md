@@ -74,7 +74,7 @@ the baseline ruleset or the configuration errors. The JSON Schema is `nfsync sch
 | `allow_fail_open` | `NFSYNC_ALLOW_FAIL_OPEN` | `false` | If `false`, a manifest asking for `on_failure: "open"` is rejected. |
 | `state_dir` | `NFSYNC_STATE_DIR` / `--state-dir` | `/var/lib/nfsync` | Last-known-good bundle and list cache (created `0700`). |
 | `table_name` | `NFSYNC_TABLE_NAME` / `--table-name` | `nfsync` | The one nftables table (`inet` family) the agent owns. |
-| `listen` | `NFSYNC_LISTEN` / `--listen` | `127.0.0.1:9180` | Address for `/healthz` and `/status`. |
+| `listen` | `NFSYNC_LISTEN` / `--listen` | `127.0.0.1:9180` | Address for `/healthz`, `/status` and `/metrics`. |
 | `drift_check_interval` | `NFSYNC_DRIFT_CHECK_INTERVAL` | `30s` | How often to check the kernel table is still intact, and re-apply if not. |
 | `allowlist_shrink_percent` | `NFSYNC_ALLOWLIST_SHRINK_PERCENT` | `50` | Reject a config whose allow list shrinks by more than this percent vs. the last applied one **and** by at least 10 entries (small lists routinely change by large percentages). `0` disables. Emptying an allow list is always rejected. |
 | `force_version` | `NFSYNC_FORCE_VERSION` | `false` | Allow applying a lower `version` than the last applied one (emergency rollback). |
@@ -246,3 +246,87 @@ counts and changes, warnings, drift events, rollbacks (`rollbacks`, `last_rollba
 `revocation` (local settings, probed capabilities, and `last_run` with its trigger, duration,
 conntrack table size, per-policy candidates, kills and skipped limits, and errors). If a load balancer must reach it, set `listen` to a
 reachable address **and** add the load balancer's source range to the safe list.
+
+## Metrics
+
+`GET /metrics` on the same listener serves Prometheus metrics (text exposition format 0.0.4). It is
+always on and exposes nothing that `/status` does not already show. All values come from the same
+in-memory state as `/status`; counters (`_total`) count since the agent process started.
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `nfsync_build_info` | gauge | `version`, `goversion` | Always 1. |
+| `nfsync_start_time_seconds` | gauge | | Agent start (Unix time). |
+| `nfsync_configured` | gauge | | 1 when a config (fresh or last-known-good) is enforced, 0 in baseline. |
+| `nfsync_config_version` | gauge | | Enforced manifest `version` (absent in baseline). |
+| `nfsync_config_applied_timestamp_seconds` | gauge | | When the enforced version was first applied. |
+| `nfsync_source_last_success_timestamp_seconds` | gauge | | Last successful source contact (absent until the first one since start). |
+| `nfsync_stale_seconds` | gauge | | Seconds since that contact (absent until the first one). |
+| `nfsync_enforcement` | gauge | `mode` = `closed`\|`open`\|`baseline` | One-hot. `open`: a policy failed open. |
+| `nfsync_policy_state` | gauge | `policy`, `state` = `enforcing`\|`failed_closed`\|`failed_open` | One-hot per policy. |
+| `nfsync_list_prefixes` | gauge | `list`, `family` = `ipv4`\|`ipv6` | Prefixes in each applied list. |
+| `nfsync_warnings` | gauge | | Warnings for the applied config. |
+| `nfsync_last_error_timestamp_seconds` | gauge | | When the current `last_error` was recorded (absent when cleared). |
+| `nfsync_reconcile_total` | counter | `result` = `success`\|`unchanged`\|`error` | Reconcile passes. `success`: a new manifest was applied. |
+| `nfsync_last_reconcile_duration_seconds` | gauge | | Duration of the last pass. |
+| `nfsync_apply_total` | counter | `mode` = `full`\|`elements`\|`noop` | Successful kernel applies (including baseline, drift repair and rollback reverts). |
+| `nfsync_apply_duration_seconds` | gauge | | Duration of the last successful apply. |
+| `nfsync_apply_seconds_total` | counter | | Total time in successful applies (`rate()` / `rate(nfsync_apply_total)` = mean). |
+| `nfsync_rollbacks_total` | counter | | Structural changes reverted by the rollback timer. |
+| `nfsync_drift_events_total` | counter | | Kernel table found changed or missing and re-applied. |
+| `nfsync_revocation_runs_total` | counter | | Revocation runs. |
+| `nfsync_revoked_flows_total` | counter | | Conntrack entries removed by revocation. |
+| `nfsync_revoked_sockets_total` | counter | | TCP sockets destroyed by revocation. |
+| `nfsync_revocation_skipped_total` | counter | `policy` | Runs in which a policy's kills were skipped by `max_kills` / `max_conntrack_percent`. |
+| `nfsync_revocation_capability` | gauge | `method` = `conntrack`\|`sockets` | 1 when the layer is enabled locally and supported (probed at startup). |
+
+Per-rule packet/byte counters from the kernel are not exported: reading them back means a netlink
+dump of the table on every scrape (the applier's read-back also decodes every set element, tens of
+thousands per list). Use `nft list chain inet nfsync <chain>` on the host when you need them.
+
+### Scraping from a Prometheus server
+
+The listener binds `127.0.0.1:9180` by default, so a remote Prometheus cannot reach it. Bind a
+reachable address **and** add the Prometheus servers to the safe list, otherwise the agent's own
+firewall drops the scrape (for example when it is in baseline):
+
+```json
+{
+  "listen": "0.0.0.0:9180",
+  "safe_list": [
+    { "name": "prometheus", "proto": "tcp", "ports": [9180], "sources": ["10.0.9.0/28"] }
+  ]
+}
+```
+
+```yaml
+scrape_configs:
+  - job_name: nfsync
+    scrape_interval: 30s
+    static_configs:
+      - targets: ["web-1.internal:9180", "web-2.internal:9180"]
+```
+
+### Example alerts
+
+```yaml
+groups:
+  - name: nfsync
+    rules:
+      - alert: NfsyncNotConfigured # baseline only: drop all except the safe list
+        expr: nfsync_configured == 0
+        for: 10m
+      - alert: NfsyncStale # config source not reached for over an hour
+        expr: nfsync_stale_seconds > 3600
+        for: 5m
+      - alert: NfsyncNoSourceContactSinceStart # restarted during a source outage
+        expr: nfsync_configured == 1 unless on(instance, job) nfsync_source_last_success_timestamp_seconds
+        for: 1h
+      - alert: NfsyncRollback # a published structural change failed its self-check
+        expr: increase(nfsync_rollbacks_total[1h]) > 0
+      - alert: NfsyncFailedOpen
+        expr: nfsync_enforcement{mode="open"} == 1
+      - alert: NfsyncReconcileErrors
+        expr: increase(nfsync_reconcile_total{result="error"}[30m]) > 0 and on(instance, job) increase(nfsync_reconcile_total{result=~"success|unchanged"}[30m]) == 0
+        for: 30m
+```

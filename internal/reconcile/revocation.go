@@ -61,6 +61,7 @@ func (a *Agent) revokeLocked(ctx context.Context, before *appliedView, trigger s
 	if a.current != nil {
 		run.ConfigVersion = a.current.manifest.Version
 	}
+	a.d.Reporter.ObserveRevocation(run)
 	a.d.Reporter.Update(func(s *report.Status) {
 		s.FlowsKilled = uint64(run.FlowsKilled)
 		s.SocketsKilled = uint64(run.SocketsKilled)

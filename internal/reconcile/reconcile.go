@@ -162,6 +162,21 @@ func (a *Agent) LoadLastKnownGood(ctx context.Context) error {
 func (a *Agent) Reconcile(ctx context.Context) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	start, gen := time.Now(), a.generation
+	err := a.reconcilePass(ctx)
+	// The generation advances exactly when a new manifest was applied.
+	result := report.ReconcileUnchanged
+	switch {
+	case err != nil:
+		result = report.ReconcileError
+	case a.generation != gen:
+		result = report.ReconcileSuccess
+	}
+	a.d.Reporter.IncReconcile(result, time.Since(start))
+	return err
+}
+
+func (a *Agent) reconcilePass(ctx context.Context) error {
 	if a.revertTo != nil {
 		if err := a.applyLocked(ctx, a.revertTo); err != nil {
 			err = fmt.Errorf("rollback: re-apply previous ruleset: %w", err)
@@ -492,10 +507,25 @@ func (a *Agent) enforceLocked(ctx context.Context, des *desired) error {
 }
 
 func (a *Agent) applyLocked(ctx context.Context, rs *ir.Ruleset) error {
-	if err := a.d.Applier.Apply(ctx, rs); err != nil {
+	if err := a.applyKernel(ctx, rs); err != nil {
 		return err
 	}
 	a.applied = rs
+	return nil
+}
+
+// applyKernel is the only caller of Applier.Apply; it reports each
+// successful apply (path taken, duration) to the metrics.
+func (a *Agent) applyKernel(ctx context.Context, rs *ir.Ruleset) error {
+	start := time.Now()
+	if err := a.d.Applier.Apply(ctx, rs); err != nil {
+		return err
+	}
+	mode := ""
+	if m, ok := a.d.Applier.(interface{ LastApplyMode() string }); ok {
+		mode = m.LastApplyMode()
+	}
+	a.d.Reporter.ObserveApply(mode, time.Since(start))
 	return nil
 }
 
@@ -552,7 +582,7 @@ func (a *Agent) CheckDrift(ctx context.Context) (bool, error) {
 	}
 	a.d.Log.Warn("ruleset drift detected; re-applying", "table_present", cur != nil)
 	a.d.Reporter.Update(func(s *report.Status) { s.DriftEvents++ })
-	if err := a.d.Applier.Apply(ctx, a.applied); err != nil {
+	if err := a.applyKernel(ctx, a.applied); err != nil {
 		return true, fmt.Errorf("re-apply after drift: %w", err)
 	}
 	return true, nil
