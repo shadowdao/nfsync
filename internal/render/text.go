@@ -31,7 +31,7 @@ func Text(rs *ir.Ruleset) string {
 // close to `nft list table inet <name>` (tabs, one property per line, a
 // blank line between objects; nft >= 1.0 prints priority -150 as "mangle"
 // and adds counter values, so a comparison still needs a normalizer).
-// Within a rule, statements are printed in a fixed order: iif, fib,
+// Within a rule, statements are printed in a fixed order: iifname, fib,
 // meta nfproto, saddr set, ct direction, ct state, l4 match, counter,
 // verdict, comment.
 func TextBody(rs *ir.Ruleset) string {
@@ -112,7 +112,7 @@ func RuleText(r ir.Rule, fams map[string]ir.Family) string {
 	m := r.Match
 	var parts []string
 	if m.IIF != "" {
-		parts = append(parts, "iif "+strconv.Quote(m.IIF))
+		parts = append(parts, "iifname "+strconv.Quote(m.IIF))
 	}
 	if m.FibDaddrLocal {
 		parts = append(parts, "fib daddr type local")

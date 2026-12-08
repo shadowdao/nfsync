@@ -62,7 +62,7 @@ table inet nfsync {
 	}
 
 	chain inbound {
-		iif "lo" accept
+		iifname "lo" accept
 		icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept comment "essential:icmpv6"
 		icmp type { destination-unreachable, time-exceeded, parameter-problem } accept comment "essential:icmp"
 		meta nfproto ipv4 udp sport 67 udp dport 68 accept comment "essential:dhcpv4-client"

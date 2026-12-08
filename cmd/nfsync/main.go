@@ -3,21 +3,53 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
 	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
 	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/shadowdao/nfsync/internal/apply"
+	"github.com/shadowdao/nfsync/internal/apply/nftables"
+	"github.com/shadowdao/nfsync/internal/config"
+	"github.com/shadowdao/nfsync/internal/lists"
+	"github.com/shadowdao/nfsync/internal/reconcile"
+	"github.com/shadowdao/nfsync/internal/render"
+	"github.com/shadowdao/nfsync/internal/report"
+	"github.com/shadowdao/nfsync/internal/sign"
+	"github.com/shadowdao/nfsync/internal/source"
+	"github.com/shadowdao/nfsync/internal/source/file"
+	"github.com/shadowdao/nfsync/internal/source/httpsrc"
+	"github.com/shadowdao/nfsync/internal/state"
+	"github.com/shadowdao/nfsync/internal/trigger"
 )
 
 var version = "dev"
 
 const usage = `nfsync - sync nftables IP filtering from a signed source
 
-Usage:
-  nfsync run [--once] [--config /etc/nfsync/agent.json]
-  nfsync apply-baseline [--config /etc/nfsync/agent.json]
-  nfsync validate <config.json>
-  nfsync render [--config ...] <config.json> <lists-dir>
-  nfsync status
-  nfsync schema
+Agent:
+  nfsync run [--once] [--config /etc/nfsync/agent.json]   daemon (or one reconcile)
+  nfsync apply-baseline [--config ...]                    last-known-good, else baseline + safe list
+  nfsync status [--listen 127.0.0.1:9180]                 query the local agent
+
+Authoring:
+  nfsync validate [--strict] <config.json>                offline manifest validation
+  nfsync render [--config ...] <config.json>              print the nft ruleset (dry run)
+  nfsync keygen --key-id ID --out FILE                    new ed25519 signing key
+  nfsync sign --key FILE <config.json>                    write <config.json>.sig
+  nfsync hash <list-file>...                              sha256 of list files
+  nfsync schema [--agent]                                 print the JSON Schema
   nfsync version
 `
 
@@ -26,13 +58,480 @@ func main() {
 		fmt.Fprint(os.Stderr, usage)
 		os.Exit(2)
 	}
-	switch os.Args[1] {
-	case "version":
+	cmd, args := os.Args[1], os.Args[2:]
+	var err error
+	switch cmd {
+	case "run":
+		err = cmdRun(args)
+	case "apply-baseline":
+		err = cmdApplyBaseline(args)
+	case "status":
+		err = cmdStatus(args)
+	case "validate":
+		err = cmdValidate(args)
+	case "render":
+		err = cmdRender(args)
+	case "keygen":
+		err = cmdKeygen(args)
+	case "sign":
+		err = cmdSign(args)
+	case "hash":
+		err = cmdHash(args)
+	case "schema":
+		err = cmdSchema(args)
+	case "version", "--version":
 		fmt.Println(version)
 	case "-h", "--help", "help":
 		fmt.Print(usage)
 	default:
-		fmt.Fprintf(os.Stderr, "nfsync: unknown or not yet implemented command %q\n\n%s", os.Args[1], usage)
+		fmt.Fprintf(os.Stderr, "nfsync: unknown command %q\n\n%s", cmd, usage)
 		os.Exit(2)
 	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "nfsync %s: %v\n", cmd, err)
+		os.Exit(1)
+	}
+}
+
+// agentFlags registers the agent-config flags shared by run, apply-baseline
+// and render, and returns a function producing config.AgentFlags.
+func agentFlags(fs *flag.FlagSet) (cfgPath *string, get func() config.AgentFlags) {
+	cfgPath = fs.String("config", config.DefaultConfigPath, "agent config file")
+	env := fs.String("environment", "", "environment name (must match the manifest)")
+	srcURL := fs.String("source-url", "", "config source base URL or directory")
+	stateDir := fs.String("state-dir", "", "state directory")
+	table := fs.String("table-name", "", "nftables table to own")
+	listen := fs.String("listen", "", "status listen address")
+	inbound := fs.String("default-inbound", "", "drop|accept")
+	var keys, safe multiFlag
+	fs.Var(&keys, "public-key", "trusted key as key_id:base64 (repeatable)")
+	fs.Var(&safe, "safe-list", "safe-list entry name:proto:ports:sources (repeatable)")
+	return cfgPath, func() config.AgentFlags {
+		return config.AgentFlags{Environment: *env, SourceURL: *srcURL, StateDir: *stateDir,
+			TableName: *table, Listen: *listen, DefaultInbound: *inbound,
+			PublicKeys: keys, SafeList: safe}
+	}
+}
+
+type multiFlag []string
+
+func (m *multiFlag) String() string     { return strings.Join(*m, ",") }
+func (m *multiFlag) Set(v string) error { *m = append(*m, v); return nil }
+
+func environ() map[string]string {
+	env := map[string]string{}
+	for _, kv := range os.Environ() {
+		if k, v, ok := strings.Cut(kv, "="); ok && strings.HasPrefix(k, "NFSYNC_") {
+			env[k] = v
+		}
+	}
+	return env
+}
+
+// loadConfig loads the agent config. A missing default config file is
+// tolerated so that env/flags alone can configure the agent.
+func loadConfig(path string, flags config.AgentFlags) (*config.AgentConfig, error) {
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) && path == config.DefaultConfigPath {
+		path = ""
+	}
+	return config.LoadAgentConfig(path, environ(), flags)
+}
+
+func newLogger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+}
+
+// buildAgent assembles the reconcile agent from the config.
+func buildAgent(cfg *config.AgentConfig, log *slog.Logger, withSource bool) (*reconcile.Agent, *report.Reporter, error) {
+	var keys []sign.Key
+	for _, k := range cfg.Signing.PublicKeys {
+		key, err := sign.ParseKey(k.KeyID, k.PublicKey)
+		if err != nil {
+			return nil, nil, fmt.Errorf("signing key %q: %w", k.KeyID, err)
+		}
+		keys = append(keys, key)
+	}
+	verifier, err := sign.NewVerifier(keys)
+	if err != nil {
+		return nil, nil, err
+	}
+	store, err := state.Open(cfg.StateDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	app, err := newApplier(cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	var src source.Source
+	if withSource {
+		if src, err = newSource(cfg); err != nil {
+			return nil, nil, err
+		}
+	}
+	rep := report.New(version)
+	a := reconcile.New(reconcile.Deps{Config: cfg, Source: src, Applier: app, Store: store,
+		Verifier: verifier, Reporter: rep, Log: log})
+	return a, rep, nil
+}
+
+func newApplier(cfg *config.AgentConfig) (apply.Applier, error) {
+	switch cfg.Backend {
+	case "", config.BackendNftables:
+		return nftables.New(nftables.Options{Table: cfg.TableName, TextRenderer: render.Text})
+	default:
+		return nil, fmt.Errorf("backend %q: %w", cfg.Backend, config.ErrNotImplemented)
+	}
+}
+
+func newSource(cfg *config.AgentConfig) (source.Source, error) {
+	timeout := 30 * time.Second
+	if cfg.Source.Timeout != nil {
+		timeout = cfg.Source.Timeout.Duration
+	}
+	switch cfg.Source.Type {
+	case config.SourceFile:
+		return file.New(strings.TrimPrefix(cfg.Source.URL, "file://")), nil
+	case config.SourceHTTP:
+		return httpsrc.New(cfg.Source.URL, httpsrc.Options{Timeout: timeout, UserAgent: "nfsync/" + version})
+	default:
+		return nil, fmt.Errorf("source type %q: %w", cfg.Source.Type, config.ErrNotImplemented)
+	}
+}
+
+// ---------------------------------------------------------------------------
+
+func cmdApplyBaseline(args []string) error {
+	fs := flag.NewFlagSet("apply-baseline", flag.ExitOnError)
+	cfgPath, get := agentFlags(fs)
+	noLKG := fs.Bool("baseline-only", false, "ignore last-known-good")
+	fs.Parse(args)
+	cfg, err := loadConfig(*cfgPath, get())
+	if err != nil {
+		return err
+	}
+	log := newLogger()
+	a, _, err := buildAgent(cfg, log, false)
+	if err != nil {
+		return err
+	}
+	ctx := context.Background()
+	if !*noLKG {
+		err := a.LoadLastKnownGood(ctx)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, state.ErrNotFound) {
+			log.Error("last-known-good unusable; applying baseline", "err", err)
+		}
+	}
+	if err := a.ApplyBaseline(ctx); err != nil {
+		return err
+	}
+	log.Info("baseline applied (drop all inbound except the safe list)")
+	return nil
+}
+
+func cmdRun(args []string) error {
+	fs := flag.NewFlagSet("run", flag.ExitOnError)
+	cfgPath, get := agentFlags(fs)
+	once := fs.Bool("once", false, "reconcile once and exit")
+	fs.Parse(args)
+	cfg, err := loadConfig(*cfgPath, get())
+	if err != nil {
+		return err
+	}
+	log := newLogger()
+	a, rep, err := buildAgent(cfg, log, true)
+	if err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	// Startup (spec section 7): baseline first, then last-known-good, then fetch.
+	if err := a.LoadLastKnownGood(ctx); err != nil {
+		if !errors.Is(err, state.ErrNotFound) {
+			log.Error("last-known-good unusable", "err", err)
+		}
+		if err := a.ApplyBaseline(ctx); err != nil {
+			return err
+		}
+	}
+	if *once {
+		return a.Reconcile(ctx)
+	}
+
+	srv := &http.Server{Addr: cfg.Listen, Handler: rep.Handler(), ReadHeaderTimeout: 5 * time.Second}
+	ln, err := net.Listen("tcp", cfg.Listen)
+	if err != nil {
+		return fmt.Errorf("listen %s: %w", cfg.Listen, err)
+	}
+	go func() {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Error("status server", "err", err)
+		}
+	}()
+	defer srv.Close()
+
+	drift := config.DefaultDriftCheckInterval
+	if cfg.DriftCheckInterval != nil && cfg.DriftCheckInterval.Duration > 0 {
+		drift = cfg.DriftCheckInterval.Duration
+	}
+	go func() {
+		t := time.NewTicker(drift)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				if _, err := a.CheckDrift(ctx); err != nil {
+					log.Error("drift check", "err", err)
+				}
+			}
+		}
+	}()
+
+	pass := func(ctx context.Context) { _ = a.Reconcile(ctx) }
+	switch cfg.Trigger.Type {
+	case config.TriggerStatic:
+		trigger.Static(ctx, pass)
+		<-ctx.Done() // keep serving status and drift checks
+	case "", config.TriggerPull:
+		interval := config.DefaultPullInterval
+		if cfg.Trigger.Interval != nil && cfg.Trigger.Interval.Duration > 0 {
+			interval = cfg.Trigger.Interval.Duration
+		}
+		jitter := config.DefaultJitterPercent
+		if cfg.Trigger.JitterPercent != nil {
+			jitter = *cfg.Trigger.JitterPercent
+		}
+		trigger.Pull(ctx, interval, jitter, pass)
+	default:
+		return fmt.Errorf("trigger %q: %w", cfg.Trigger.Type, config.ErrNotImplemented)
+	}
+	log.Info("shutting down; kernel rules stay in place")
+	return nil
+}
+
+func cmdStatus(args []string) error {
+	fs := flag.NewFlagSet("status", flag.ExitOnError)
+	listen := fs.String("listen", config.DefaultListen, "agent status address")
+	fs.Parse(args)
+	c := &http.Client{Timeout: 5 * time.Second}
+	resp, err := c.Get("http://" + *listen + "/status")
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	_, err = io.Copy(os.Stdout, resp.Body)
+	return err
+}
+
+// cmdValidate checks a manifest offline: syntax, schema, semantics, and, if
+// the referenced list files exist next to it, their hashes and contents.
+func cmdValidate(args []string) error {
+	fs := flag.NewFlagSet("validate", flag.ExitOnError)
+	strict := fs.Bool("strict", false, "strict list parsing (host bits set is an error)")
+	env := fs.String("environment", "", "expected environment")
+	fs.Parse(args)
+	if fs.NArg() != 1 {
+		return errors.New("usage: nfsync validate [--strict] [--environment E] <config.json>")
+	}
+	path := fs.Arg(0)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	m, err := config.ParseManifestJSONC(data)
+	if err != nil {
+		return err
+	}
+	warnings, err := config.ValidateManifest(m, config.ValidateOptions{Environment: *env, Now: time.Now(), AllowFailOpen: true})
+	for _, w := range warnings {
+		fmt.Fprintln(os.Stderr, "warning:", w)
+	}
+	if err != nil {
+		return err
+	}
+	if m.Filter != nil {
+		dir := filepath.Dir(path)
+		sizes := map[string]int{}
+		for name, ref := range m.Filter.Lists {
+			raw, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(ref.Ref)))
+			if errors.Is(err, os.ErrNotExist) {
+				fmt.Fprintf(os.Stderr, "note: list %q not found locally (%s); hash not checked\n", name, ref.Ref)
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if got := lists.SHA256Hex(raw); got != ref.SHA256 {
+				return fmt.Errorf("list %q: sha256 %s does not match manifest %s", name, got, ref.SHA256)
+			}
+			l, warns, err := lists.ParseWithOptions(ref.Ref, strings.NewReader(string(raw)), lists.ParseOptions{Strict: *strict})
+			for _, w := range warns {
+				fmt.Fprintln(os.Stderr, "warning:", w)
+			}
+			if err != nil {
+				return err
+			}
+			sizes[name] = l.Len()
+			for _, w := range config.WarnDenyAll(m, name, lists.ContainsDefaultRoute(l)) {
+				fmt.Fprintln(os.Stderr, "warning:", w)
+			}
+		}
+		if len(sizes) == len(m.Filter.Lists) {
+			if err := config.ValidateListSizes(m, sizes, nil, 0); err != nil {
+				return err
+			}
+		}
+	}
+	fmt.Printf("%s: OK (version %d, environment %s)\n", path, m.Version, m.Environment)
+	return nil
+}
+
+// cmdRender prints the nft ruleset the agent would apply for a manifest and
+// its local list files, without touching the kernel.
+func cmdRender(args []string) error {
+	fs := flag.NewFlagSet("render", flag.ExitOnError)
+	cfgPath, get := agentFlags(fs)
+	baseline := fs.Bool("baseline", false, "render the baseline instead of a manifest")
+	fs.Parse(args)
+	cfg, err := loadConfig(*cfgPath, get())
+	if err != nil {
+		return err
+	}
+	if *baseline {
+		rs, err := render.Baseline(cfg.TableName, cfg.SafeList)
+		if err != nil {
+			return err
+		}
+		fmt.Print(render.Text(rs))
+		return nil
+	}
+	if fs.NArg() != 1 {
+		return errors.New("usage: nfsync render [--config ...] <config.json> | --baseline")
+	}
+	path := fs.Arg(0)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	m, err := config.ParseManifestJSONC(data)
+	if err != nil {
+		return err
+	}
+	if _, err := config.ValidateManifest(m, config.ValidateOptions{AllowFailOpen: true}); err != nil {
+		return err
+	}
+	in := render.Input{Table: cfg.TableName, DefaultInbound: cfg.DefaultInbound, SafeList: cfg.SafeList,
+		Lists: map[string]lists.List{}}
+	if m.Filter != nil {
+		for name, ref := range m.Filter.Lists {
+			raw, err := os.ReadFile(filepath.Join(filepath.Dir(path), filepath.FromSlash(ref.Ref)))
+			if err != nil {
+				return fmt.Errorf("list %q: %w", name, err)
+			}
+			l, _, err := lists.Parse(ref.Ref, strings.NewReader(string(raw)))
+			if err != nil {
+				return err
+			}
+			in.Lists[name] = l
+		}
+		for _, p := range m.Filter.Policies {
+			in.Policies = append(in.Policies, render.PolicyInput{Policy: p, State: render.Enforcing})
+		}
+	}
+	rs, err := render.Render(in)
+	if err != nil {
+		return err
+	}
+	fmt.Print(render.Text(rs))
+	return nil
+}
+
+func cmdKeygen(args []string) error {
+	fs := flag.NewFlagSet("keygen", flag.ExitOnError)
+	keyID := fs.String("key-id", "", "key id (e.g. prod-2026)")
+	out := fs.String("out", "", "private key file to create (mode 0600)")
+	fs.Parse(args)
+	if *keyID == "" || *out == "" {
+		return errors.New("usage: nfsync keygen --key-id ID --out FILE")
+	}
+	pub, priv, err := sign.GenerateKey()
+	if err != nil {
+		return err
+	}
+	if err := sign.WritePrivateKeyFile(*out, priv, *keyID); err != nil {
+		return err
+	}
+	b, _ := json.MarshalIndent(config.PublicKey{KeyID: *keyID, PublicKey: sign.EncodePublicKey(pub)}, "", "  ")
+	fmt.Printf("private key written to %s\nadd this to signing.public_keys in agent.json:\n%s\n", *out, b)
+	return nil
+}
+
+func cmdSign(args []string) error {
+	fs := flag.NewFlagSet("sign", flag.ExitOnError)
+	keyPath := fs.String("key", "", "private key file")
+	fs.Parse(args)
+	if *keyPath == "" || fs.NArg() != 1 {
+		return errors.New("usage: nfsync sign --key FILE <config.json>")
+	}
+	priv, keyID, err := sign.LoadPrivateKeyFile(*keyPath)
+	if err != nil {
+		return err
+	}
+	if keyID == "" {
+		return errors.New("key file has no Key-Id header")
+	}
+	data, err := os.ReadFile(fs.Arg(0))
+	if err != nil {
+		return err
+	}
+	// Refuse to sign something the agent would reject.
+	if _, err := config.ParseManifest(data); err != nil {
+		return fmt.Errorf("not signing an invalid manifest: %w", err)
+	}
+	sig, err := sign.Sign(data, keyID, priv)
+	if err != nil {
+		return err
+	}
+	out := fs.Arg(0) + reconcile.SignatureSuffix
+	if err := os.WriteFile(out, sig, 0o644); err != nil {
+		return err
+	}
+	fmt.Printf("wrote %s (key %s)\n", out, keyID)
+	return nil
+}
+
+func cmdHash(args []string) error {
+	if len(args) == 0 {
+		return errors.New("usage: nfsync hash <list-file>...")
+	}
+	for _, p := range args {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("%s  %s\n", lists.SHA256Hex(b), p)
+	}
+	return nil
+}
+
+func cmdSchema(args []string) error {
+	fs := flag.NewFlagSet("schema", flag.ExitOnError)
+	agent := fs.Bool("agent", false, "print the agent config schema instead of the manifest schema")
+	fs.Parse(args)
+	gen := config.ManifestSchema
+	if *agent {
+		gen = config.AgentConfigSchema
+	}
+	b, err := gen()
+	if err != nil {
+		return err
+	}
+	_, err = os.Stdout.Write(b)
+	return err
 }
