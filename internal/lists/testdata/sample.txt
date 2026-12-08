@@ -1,0 +1,9 @@
+# sample list (spec 4.3)
+203.0.113.0/24      # partner A office
+198.51.100.7        # single IP, treated as /32
+2001:db8::/32       # IPv6
+
+# adjacent halves merge into 192.0.2.0/24
+192.0.2.0/25
+192.0.2.128/25
+::ffff:198.51.100.8   # mapped, becomes 198.51.100.8/32
