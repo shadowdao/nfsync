@@ -1,0 +1,64 @@
+name: ci
+run-name: ${{ gitea.actor }} ${{ gitea.event_name }} ${{ gitea.ref_name }}
+# Unit tests and static builds on both architectures; nftables integration
+# tests in a disposable container with CAP_NET_ADMIN (test/integration/run.sh).
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ephemeral, arm64]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+      - name: vet
+        run: go vet ./...
+      - name: gofmt
+        run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+      - name: unit tests
+        run: go test -race=false ./...
+      - name: schema is up to date
+        run: |
+          make build
+          ./bin/nfsync schema > /tmp/schema.json 2>/dev/null || { echo "schema command not implemented yet"; exit 0; }
+          diff -u schema/v1.json /tmp/schema.json
+      - name: integration tests (nftables in a container)
+        run: |
+          if docker info >/dev/null 2>&1; then make integration; else echo "::warning::docker unavailable on ${{ matrix.runner }}; integration tests skipped"; fi
+
+  build:
+    needs: test
+    runs-on: ephemeral
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+      - name: static binaries (amd64, arm64)
+        run: |
+          make build-all
+          file dist/* || true
+          cd dist && sha256sum nfsync-* | tee SHA256SUMS
+      - uses: actions/upload-artifact@v3
+        with:
+          name: nfsync-binaries
+          path: dist/

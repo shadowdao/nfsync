@@ -1,0 +1,29 @@
+GO        ?= go
+VERSION   ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+LDFLAGS   := -s -w -X main.version=$(VERSION)
+export CGO_ENABLED=0
+
+.PHONY: build build-all test vet integration schema clean
+
+build:
+	$(GO) build -trimpath -ldflags '$(LDFLAGS)' -o bin/nfsync ./cmd/nfsync
+
+build-all:
+	GOOS=linux GOARCH=amd64 $(GO) build -trimpath -ldflags '$(LDFLAGS)' -o dist/nfsync-linux-amd64 ./cmd/nfsync
+	GOOS=linux GOARCH=arm64 $(GO) build -trimpath -ldflags '$(LDFLAGS)' -o dist/nfsync-linux-arm64 ./cmd/nfsync
+
+vet:
+	$(GO) vet ./...
+
+test:
+	$(GO) test ./...
+
+# Integration tests need CAP_NET_ADMIN; run them in a throwaway container.
+integration:
+	./test/integration/run.sh
+
+schema: build
+	./bin/nfsync schema > schema/v1.json
+
+clean:
+	rm -rf bin dist

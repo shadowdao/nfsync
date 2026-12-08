@@ -1,0 +1,295 @@
+// Package config holds the two configuration models of nfsync:
+//
+//   - AgentConfig: the local, trusted agent configuration (spec section 4.1).
+//     It is never modifiable by the remote source.
+//   - Manifest: the remote, signed configuration document (spec section 4.2).
+//
+// The Go structs in this file are the source of truth; the JSON Schema in
+// schema/ is generated from them (`nfsync schema`).
+package config
+
+import (
+	"encoding/json"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// SchemaVersion is the highest manifest schema_version this build understands.
+// The agent refuses manifests with a newer schema_version.
+const SchemaVersion = 1
+
+// ---------------------------------------------------------------------------
+// Shared value types
+// ---------------------------------------------------------------------------
+
+// Duration is a time.Duration that marshals to and from a Go duration string
+// such as "24h" or "90s".
+type Duration struct{ time.Duration }
+
+func (d Duration) MarshalJSON() ([]byte, error) { return json.Marshal(d.String()) }
+
+func (d *Duration) UnmarshalJSON(b []byte) error {
+	var s string
+	if err := json.Unmarshal(b, &s); err != nil {
+		return fmt.Errorf("duration must be a string such as \"30s\" or \"24h\"")
+	}
+	v, err := time.ParseDuration(s)
+	if err != nil {
+		return fmt.Errorf("invalid duration %q: %v", s, err)
+	}
+	if v < 0 {
+		return fmt.Errorf("duration %q must not be negative", s)
+	}
+	d.Duration = v
+	return nil
+}
+
+// PortRange is an inclusive port range. Single ports have From == To.
+// In JSON it is either a number (443) or a string ("443" or "8000-8100").
+type PortRange struct {
+	From uint16
+	To   uint16
+}
+
+func (p PortRange) String() string {
+	if p.From == p.To {
+		return strconv.Itoa(int(p.From))
+	}
+	return fmt.Sprintf("%d-%d", p.From, p.To)
+}
+
+func (p PortRange) MarshalJSON() ([]byte, error) {
+	if p.From == p.To {
+		return json.Marshal(p.From)
+	}
+	return json.Marshal(p.String())
+}
+
+func (p *PortRange) UnmarshalJSON(b []byte) error {
+	var n json.Number
+	dec := json.NewDecoder(strings.NewReader(string(b)))
+	dec.UseNumber()
+	var raw any
+	if err := dec.Decode(&raw); err != nil {
+		return err
+	}
+	var s string
+	switch v := raw.(type) {
+	case json.Number:
+		n = v
+		s = n.String()
+	case string:
+		s = v
+	default:
+		return fmt.Errorf("port must be a number or a \"from-to\" string")
+	}
+	r, err := ParsePortRange(s)
+	if err != nil {
+		return err
+	}
+	*p = r
+	return nil
+}
+
+// ParsePortRange parses "443" or "8000-8100". Port 0 is rejected.
+func ParsePortRange(s string) (PortRange, error) {
+	s = strings.TrimSpace(s)
+	from, to, isRange := strings.Cut(s, "-")
+	a, err := parsePort(from)
+	if err != nil {
+		return PortRange{}, err
+	}
+	if !isRange {
+		return PortRange{a, a}, nil
+	}
+	b, err := parsePort(to)
+	if err != nil {
+		return PortRange{}, err
+	}
+	if b < a {
+		return PortRange{}, fmt.Errorf("port range %q is reversed", s)
+	}
+	return PortRange{a, b}, nil
+}
+
+func parsePort(s string) (uint16, error) {
+	v, err := strconv.ParseUint(strings.TrimSpace(s), 10, 16)
+	if err != nil || v == 0 {
+		return 0, fmt.Errorf("invalid port %q (must be 1-65535)", s)
+	}
+	return uint16(v), nil
+}
+
+// Ports groups port ranges by transport protocol.
+type Ports struct {
+	TCP []PortRange `json:"tcp,omitempty"`
+	UDP []PortRange `json:"udp,omitempty"`
+}
+
+// ---------------------------------------------------------------------------
+// Local agent config (spec 4.1, decisions D4, D5, D7, D9)
+// ---------------------------------------------------------------------------
+
+// Mode values for AgentConfig.Mode.
+const (
+	ModeFilter = "filter"
+	ModeProxy  = "proxy" // not implemented yet (M6)
+)
+
+// DefaultInbound values (decision D4).
+const (
+	InboundDrop   = "drop"
+	InboundAccept = "accept"
+)
+
+// AgentConfig is the local, trusted configuration. Precedence when loading:
+// CLI flags > environment variables > file. The safe list is merged across
+// layers, never overridden.
+type AgentConfig struct {
+	// Environment must equal the manifest's environment field (D5).
+	Environment string `json:"environment"`
+	// Mode selects which appliers are registered: "filter" (M1) or "proxy" (later).
+	Mode string `json:"mode,omitempty"`
+	// Backend selects the firewall backend: "nftables" (default). "iptables" is reserved.
+	Backend string        `json:"backend,omitempty"`
+	Source  SourceConfig  `json:"source"`
+	Trigger TriggerConfig `json:"trigger,omitempty"`
+	Signing SigningConfig `json:"signing"`
+	// SafeList holds the permanent guardrails. Local-only; always rendered first.
+	SafeList []SafeEntry `json:"safe_list,omitempty"`
+	// AllowFailOpen lets the agent honor on_failure: "open" from the manifest.
+	AllowFailOpen bool `json:"allow_fail_open,omitempty"`
+	// DefaultInbound is "drop" (default) or "accept" for locally destined
+	// traffic that matches no safe-list entry or policy.
+	DefaultInbound string `json:"default_inbound,omitempty"`
+	// StateDir holds last-known-good and caches. Default /var/lib/nfsync.
+	StateDir string `json:"state_dir,omitempty"`
+	// TableName is the only table the agent owns (inet family). Default "nfsync".
+	TableName string `json:"table_name,omitempty"`
+	// Listen is the address for /healthz and /status. Default 127.0.0.1:9180.
+	Listen string `json:"listen,omitempty"`
+	// DriftCheckInterval is how often the kernel table is checked against the
+	// last applied generation (D9). Default 30s.
+	DriftCheckInterval *Duration `json:"drift_check_interval,omitempty"`
+	// AllowlistShrinkPercent rejects an allow list that shrinks by more than
+	// this percentage versus last applied. Default 50. 0 disables the check.
+	AllowlistShrinkPercent *int `json:"allowlist_shrink_percent,omitempty"`
+	// ForceVersion, when set, permits applying a manifest whose version is
+	// lower than the last applied one (local anti-rollback override).
+	ForceVersion bool `json:"force_version,omitempty"`
+}
+
+// SourceConfig says where to fetch the remote manifest from.
+type SourceConfig struct {
+	// Type: "file" | "http" (M1); "s3" (M2); "consul" (later).
+	Type string `json:"type"`
+	// URL is the base location: a directory path for "file", a base URL for
+	// "http". The manifest is <URL>/config.json, its signature
+	// <URL>/config.json.sig, and lists are resolved relative to <URL>.
+	URL string `json:"url"`
+	// Manifest overrides the manifest file name (default "config.json").
+	Manifest string `json:"manifest,omitempty"`
+	// Timeout for a single fetch. Default 30s.
+	Timeout *Duration `json:"timeout,omitempty"`
+}
+
+// Trigger types.
+const (
+	TriggerStatic = "static"
+	TriggerPull   = "pull"
+	TriggerWatch  = "watch"
+)
+
+// TriggerConfig selects when reconcile runs.
+type TriggerConfig struct {
+	Type     string    `json:"type,omitempty"`     // default "pull"
+	Interval *Duration `json:"interval,omitempty"` // default 60s
+	// JitterPercent of the interval, applied randomly per cycle. Default 20.
+	JitterPercent *int `json:"jitter_percent,omitempty"`
+}
+
+// SigningConfig lists the ed25519 public keys trusted to sign manifests (D5).
+type SigningConfig struct {
+	PublicKeys []PublicKey `json:"public_keys"`
+}
+
+// PublicKey is one trusted ed25519 key.
+type PublicKey struct {
+	KeyID string `json:"key_id"`
+	// PublicKey is the base64 (std encoding) 32-byte ed25519 public key.
+	PublicKey string `json:"public_key"`
+}
+
+// SafeEntry is one permanent guardrail: sources allowed to reach the given
+// ports regardless of any remote policy. Empty Ports means all ports for the
+// protocol; empty Proto means both tcp and udp with the given ports, or all
+// traffic if Ports is also empty.
+type SafeEntry struct {
+	Name    string      `json:"name"`
+	Proto   string      `json:"proto,omitempty"` // "tcp" | "udp" | ""
+	Ports   []PortRange `json:"ports,omitempty"`
+	Sources []string    `json:"sources"` // IPs or CIDRs, v4 and/or v6
+}
+
+// ---------------------------------------------------------------------------
+// Remote manifest (spec 4.2, decision D5)
+// ---------------------------------------------------------------------------
+
+// Manifest is the remote configuration document, published as config.json
+// with a detached signature in config.json.sig.
+type Manifest struct {
+	Schema        string    `json:"$schema,omitempty"`
+	SchemaVersion int       `json:"schema_version"`
+	Version       uint64    `json:"version"`
+	Environment   string    `json:"environment"`
+	Expires       time.Time `json:"expires"`
+	Filter        *Filter   `json:"filter,omitempty"`
+}
+
+// Filter is the filter stanza: policies and the lists they reference.
+type Filter struct {
+	Policies []Policy          `json:"policies"`
+	Lists    map[string]ListRef `json:"lists"`
+}
+
+// Policy modes.
+const (
+	PolicyAllowListed = "allow_listed"
+	PolicyDenyListed  = "deny_listed"
+)
+
+// on_failure values.
+const (
+	FailClosed = "closed"
+	FailOpen   = "open"
+)
+
+// Policy is one per-port filtering policy (spec section 5).
+type Policy struct {
+	Name         string      `json:"name"`
+	Ports        Ports       `json:"ports"`
+	Mode         string      `json:"mode"`
+	Allow        []string    `json:"allow,omitempty"`
+	Deny         []string    `json:"deny,omitempty"`
+	OnFailure    string      `json:"on_failure,omitempty"` // default "closed"
+	MaxStaleness *Duration   `json:"max_staleness,omitempty"`
+	Revocation   *Revocation `json:"revocation,omitempty"`
+}
+
+// Revocation configures how established flows are dropped (spec section 8, M4).
+type Revocation struct {
+	DropEstablished *bool    `json:"drop_established,omitempty"`
+	Methods         []string `json:"methods,omitempty"` // "rules","conntrack","sockets"
+	MaxKills        int      `json:"max_kills,omitempty"`
+}
+
+// ListRef points to a content-addressed list file.
+type ListRef struct {
+	// Ref is the path relative to the source base, e.g. lists/x.<sha256>.txt.
+	Ref    string `json:"ref"`
+	SHA256 string `json:"sha256"`
+	// Source optionally overrides the base location for this list.
+	Source string `json:"source,omitempty"`
+}

@@ -1,0 +1,486 @@
+# nfsync: Project Specification
+
+> Working name: `nfsync` (alternative considered: `nfmirror`). Check for name collisions on GitHub and package registries before publishing.
+
+This document is the design brief for a coding agent. It captures decisions already made, the reasoning behind them, and the build order. Where something is marked **DECIDED**, implement it as written. Where it is marked **OPEN**, pick a sensible default, note it in the code, and flag it in the PR.
+
+---
+
+## 1. Purpose
+
+`nfsync` keeps nftables rulesets (primarily IP allow/deny filtering) in sync across many hosts and environments, from a central, version-controlled configuration source, without redeploying infrastructure.
+
+Motivations:
+
+- Cloud security groups have rule and quota limits, and changing them requires cloud API access or deploys.
+- The solution must be **cloud-agnostic** (works on AWS, other clouds, bare metal).
+- Configs and IP lists should be authored in git, validated in CI, signed, and published; hosts pull and enforce them safely.
+
+### Non-goals (for now)
+
+- Non-Linux platforms. nftables is Linux-only; "any system" means any Linux with `nf_tables`.
+- Managing cloud-provider resources (security groups, VPC route tables, load balancers).
+- Replacing fail2ban, Docker's own nftables usage, etc. We coexist with them.
+
+---
+
+## 2. Deployment modes
+
+| Mode | Name | Description | Milestone |
+|---|---|---|---|
+| **Option 1** | `filter` | Agent runs on the protected host (baked into image or installed via package/systemd). Pure firewall. No proxy. | **First** |
+| **Option 2** | `proxy` | Agent runs on a dedicated host (typically an ASG behind an NLB or other LB) that fronts services which cannot run the agent. Same agent plus a rendered/reloaded HAProxy config. Used only when the protected system cannot run the agent locally. | Later |
+
+(An ECS sidecar with `NET_ADMIN` on EC2-backed ECS using `awsvpc` networking is possible but not Fargate. This is a stretch goal, not part of the initial scope.)
+
+One binary, one config schema. A config flag selects which appliers are registered.
+
+---
+
+## 3. Core concepts and architecture
+
+```
+ sources  ──►  reconciler  ──►  appliers
+ (fetch)       (verify,         (nftables, later haproxy)
+               validate,
+               diff, render)
+                    │
+                    ▼
+               reporter (/healthz, /status, metrics)
+```
+
+Every trigger mode runs the same function:
+
+```
+fetch desired state → verify signature → verify list hashes → validate → render → atomic apply → persist last-known-good → report version
+```
+
+### Interfaces (Go)
+
+- **Source**: `Fetch(ctx, lastETag string) (data []byte, etag string, changed bool, err error)`. Implementations: `file`, `http` (ETag / If-None-Match), `s3` (S3-compatible: S3, R2, MinIO), later `consul` (blocking query).
+- **Trigger**: `static` (run once at start), `pull` (timer with jitter), later `watch` (Consul blocking query / long-poll). All call `reconcile()`.
+- **Applier**: `Validate(desired) error`, `Apply(desired) error`, `Current() (State, error)`. Initial: `nftables`. Later: `haproxy`.
+- **Reporter**: serves status, exposes applied version/hash, staleness, last error, enforcement state.
+
+Keep all of these behind interfaces so alternate implementations (e.g. netlink vs. shelling out to `nft`) can be swapped without touching the core.
+
+---
+
+## 4. Config model
+
+There are two kinds of configuration. **Do not mix them.**
+
+### 4.1 Local agent config (trusted, never remotely modifiable)
+
+Sources, in precedence order: CLI flags > environment variables > local file (`/etc/nfsync/agent.json`). The **safe list is merged across layers, not overridden**.
+
+Contains:
+
+- `source`: where to fetch the remote config (type, URL/bucket/path, credentials reference).
+- `trigger`: `static` | `pull` (+ `interval`, `jitter`) | `watch`.
+- `signing.public_keys`: ed25519 public keys trusted to sign remote configs.
+- `safe_list`: **DECIDED**: the permanent guardrails. Local-only. Contains:
+  - management ports (e.g. SSH 22, SSM as applicable) with allowed source CIDRs,
+  - health-check source CIDRs and ports,
+  - anything else that must never be blocked.
+- `allow_fail_open`: boolean, default `false`. Remote config may *request* fail-open for a policy, but the agent only honors it if this is `true`.
+- `state_dir`: where last-known-good and caches live (default `/var/lib/nfsync`; use a tmpfs location if secrets are involved).
+- `table_name`: default `nfsync`. Agent owns `table inet nfsync` only.
+- `mode`: `filter` (milestone 1) | `proxy` (later).
+- `listen`: address for `/healthz` and `/status` (default `127.0.0.1:9180`, configurable so a load balancer health check can reach it).
+- Revocation capabilities and limits (see section 8).
+
+### 4.2 Remote config document (the "manifest")
+
+**DECIDED**: JSON is the canonical format, backed by a JSON Schema. One document with separate stanzas (`filter`, later `proxy`), each independently hashed so unchanged sections can be skipped on apply.
+
+```json
+{
+  "$schema": "https://example.com/nfsync/schema/v1.json",
+  "schema_version": 1,
+  "version": 142,
+  "filter": {
+    "policies": [
+      {
+        "name": "public-web",
+        "ports": { "tcp": [80, 443] },
+        "mode": "deny_listed",
+        "deny": ["blocklist-abuse", "blocklist-manual"],
+        "on_failure": "closed",
+        "max_staleness": "24h",
+        "revocation": {
+          "drop_established": true,
+          "methods": ["rules", "conntrack", "sockets"],
+          "max_kills": 5000
+        }
+      },
+      {
+        "name": "admin",
+        "ports": { "tcp": [8443] },
+        "mode": "allow_listed",
+        "allow": ["office-vpn", "partners"],
+        "deny": ["blocklist-manual"],
+        "on_failure": "closed"
+      }
+    ],
+    "lists": {
+      "blocklist-abuse":  { "ref": "lists/blocklist-abuse.<sha256>.txt",  "sha256": "<sha256>" },
+      "blocklist-manual": { "ref": "lists/blocklist-manual.<sha256>.txt", "sha256": "<sha256>" },
+      "office-vpn":       { "ref": "lists/office-vpn.<sha256>.txt",       "sha256": "<sha256>" },
+      "partners":         { "ref": "lists/partners.<sha256>.txt",         "sha256": "<sha256>", "source": "optional-override" }
+    }
+  }
+}
+```
+
+(Signature lives in a separate `config.json.sig`; the manifest also carries `expires` and `environment`. See D5.)
+
+Rules:
+
+- `schema_version` is the schema's version. The agent must **refuse** documents with a newer `schema_version` than it understands.
+- `version` is a monotonically increasing config version. The agent must not apply a lower version than the last applied one unless explicitly forced locally (anti-rollback).
+- Reject **unknown fields** everywhere (`json.Decoder.DisallowUnknownFields`) and report the JSON path of the error. AI-generated configs frequently contain hallucinated keys, and silent acceptance would mean rules the author thinks exist do not.
+- Accept JSONC (comments, trailing commas) as an authoring convenience. Strip before parsing. Canonical published form is plain JSON.
+- Optional: `nfsync compile` converts YAML to canonical JSON at authoring time. The agent **only ever consumes canonical JSON**.
+- Signing uses ed25519 over the signed manifest, which transitively covers lists via their sha256. **See D5**: detached signature over raw bytes, plus `expires` and `environment`.
+- Go structs are the source of truth. Generate the JSON Schema from them (e.g. `github.com/invopop/jsonschema`) so schema and parser cannot drift. Publish the schema at a stable URL.
+
+### 4.3 List files
+
+Plain text, one entry per line:
+
+```
+# comment lines start with #
+203.0.113.0/24      # partner A office
+198.51.100.7        # single IP, treated as /32
+2001:db8::/32       # IPv6
+```
+
+- Optional trailing `# note`. Optional gzip.
+- Entries may be IPv4, IPv6, single IP, or CIDR. Mixed lists are split into v4 and v6 sets by the renderer.
+- Later: optional per-entry expiry, e.g. `# expires=2026-12-09T00:00Z`, mapped to nftables per-element `timeout`.
+
+### 4.4 Content-addressed distribution
+
+```
+config.json                              ← small, changes often, signed
+lists/<name>.<sha256>.txt                ← immutable, cacheable forever
+```
+
+Agent loop:
+
+1. Conditional fetch of `config.json` (ETag / If-None-Match). Verify the signature.
+2. For each referenced list, compare the sha256 to the local cache. Download only on mismatch.
+3. Verify the downloaded file's sha256 matches the manifest. Reject on mismatch.
+4. Render, validate, apply, report.
+
+Publishing order (done by the build tool): upload lists first, manifest last. The manifest is the pointer, so publishing is effectively atomic and there are no torn reads. Rollback means republishing an older manifest.
+
+A list entry may carry its own `source` override so large lists can live elsewhere.
+
+---
+
+## 5. Policy semantics
+
+Each policy has its own mode (no global host-wide mode):
+
+| `mode` | Meaning |
+|---|---|
+| `allow_listed` | Block all, except the `allow` lists. Default verdict: **drop**. |
+| `deny_listed` | Allow all, except the `deny` lists. Default verdict: **accept**. |
+
+A policy may also carry both `allow` and `deny` lists (allow with exceptions). **Evaluation precedence (DECIDED, enforce in the renderer):**
+
+1. Safe list (guardrails) → **accept**
+2. Policy `deny` sets → **drop**
+3. Policy `allow` sets → **accept**
+4. Policy default verdict (`allow_listed` → drop, `deny_listed` → accept)
+5. Generic `ct state established,related accept` (return traffic for outbound-initiated flows etc.)
+6. Chain default policy: **drop** (see D3/D4 for how this is implemented without affecting non-local traffic)
+
+Deny beats allow.
+
+**Per-packet evaluation (DECIDED):** policy rules (steps 2 to 4) are evaluated on every packet for the policy's ports, *before* the generic established-accept in step 5. This is what makes revocation immediate: once a set changes, the next packet from a revoked IP is dropped. Do **not** put `ct state established,related accept` at the top of the chain.
+
+IPv4 and IPv6 use separate sets (`ipv4_addr` / `ipv6_addr`) with `flags interval` (no `auto-merge`, see D6). The renderer splits mixed lists automatically.
+
+### Validation rules (semantic, beyond the JSON Schema)
+
+- Every list referenced by a policy must exist in `lists`.
+- An `allow_listed` policy with an empty or drastically shrunken allowlist is **rejected** unless explicitly overridden (empty allowlist means total lockout). Make the shrink threshold configurable (percent change vs. last applied).
+- An empty denylist is allowed.
+- Warn on `0.0.0.0/0` or `::/0` in a denylist.
+- Reject any remote config that attempts to modify, override, or remove the safe list.
+- Port ranges and protocols valid. Policy names unique.
+- Run `nft -c -f` on the rendered ruleset before applying.
+
+---
+
+## 6. Failure behavior
+
+**DECIDED: fail closed by default**, with an explicit option for fail open.
+
+| Situation | Behavior |
+|---|---|
+| First boot, no config ever applied | Baseline: drop all inbound **except the safe list**. |
+| Running, config source unreachable | Keep enforcing last-known-good. Report healthy-but-stale. |
+| New config fails signature, hash, schema, semantic, or `nft -c` validation | Reject it, keep what's running, record and report the error. |
+| Agent crashes or restarts | Kernel rules persist. Enforcement continues. |
+| Host reboots | Load last-known-good from `state_dir` if present and valid. Otherwise baseline plus safe list. |
+| `max_staleness` exceeded (optional, per policy) | Policy falls to its `on_failure` behavior. |
+
+- `on_failure`: `"closed"` (default) or `"open"`, per policy.
+- **Fail-open is only honored if the local agent config has `allow_fail_open: true`.** The remote document can request it but can never grant it. When active, log loudly and expose `enforcement: "open"` in `/status`.
+- Remote config can always tighten, never loosen beyond what local config permits.
+- For a `deny_listed` policy, "closed" means the policy's ports are dropped when no list is available. Document this clearly, because it surprises people.
+
+### Health semantics
+
+- `/healthz` is unhealthy **only** when never configured (baseline-only state).
+- Last-known-good with a stale source is **healthy but stale**: expose `stale_seconds` in `/status` and metrics. If every node went unhealthy during a source outage, an autoscaling group would replace the entire fleet at the worst time.
+
+---
+
+## 7. Startup sequence (Option 1)
+
+1. **Baseline first.** Load a ruleset in `table inet nfsync`: drop-all-inbound plus the safe list, as **one atomic transaction**. There must never be a moment where management is locked out or where the host is fully open.
+2. Resolve the local config (flags, env, file) and the safe list.
+3. If a valid last-known-good exists on disk and the source is unavailable, apply last-known-good.
+4. Otherwise fetch, verify signature, verify list hashes, validate (schema, semantic, `nft -c`).
+5. Apply atomically, replacing the baseline. The safe list is **always injected ahead of everything** by the renderer.
+6. Persist last-known-good to `state_dir`.
+7. Enter the steady-state loop (`static` exits or idles, `pull` loops on interval with jitter).
+
+The safe list is **not** a fallback that loads on failure. It is a permanent layer present in every ruleset the agent renders.
+
+If the config source is addressed by DNS or a cloud endpoint with changing IPs, do not try to pin inbound source IPs. Rely on `ct state established,related accept` for outbound-initiated flows.
+
+---
+
+## 8. Revocation (dropping connections when an IP is blocked)
+
+Triggered by the set diff: elements **added to deny sets** and elements **removed from allow sets**. Three layers, each independently configurable per policy:
+
+1. **`rules`**: rule ordering from section 5. The next packet from a revoked IP is dropped. Always on.
+2. **`conntrack`**: delete conntrack entries for the affected IPs/prefixes (both directions of the flow). Prefer `github.com/ti-mo/conntrack`. For prefix changes, dump entries and match against a prefix tree in Go, because CLI CIDR filtering support varies.
+3. **`sockets`**: destroy local sockets so the app does not wait out TCP timeouts. Use `ss -K` or netlink `SOCK_DESTROY`. This requires `CONFIG_INET_DIAG_DESTROY`. **Detect support at startup** and fall back to layers 1 and 2 with a warning.
+
+Safety rails for the kill path:
+
+- Never kill flows matching the safe list or the agent's own config-source connection.
+- **Blast-radius limit** (`max_kills`, and/or a percentage of the conntrack table). If exceeded, apply the block (layer 1) but skip the kill and flag it in status.
+- Default `drop_established: true`, opt-out per policy (for long uploads/streams that prefer a graceful drain).
+- Report counts of flows and sockets killed per apply in `/status` and metrics.
+- Rollbacks do not resurrect killed connections (document this).
+
+---
+
+## 9. Applying changes safely
+
+- Own **only** `table inet nfsync`. Never flush other tables. This lets us coexist with Docker, fail2ban, etc.
+- Structure (chains, rules) is static and rarely changes. Dynamic data lives in **named sets**, so updating IP lists does not reload rules.
+- Two apply paths:
+  - **Structural change**: render the full ruleset as text, `nft -c -f` to validate, then `nft -f` (atomic transaction).
+  - **Set-element sync**: compute added/removed elements from the diff and apply in a **single** `nft -f` batch so the set is never empty or partial.
+- ~~Start by shelling out to `nft`~~ **See D2**: apply via netlink (`github.com/google/nftables`); nft text output kept for tests, dry runs and optional `nft -c`.
+- Set an explicit `size` on sets. Test initial load time and memory with large lists on the smallest target instance type.
+- **Rollback timer** for structural changes: apply, then run a self-check (can I still reach the config source? is the health endpoint answering? is the safe-list path intact?). Revert to last-known-good if the check fails within N seconds.
+- Anti-rollback: reject a config whose `version` is lower than the last applied (unless forced locally).
+
+---
+
+## 10. CLI
+
+```
+nfsync run [--once] [--config /etc/nfsync/agent.json]   # long-running daemon (or single reconcile)
+nfsync apply-baseline                                   # oneshot: baseline + safe list (early boot)
+nfsync validate <config.json>                           # offline validation, path-specific errors
+nfsync build  <project-dir>                             # normalize lists, compute hashes, emit manifest
+nfsync diff   <old> <new>                               # added/removed entries per list (CI PR comments)
+nfsync sign   <manifest> --key <ed25519-private-key>
+nfsync publish <dir> --dest <s3://... | https://... | file://...>   # lists first, manifest last
+nfsync compile <config.yaml>                            # YAML → canonical JSON (optional)
+nfsync status                                           # query local /status
+nfsync schema                                           # print JSON Schema
+```
+
+`build` responsibilities (keeps the agent simple):
+
+- Parse, dedupe, sort, merge overlapping and adjacent CIDRs, split v4/v6.
+- Reject malformed entries with file and line numbers.
+- Safety warnings: `0.0.0.0/0` in a denylist, overlap with safe-list CIDRs, list size change greater than X% from the last published version.
+- Third-party feeds (Spamhaus DROP, Tor exits, cloud ranges): **fetched and normalized in CI**, then republished as signed, hash-pinned lists. Hosts do not pull third-party feeds directly. A `feed` source type for small deployments without CI is optional later and needs sanity limits.
+
+Intended CI flow: lists and policies live in git → PR runs `validate` and `diff` → merge runs `build`, `sign`, `publish`.
+
+---
+
+## 11. HTTP endpoints (agent)
+
+- `GET /healthz`: 200 when a config (last-known-good or fresh) is enforced; 503 only when never configured.
+- `GET /status`: JSON including: `config_version`, `section_hashes`, `applied_at`, `source_last_success`, `stale_seconds`, `enforcement` (`closed`|`open`), `last_error`, per-policy state, and revocation counters (flows/sockets killed in last apply).
+- `GET /metrics` (Prometheus, later milestone).
+
+Bind to localhost by default. If a load balancer must reach it, make the bind address configurable and add the LB source to the safe list.
+
+---
+
+## 12. Go implementation notes
+
+- **Single static binary**: `CGO_ENABLED=0`, cross-compile `linux/amd64` and `linux/arm64`.
+- Needs `CAP_NET_ADMIN` (plus `CAP_NET_BIND_SERVICE` if it ever manages privileged ports). Do not require full root where avoidable.
+- Standard library where possible (`encoding/json`, `crypto/ed25519`, `net/netip` for IP/prefix handling).
+- Suggested packages/dependencies:
+  - `net/netip` for IP/CIDR parsing and prefix merging
+  - `github.com/invopop/jsonschema` (schema generation) and a validator such as `github.com/santhosh-tekuri/jsonschema`
+  - `github.com/ti-mo/conntrack` (revocation, later)
+  - `github.com/google/nftables` (optional, later)
+  - AWS SDK v2 (S3-compatible source) and a minimal Consul client (later)
+- Suggested layout:
+
+```
+cmd/nfsync/            main, CLI wiring
+internal/config/       agent config + remote config structs, schema generation
+internal/source/       Source interface + file, http, s3, (consul)
+internal/trigger/      static, pull (jitter), (watch)
+internal/reconcile/    fetch → verify → validate → diff → apply orchestration
+internal/render/       nftables ruleset rendering (text), list splitting/merging
+internal/apply/        Applier interface + nftables impl (+ haproxy later)
+internal/lists/        list parsing, normalization, hashing
+internal/sign/         canonicalization + ed25519 verify/sign
+internal/state/        last-known-good persistence, anti-rollback version
+internal/revoke/       conntrack + socket kill paths with limits
+internal/report/       /healthz, /status, metrics
+internal/safelist/     merge env/file safe list, injection into renderer
+schema/                generated JSON Schema (committed)
+packaging/             systemd units, sample configs
+```
+
+---
+
+## 13. Packaging (Option 1)
+
+- Two units:
+  - `nfsync-baseline.service`: `Type=oneshot`, runs `nfsync apply-baseline` very early, ordered `Before=` the protected service (and `network-pre.target` if appropriate). Closes the boot window even if the daemon is slow.
+  - `nfsync.service`: runs `nfsync run`, `AmbientCapabilities=CAP_NET_ADMIN`, `Restart=always`.
+- Ship a sample `agent.json`, an example remote config, and the JSON Schema.
+- Container image optional. Baking the binary plus baseline config into the AMI/image is the primary path.
+
+---
+
+## 14. Proxy mode (Option 2, later)
+
+Same agent plus a proxy applier. Only for protected systems that cannot run the agent.
+
+- Typical topology: NLB → ASG of nfsync proxy hosts → backends. Hosts are ephemeral and store nothing durable (last-known-good on local disk or tmpfs).
+- **HAProxy** for TCP/HTTP(S). Render config to a temp file, `haproxy -c -f` to validate, swap in, graceful reload. Optionally use the runtime socket later for server/backend changes without reload.
+- Use **Proxy Protocol v2** to pass real client IPs to backends if needed.
+- NLB client IP preservation determines whether nftables sees real client IPs. If anything sits in front (ALB, CDN), IP filtering must use Proxy Protocol or `X-Forwarded-For` at L7 instead.
+- NLB health check should pass only once the node has applied its config.
+- Allow the LB health-check sources in the safe list.
+- **UDP**: do not add Envoy just for UDP. Prefer, in order: NLB UDP listener straight to hosts with nftables filtering; nftables DNAT with `numgen`/`jhash` load balancing (reconciler removes dead backends); nginx `stream` if a userspace UDP proxy is needed.
+- Schema gains a `proxy` stanza (listeners, backends), independently hashed from `filter`, in the same document and under the same signature.
+
+---
+
+## 15. Milestones
+
+**M1: Option 1, minimal and shippable**
+- Config structs, JSON Schema generation, strict parsing, `validate` CLI
+- File and HTTP sources (ETag)
+- Safe list (env + file, merged, local-only), baseline + safe list atomic load, `apply-baseline`
+- Renderer for `allow_listed` / `deny_listed` / combined policies with the section-5 precedence
+- Apply via `nft -c -f` then `nft -f`; own table only
+- Last-known-good persistence and reload on restart
+- `run --once`, `/healthz`, `/status`
+- systemd units
+- Unit tests for renderer and list parsing; integration test in a network namespace
+
+**M2: Sync and pull**
+- Pull trigger with jitter and conditional fetch
+- Content-addressed list download, caching, sha256 verification
+- Set-element diff sync in a single transaction
+- S3-compatible source
+- Semantic validators (empty allowlist, shrink threshold, safe-list conflicts)
+
+**M3: Trust and safety**
+- ed25519 signing and verification, anti-rollback version check
+- Rollback timer with self-check
+- `max_staleness`, per-policy `on_failure`, `allow_fail_open`
+- `build`, `diff`, `sign`, `publish` CLI for CI
+
+**M4: Revocation**
+- Conntrack deletion, socket destroy (with capability detection), blast-radius limits, counters
+
+**M5: Observability and watch**
+- Prometheus metrics, Consul/watch trigger, optional element timeouts and expiry syntax
+
+**M6: Proxy mode (Option 2)**
+- HAProxy applier, `proxy` stanza, LB health semantics, UDP strategy
+
+---
+
+## 16. Testing requirements
+
+- **Renderer**: golden-file tests for each mode, mixed v4/v6, combined allow+deny, precedence order, safe-list injection.
+- **Validation**: table-driven tests for schema errors (with JSON paths), unknown fields, missing lists, empty allowlist, safe-list override attempts, newer `schema_version`, lower `version`.
+- **Lists**: parser/normalizer tests (dedupe, merge adjacent, malformed lines with line numbers, gzip).
+- **Integration** (Linux, run in a network namespace with `CAP_NET_ADMIN`; skip elsewhere):
+  - baseline blocks inbound while safe list stays reachable
+  - full ruleset applies atomically; invalid ruleset leaves the old one intact
+  - **long-lived connection test** (e.g. held-open `nc`/`iperf3`) in **both modes**: adding an IP to a denylist or removing it from an allowlist drops traffic immediately. The rule ordering in section 5 underpins everything, so verify this first.
+  - restart loads last-known-good and does not fall back to baseline
+  - source outage keeps enforcing last-known-good and reports healthy-but-stale
+- **Security**: a remote config that tries to remove the safe list, request fail-open without local permission, or arrive with a bad signature or hash must be rejected with no change to enforcement.
+
+---
+
+## 17. Open items (pick a default, document, flag in PR)
+
+> Items 1, 2, 3 and the module path in 5 are resolved in section 18.
+
+1. Exact canonicalization scheme for signing (RFC 8785 JCS preferred).
+2. Whether `nft` shell-out or netlink is used for set-element sync in M2 (start with shell-out).
+3. Default values: pull interval, jitter, rollback-timer duration, allowlist shrink threshold, `max_kills`.
+4. Per-entry expiry syntax in list files.
+5. Final project name (`nfsync` preferred) and module path.
+
+---
+
+## 18. Decisions log (2026-12-08)
+
+These were settled after the first review. Where they conflict with earlier sections, **this section wins**; earlier sections carry a pointer here.
+
+**D1. Platforms.** Ubuntu 20.04+, Debian 11+, Amazon Linux 2023+, AlmaLinux 8+, Rocky Linux 8+. Architectures `linux/amd64` and `linux/arm64`. Minimum kernel 4.18 (EL8). Hosts may run Docker or Kubernetes, and nfsync itself may run in a container (`--network host`, `CAP_NET_ADMIN`).
+
+**D2. Backends.** The renderer produces a backend-neutral intermediate representation (IR: table, chains, rules, sets). Emitters:
+- `nftables` (M1, primary): applied via **netlink** (`github.com/google/nftables`), so the static binary works without the `nft` userspace tool (minimal containers, AMIs without the package). Each apply is one netlink batch, which the kernel commits atomically.
+- nft text: the same IR printed as an `nft -f` script. Used for golden-file tests, `nfsync render` (dry run), and as an extra `nft -c` check when `nft` is installed. Integration tests assert that the netlink-applied ruleset lists the same as the text emitter, so the two cannot drift.
+- `iptables` (OPEN, later milestone): `iptables`/`ip6tables` + `ipset` for hosts where nftables cannot be used. Behind the same `Applier` interface. All D1 distros support nf_tables, so this is not on the M1 critical path.
+
+**D3. Hook placement (Docker/Kubernetes coverage).** Filtering is done in a `prerouting` base chain at priority **-150** (after conntrack at -200, before DNAT at -100), scoped to `fib daddr type local`. Matching on the pre-DNAT destination means host services and ports published by Docker or kube-proxy (NodePort/hostPort) are filtered by the same rules on the port the client actually used. Traffic routed to other hosts or between containers is not touched. Policy rules additionally match `ct direction original`, so reply packets of outbound flows are never caught by a policy port.
+
+**D4. Default inbound and essentials.** Local config gains `default_inbound`: `drop` (default; nfsync is the inbound firewall for locally destined traffic) or `accept` (only policy ports are filtered). Every rendered ruleset, including baseline, always accepts: loopback, ICMPv6 neighbor discovery / router advertisement / packet-too-big, ICMPv4 destination-unreachable / time-exceeded (PMTU), DHCPv4/DHCPv6 client replies, and `ct state established,related` (after policy rules, per section 5). Section 5 step 6 ("chain default policy: drop") is implemented as an explicit final `fib daddr type local drop` rule when `default_inbound` is `drop`; the base chain policy itself stays `accept` so non-local traffic is never affected.
+
+**D5. Signing (moved into M1).** Detached signature over the **raw bytes** of `config.json`, published as `config.json.sig` (JSON: `{"key_id": "...", "sig": "<base64 ed25519>"}`). No canonicalization step, and nothing is parsed before the signature verifies. This resolves open item 1. The manifest gains:
+- `expires` (RFC 3339): agent refuses a manifest past its expiry (prevents freeze/replay of a stale-but-valid manifest). Default set by `nfsync sign`: 7 days.
+- `environment`: must equal the agent's local `environment`, so a manifest signed for one environment cannot be replayed in another.
+- Local config `signing.public_keys` becomes a list of `{key_id, public_key}` so keys can be rotated.
+- Anti-rollback (`version` monotonic) also moves to M1, since it is a few lines with the state store.
+
+**D6. Set updates.** Lists are normalized and merged by `build` (and again defensively by the agent), so sets use `flags interval` **without** `auto-merge`. A set update is `flush set` + `add element` inside the same atomic batch, which avoids interval-deletion edge cases. The element diff is still computed, for revocation (section 8) and reporting. Sets get an explicit `size`. Target scale: tens of thousands of entries per list; benchmark initial load on the smallest target instance.
+
+**D7. Defaults (resolves open item 3).** Pull interval 60s, jitter 20% of interval, rollback-timer 30s, allowlist shrink threshold 50% (vs last applied), `max_kills` 5000, manifest `expires` 7 days. The rollback self-check does **not** treat "config source unreachable" as failure (it would revert good configs during source outages).
+
+**D8. Boot.** `apply-baseline` loads last-known-good from `state_dir` if present and its signature, list hashes and environment check pass; otherwise baseline + safe list. (Expiry is not enforced for LKG at boot; staleness is handled by `max_staleness`.) The daemon re-verifies on start.
+
+**D9. Drift detection.** In every trigger mode, the agent periodically (default 30s) checks that `table inet nfsync` exists and matches the last applied generation, and re-applies last-known-good if not (another tool may have run `nft flush ruleset`). Report drift events in `/status`.
+
+**D10. Repository, licence, CI.**
+- Source of truth: `repo.anhonesthost.net/cloud-hosting-platform/nfsync` (private until publication); later mirrored to GitHub.
+- Go module path: `github.com/shadowdao/nfsync` (resolves open item 5's module path).
+- Licence: Apache-2.0.
+- CI on Gitea Actions: `runs-on: ephemeral` (amd64 LXC runners, Docker available) and `runs-on: arm64` (Raspberry Pi 4 runner). Unit tests on both. Integration tests run inside a disposable Docker container with `CAP_NET_ADMIN` (+ `CAP_SYS_ADMIN` for extra network namespaces), skipped when unavailable.
+- Release artifacts (later): static binaries for both architectures, `.deb`/`.rpm` with systemd units, checksums, signatures.
+
+**D11. Validation additions.** Reject two policies that claim the same protocol/port (no implicit precedence between policies). JSONC is accepted by `validate`/`build`/`compile` only; the agent consumes strict JSON.

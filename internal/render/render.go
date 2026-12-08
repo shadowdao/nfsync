@@ -1,0 +1,40 @@
+// Package render turns the agent's desired state into an ir.Ruleset
+// (spec section 5, decisions D3/D4/D6) and prints an ir.Ruleset as an
+// `nft -f` script.
+package render
+
+import (
+	"github.com/shadowdao/nfsync/internal/config"
+	"github.com/shadowdao/nfsync/internal/lists"
+)
+
+// PolicyState is how a policy is rendered.
+type PolicyState int
+
+const (
+	// Enforcing: normal rendering of deny/allow sets and default verdict.
+	Enforcing PolicyState = iota
+	// FailedClosed: lists unavailable or max_staleness exceeded with
+	// on_failure "closed": all traffic to the policy's ports is dropped
+	// (safe list still applies, since it is evaluated first).
+	FailedClosed
+	// FailedOpen: on_failure "open" honored because the local config has
+	// allow_fail_open: all traffic to the policy's ports is accepted.
+	FailedOpen
+)
+
+// PolicyInput is one policy plus its rendering state.
+type PolicyInput struct {
+	Policy config.Policy
+	State  PolicyState
+}
+
+// Input is everything the renderer needs. It must already be validated.
+type Input struct {
+	Table          string
+	DefaultInbound string // config.InboundDrop | config.InboundAccept
+	SafeList       []config.SafeEntry
+	Policies       []PolicyInput
+	// Lists by name; every list named by an Enforcing policy must be present.
+	Lists map[string]lists.List
+}

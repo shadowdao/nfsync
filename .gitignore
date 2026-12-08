@@ -1,0 +1,6 @@
+/dist/
+/bin/
+/nfsync
+*.test
+*.out
+coverage.*
