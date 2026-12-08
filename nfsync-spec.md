@@ -484,3 +484,11 @@ These were settled after the first review. Where they conflict with earlier sect
 - Release artifacts (later): static binaries for both architectures, `.deb`/`.rpm` with systemd units, checksums, signatures.
 
 **D11. Validation additions.** Reject two policies that claim the same protocol/port (no implicit precedence between policies). JSONC is accepted by `validate`/`build`/`compile` only; the agent consumes strict JSON.
+
+**D12. M2 decisions (2026-12-08).**
+- S3-compatible source (`s3://bucket/prefix/`) uses aws-sdk-go-v2 with the SDK default credential chain only (env, shared config/profile, EC2 instance role, ECS task role, web identity). Optional `region`, `endpoint` (R2/MinIO), `path_style`, `profile` in `source`. Cost: about +3.7 MB on the static binary (amd64 12.7 MB total).
+- Per-list `source` overrides accept `http(s)://`, `s3://`, and local paths. A signed manifest may point a list at a local path only when the agent's own source is a file source, so a remote document cannot make the agent read arbitrary local files. s3 overrides inherit region/endpoint/path-style/profile from the main source when it is also s3.
+- `/status` reports per-list prefix counts with added/removed counts for each list's last change, and `last_apply_mode` (`full` | `elements` | `noop`).
+- Deny-list entries overlapping safe-list sources produce warnings; the safe list wins for the overlap.
+- MinIO is no longer published as a Docker image; `make s3-integration` builds it from source at a pinned version.
+- CI: amd64 (`ephemeral`) tests gate the build; arm64 (`arm64`, a Raspberry Pi 4 running one job at a time) runs in parallel without blocking.
