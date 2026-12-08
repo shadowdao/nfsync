@@ -54,7 +54,7 @@ echo "kernel $(uname -r) $(uname -m); $(nft --version); $(go version)"
 run=()
 if [ -n "$NFSYNC_IT_RUN" ]; then run=(-run "$NFSYNC_IT_RUN"); fi
 if [ "$NFSYNC_IT_RUN" = e2e ]; then ./test/integration/e2e.sh; exit; fi
-go test -tags integration -count=1 -v "${run[@]}" ./test/integration/... ./internal/apply/...
+go test -tags integration -count=1 -timeout 30m -v "${run[@]}" ./test/integration/... ./internal/apply/...
 if [ -z "$NFSYNC_IT_RUN" ] || [ "$NFSYNC_IT_RUN" = e2e ]; then ./test/integration/e2e.sh; fi
 '
 

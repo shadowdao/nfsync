@@ -1,4 +1,4 @@
-// Package open builds source.Source implementations (file, http, s3) from
+// Package open builds source.Source implementations (file, http, s3, consul) from
 // the agent's source configuration or from a per-list base URL override
 // (config.ListRef.Source), and caches them so clients are created once.
 package open
@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/shadowdao/nfsync/internal/config"
 	"github.com/shadowdao/nfsync/internal/source"
+	"github.com/shadowdao/nfsync/internal/source/consulsrc"
 	"github.com/shadowdao/nfsync/internal/source/file"
 	"github.com/shadowdao/nfsync/internal/source/httpsrc"
 	"github.com/shadowdao/nfsync/internal/source/s3src"
@@ -26,6 +28,16 @@ type Options struct {
 	UserAgent string
 	// MaxBytes caps a single object for every source. Default 256 MiB.
 	MaxBytes int64
+	// Getenv reads the standard Consul variables (CONSUL_HTTP_TOKEN, ...)
+	// for consul sources. Default os.Getenv.
+	Getenv func(string) string
+}
+
+func (o Options) getenv() func(string) string {
+	if o.Getenv != nil {
+		return o.Getenv
+	}
+	return os.Getenv
 }
 
 // Source opens the agent's main source described by cfg. An empty cfg.Type
@@ -55,7 +67,16 @@ func Source(ctx context.Context, cfg config.SourceConfig, o Options) (source.Sou
 			AppID:     appID(o.UserAgent),
 		})
 	case config.SourceConsul:
-		return nil, fmt.Errorf("source type %q: %w", typ, config.ErrNotImplemented)
+		co := consulsrc.Options{
+			Datacenter: cfg.Consul.Datacenter,
+			TokenFile:  cfg.Consul.TokenFile,
+			CAFile:     cfg.Consul.CAFile,
+			Timeout:    timeout(cfg),
+			MaxBytes:   o.MaxBytes,
+			UserAgent:  o.UserAgent,
+		}
+		co.FromEnv(o.getenv())
+		return consulsrc.New(cfg.URL, co)
 	default:
 		return nil, fmt.Errorf("source: unsupported source type %q", typ)
 	}
@@ -70,11 +91,13 @@ func Source(ctx context.Context, cfg config.SourceConfig, o Options) (source.Sou
 //     S3-compatible service). Otherwise the SDK defaults apply (AWS S3).
 //
 // Accepted forms: an absolute path or file:///path, http(s)://, s3://.
+// consul:// is not: overrides exist for lists too large for the main
+// source, and Consul KV is the most size-limited one.
 // Lists are hash-pinned by the signed manifest, so an override cannot change
 // what is applied, only where the bytes come from.
 func Override(ctx context.Context, rawURL string, base config.SourceConfig, o Options) (source.Source, error) {
 	typ := schemeType(rawURL)
-	if typ == config.SourceFile && strings.Contains(rawURL, "://") && !strings.HasPrefix(strings.ToLower(rawURL), "file://") {
+	if typ == config.SourceConsul || typ == config.SourceFile && strings.Contains(rawURL, "://") && !strings.HasPrefix(strings.ToLower(rawURL), "file://") {
 		return nil, fmt.Errorf("source: list source %q: scheme must be file, http, https or s3", rawURL)
 	}
 	cfg := config.SourceConfig{Type: typ, URL: rawURL, Timeout: base.Timeout}
@@ -148,6 +171,8 @@ func schemeType(u string) string {
 		return config.SourceHTTP
 	case strings.HasPrefix(l, "s3://"):
 		return config.SourceS3
+	case config.IsConsulURL(l):
+		return config.SourceConsul
 	default:
 		return config.SourceFile
 	}

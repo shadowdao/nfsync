@@ -20,15 +20,19 @@ import (
 	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 
+	"github.com/shadowdao/nfsync/internal/config"
 	"github.com/shadowdao/nfsync/internal/source/file"
 	"github.com/shadowdao/nfsync/internal/source/s3src"
 )
 
 // OpenUploader returns the uploader for dest: file:///path (or a plain
-// directory path), s3://bucket/prefix/, or http(s)://host/path/ (HTTP PUT).
+// directory path), s3://bucket/prefix/, http(s)://host/path/ (HTTP PUT), or
+// consul://host:port/prefix/ (consul+https://; Consul KV).
 func OpenUploader(ctx context.Context, dest string, o SourceOptions) (Uploader, error) {
 	lower := strings.ToLower(dest)
 	switch {
+	case config.IsConsulURL(lower):
+		return NewConsulUploader(dest, o)
 	case strings.HasPrefix(lower, "s3://"):
 		return NewS3Uploader(ctx, dest, o)
 	case strings.HasPrefix(lower, "http://"), strings.HasPrefix(lower, "https://"):
@@ -43,7 +47,7 @@ func OpenUploader(ctx context.Context, dest string, o SourceOptions) (Uploader, 
 		}
 		return &FileUploader{Dir: u.Path}, nil
 	case strings.Contains(dest, "://"):
-		return nil, fmt.Errorf("destination %q: scheme must be file, s3, http or https", dest)
+		return nil, fmt.Errorf("destination %q: scheme must be file, s3, http, https, consul or consul+https", dest)
 	case dest == "":
 		return nil, errors.New("empty destination")
 	}

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/shadowdao/nfsync/internal/ir"
 )
@@ -19,11 +20,21 @@ const elementsPerLine = 8
 //
 // nft -f loads the whole file as one transaction. The syntax is limited to
 // what nftables 0.9.3 (Ubuntu 20.04, EL8) understands.
-func Text(rs *ir.Ruleset) string {
+//
+// Expiring set elements are printed with a timeout relative to the current
+// time; see TextAt.
+func Text(rs *ir.Ruleset) string { return TextAt(rs, time.Now()) }
+
+// TextAt is Text with per-element timeouts relative to now: elements whose
+// expiry (ir.Set.Expires) is at or before now are left out, the others are
+// printed as `<prefix> timeout <expiry - now>` (rounded up to whole
+// seconds), and sets with such elements get `flags interval,timeout`. The
+// output is meant to be loaded right away.
+func TextAt(rs *ir.Ruleset, now time.Time) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "add table inet %s\n", rs.Table)
 	fmt.Fprintf(&b, "delete table inet %s\n", rs.Table)
-	b.WriteString(TextBody(rs))
+	b.WriteString(TextBodyAt(rs, now))
 	return b.String()
 }
 
@@ -33,8 +44,14 @@ func Text(rs *ir.Ruleset) string {
 // and adds counter values, so a comparison still needs a normalizer).
 // Within a rule, statements are printed in a fixed order: iifname, fib,
 // meta nfproto, saddr set, ct direction, ct state, l4 match, counter,
-// verdict, comment.
-func TextBody(rs *ir.Ruleset) string {
+// verdict, comment. Expiring set elements are printed relative to the
+// current time; see TextAt.
+func TextBody(rs *ir.Ruleset) string { return TextBodyAt(rs, time.Now()) }
+
+// TextBodyAt is TextBody with per-element timeouts relative to now (see
+// TextAt).
+func TextBodyAt(rs *ir.Ruleset, now time.Time) string {
+	rs = ir.Unexpired(rs, now)
 	fams := make(map[string]ir.Family, len(rs.Sets))
 	for _, s := range rs.Sets {
 		fams[s.Name] = s.Family
@@ -50,7 +67,7 @@ func TextBody(rs *ir.Ruleset) string {
 	}
 	for _, s := range rs.Sets {
 		sep()
-		writeSet(&b, s)
+		writeSet(&b, s, now)
 	}
 	for _, c := range rs.Chains {
 		sep()
@@ -73,7 +90,7 @@ func TextBody(rs *ir.Ruleset) string {
 	return b.String()
 }
 
-func writeSet(b *strings.Builder, s ir.Set) {
+func writeSet(b *strings.Builder, s ir.Set, now time.Time) {
 	typ := "ipv4_addr"
 	if s.Family == ir.IPv6 {
 		typ = "ipv6_addr"
@@ -82,7 +99,13 @@ func writeSet(b *strings.Builder, s ir.Set) {
 	if s.Size > 0 {
 		fmt.Fprintf(b, "\t\tsize %d\n", s.Size)
 	}
-	b.WriteString("\t\tflags interval\n")
+	if s.HasTimeouts() {
+		// Per-element timeouts only: no default timeout, so elements
+		// without one stay until removed.
+		b.WriteString("\t\tflags interval,timeout\n")
+	} else {
+		b.WriteString("\t\tflags interval\n")
+	}
 	// Set comments need nftables >= 0.9.7, so ir.Set.Comment is not printed.
 	if len(s.Elements) > 0 {
 		b.WriteString("\t\telements = { ")
@@ -99,6 +122,10 @@ func writeSet(b *strings.Builder, s ir.Set) {
 				b.WriteString(p.Addr().String())
 			} else {
 				b.WriteString(p.String())
+			}
+			if t, ok := s.Expires[p]; ok {
+				b.WriteString(" timeout ")
+				b.WriteString(nftDuration(t.Sub(now)))
 			}
 		}
 		b.WriteString(" }\n")
@@ -168,6 +195,24 @@ func RuleText(r ir.Rule, fams map[string]ir.Family) string {
 		parts = append(parts, "comment "+strconv.Quote(comment(r.Comment)))
 	}
 	return strings.Join(parts, " ")
+}
+
+// nftDuration prints d, rounded up to whole seconds (at least 1s), in
+// nft's time syntax (e.g. 1d2h3m4s), which nftables 0.9.3 parses.
+func nftDuration(d time.Duration) string {
+	secs := int64((d + time.Second - 1) / time.Second)
+	secs = max(secs, 1)
+	var b strings.Builder
+	for _, u := range []struct {
+		n    int64
+		unit string
+	}{{86400, "d"}, {3600, "h"}, {60, "m"}, {1, "s"}} {
+		if v := secs / u.n; v > 0 {
+			fmt.Fprintf(&b, "%d%s", v, u.unit)
+			secs -= v * u.n
+		}
+	}
+	return b.String()
 }
 
 func portSet(rs []ir.PortRange) string {

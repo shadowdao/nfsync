@@ -37,17 +37,21 @@ func parseInterspersed(fs *flag.FlagSet, args []string) []string {
 	}
 }
 
-// locationFlags registers the settings used to read or write s3 / http
-// locations, named like the agent's source settings.
+// locationFlags registers the settings used to read or write s3 / http /
+// consul locations, named like the agent's source settings.
 func locationFlags(fs *flag.FlagSet) func() build.SourceOptions {
 	region := fs.String("region", "", "s3: bucket region")
 	endpoint := fs.String("endpoint", "", "s3: endpoint override (R2, MinIO), e.g. https://minio.internal:9000")
 	pathStyle := fs.Bool("path-style", false, "s3: path-style addressing (MinIO, most self-hosted)")
 	profile := fs.String("profile", "", "s3: AWS shared-config profile")
+	consulToken := fs.String("consul-token-file", "", "consul: ACL token file (default: CONSUL_HTTP_TOKEN_FILE, CONSUL_HTTP_TOKEN)")
+	consulCA := fs.String("consul-ca-file", "", "consul+https: CA bundle (default: CONSUL_CACERT, system roots)")
+	consulDC := fs.String("consul-datacenter", "", "consul: datacenter")
 	timeout := fs.Duration("timeout", 30*time.Second, "per-request timeout")
 	return func() build.SourceOptions {
 		return build.SourceOptions{Region: *region, Endpoint: *endpoint, PathStyle: *pathStyle, Profile: *profile,
-			Timeout: *timeout, UserAgent: "nfsync/" + version}
+			Timeout: *timeout, UserAgent: "nfsync/" + version,
+			ConsulTokenFile: *consulToken, ConsulCAFile: *consulCA, ConsulDatacenter: *consulDC}
 	}
 }
 
@@ -237,7 +241,7 @@ func cmdDiff(args []string) error {
 
 // ---------------------------------------------------------------------------
 
-const publishUsage = `usage: nfsync publish <release-dir> --dest <file:///path | s3://bucket/prefix/ | https://...> [flags]`
+const publishUsage = `usage: nfsync publish <release-dir> --dest <file:///path | s3://bucket/prefix/ | https://... | consul://host:8500/prefix/> [flags]`
 
 func cmdPublish(args []string) error {
 	fs := flag.NewFlagSet("publish", flag.ExitOnError)

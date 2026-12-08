@@ -126,6 +126,12 @@ func Build(dir string, p *Project, o Options) (*Result, error) {
 			parseErrs = append(parseErrs, err)
 			continue
 		}
+		// Entries already expired at build time are left out of the
+		// release (the agent would drop them anyway), with a warning.
+		if sum := lists.ExpiredSummary(l, now, 10); sum != "" {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("%s: %s; left out of the release", path, sum))
+			l = l.Unexpired(now)
+		}
 		data := lists.Format(l)
 		sum := lists.SHA256Hex(data)
 		bl := BuiltList{Name: name, File: pl.File, Ref: "lists/" + name + "." + sum + ".txt", SHA256: sum,
@@ -156,6 +162,7 @@ func Build(dir string, p *Project, o Options) (*Result, error) {
 	if err := config.ValidateListSizes(m, sizes, nil, 0); err != nil {
 		return nil, projectErr(err)
 	}
+	res.Warnings = append(res.Warnings, allowListsExpire(m, byName)...)
 
 	if o.AgentEnvironment != "" && o.AgentEnvironment != p.Environment {
 		res.Warnings = append(res.Warnings, fmt.Sprintf("%s: environment: project is for %q but the agent config is for %q",
@@ -402,4 +409,34 @@ func sortedKeys[V any](m map[string]V) []string {
 	}
 	slices.Sort(keys)
 	return keys
+}
+
+// allowListsExpire warns about allow_listed policies whose allow lists hold
+// only expiring entries: once the last one expires the policy blocks all
+// access to its ports (the agent then rejects new releases with that list
+// as empty, but keeps enforcing the last one it applied).
+func allowListsExpire(m *config.Manifest, byName map[string]lists.List) []string {
+	var out []string
+	for _, p := range m.Filter.Policies {
+		if p.Mode != config.PolicyAllowListed {
+			continue
+		}
+		total, permanent := 0, 0
+		var last time.Time
+		for _, ln := range p.Allow {
+			l := byName[ln]
+			total += l.Len()
+			permanent += l.Len() - len(l.Expires)
+			for _, t := range l.Expires {
+				if t.After(last) {
+					last = t
+				}
+			}
+		}
+		if total > 0 && permanent == 0 {
+			out = append(out, fmt.Sprintf("policy %q: every entry of its allow lists expires; after %s the policy blocks all access to its ports",
+				p.Name, last.UTC().Format(time.RFC3339)))
+		}
+	}
+	return out
 }

@@ -32,9 +32,27 @@
 //
 // Readers never see a set empty or half-filled, rule counters and handles
 // survive, and unchanged sets are not touched. How Apply decides is
-// documented at Apply and planElements; LastApplyMode / LastApplyStats
+// documented at Apply and planElements: after a successful apply, the next
+// one is planned against the remembered ruleset when the kernel's marker
+// still matches it (no table read-back), and an update that would rewrite
+// most of the elements is done as a full replace instead
+// (Options.ElementSyncMaxChangePercent). LastApplyMode / LastApplyStats
 // report what happened, and Options.DisableElementSync forces full
 // replaces.
+//
+// # Expiring elements
+//
+// Set elements with an expiry (ir.Set.Expires, from list entries with
+// `# expires=...`) are written with a per-element timeout, in sets created
+// with the timeout flag (NFT_SET_TIMEOUT, no default timeout), so the
+// kernel removes them on time even when the agent is not running. Like nft,
+// only an interval's start element carries the timeout. The interval
+// (rbtree) set backend supports timeouts since Linux 4.18 (the minimum,
+// D1); there, expired elements are removed by the set's garbage collector
+// (about once a second) rather than skipped by lookups, so an element can
+// match for up to a second past its expiry. Should a kernel reject the
+// timeout flag (EOPNOTSUPP), Apply falls back to writing the elements
+// without timeouts and relies on the agent dropping them (see Apply).
 //
 // # Generation marker
 //
@@ -71,6 +89,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os/exec"
 	"slices"
 	"strings"
@@ -164,7 +183,31 @@ type Options struct {
 	// DisableElementSync makes every Apply a full table replace, even when
 	// only set elements changed (debugging; see Apply).
 	DisableElementSync bool
+	// ElementSyncMaxChangePercent: when an element-only update would write
+	// at least this percentage of all set elements (prefixes) of the
+	// desired ruleset, Apply does a full replace instead, which is cheaper
+	// than flushing and refilling most of the data (it resets rule
+	// counters; ApplyStats.Reason says "most elements changed (..%)").
+	// Every element of a changed set counts as written, because the
+	// element path flushes and refills changed sets whole (decision D6).
+	// Rulesets with at most ElementSyncFallbackFloor elements are never
+	// switched, so small rulesets keep their counters. 0 means the default,
+	// 50; 100 or more disables the fallback.
+	ElementSyncMaxChangePercent int
+	// Now returns the current time; default time.Now (tests inject a
+	// clock). Expiring set elements (ir.Set.Expires) are dropped and given
+	// per-element timeouts relative to it.
+	Now func() time.Time
 }
+
+const (
+	// DefaultElementSyncMaxChangePercent is the default for
+	// Options.ElementSyncMaxChangePercent.
+	DefaultElementSyncMaxChangePercent = 50
+	// ElementSyncFallbackFloor: rulesets with at most this many set
+	// elements always take the element path when it applies.
+	ElementSyncFallbackFloor = 1000
+)
 
 // Applier implements apply.Applier over netlink. It is safe for concurrent
 // use; applies are serialized.
@@ -173,6 +216,14 @@ type Applier struct {
 	mu    sync.Mutex
 	last  string
 	stats ApplyStats
+	// mem is the last ruleset this Applier applied successfully, for
+	// planning element updates without reading the table back (see
+	// planElements). Nil before the first apply and after a failed one.
+	mem *memState
+	// noKernelTimeouts is set once the kernel rejected per-element timeouts
+	// (EOPNOTSUPP): expiring elements are then written as permanent ones
+	// and removed by the agent when it re-renders (see Apply).
+	noKernelTimeouts bool
 }
 
 var _ apply.Applier = (*Applier)(nil)
@@ -188,6 +239,12 @@ func New(opts Options) (*Applier, error) {
 	}
 	if opts.ElementsPerMessage <= 0 {
 		opts.ElementsPerMessage = defaultElementsPerMessage
+	}
+	if opts.ElementSyncMaxChangePercent <= 0 {
+		opts.ElementSyncMaxChangePercent = DefaultElementSyncMaxChangePercent
+	}
+	if opts.Now == nil {
+		opts.Now = time.Now
 	}
 	if opts.Dial == nil {
 		ns := opts.NetNSFd
@@ -223,6 +280,11 @@ func Fingerprint(rs *ir.Ruleset) string {
 // families and elements, set references and their family, jump targets and
 // loops, a base chain present), that it compiles, and, if a TextRenderer is
 // configured and nft is installed, `nft -c -f -` (needs CAP_NET_ADMIN).
+//
+// If nft -c rejects a ruleset with per-element timeouts but accepts it
+// without them, the kernel does not support timeouts in interval sets:
+// Validate succeeds and Apply writes expiring elements as permanent ones
+// from then on (see Apply).
 func (a *Applier) Validate(ctx context.Context, rs *ir.Ruleset) error {
 	if err := a.checkTable(rs); err != nil {
 		return err
@@ -230,7 +292,8 @@ func (a *Applier) Validate(ctx context.Context, rs *ir.Ruleset) error {
 	if err := checkStructure(rs); err != nil {
 		return fmt.Errorf("nftables: invalid ruleset: %w", err)
 	}
-	if _, err := compile(rs, ""); err != nil {
+	now := a.opts.Now()
+	if _, err := compile(ir.Unexpired(rs, now), "", now); err != nil {
 		return fmt.Errorf("nftables: invalid ruleset: %w", err)
 	}
 	if a.opts.TextRenderer == nil {
@@ -244,7 +307,41 @@ func (a *Applier) Validate(ctx context.Context, rs *ir.Ruleset) error {
 		}
 		path = p
 	}
-	return nftCheck(ctx, path, rs.Table, a.opts.TextRenderer(rs))
+	a.mu.Lock()
+	strip := a.noKernelTimeouts
+	a.mu.Unlock()
+	if strip {
+		rs = stripTimeouts(rs)
+	}
+	err := nftCheck(ctx, path, rs.Table, a.opts.TextRenderer(rs))
+	if err != nil && hasTimeouts(rs) {
+		if nftCheck(ctx, path, rs.Table, a.opts.TextRenderer(stripTimeouts(rs))) == nil {
+			a.mu.Lock()
+			a.noKernelTimeouts = true
+			a.mu.Unlock()
+			return nil
+		}
+	}
+	return err
+}
+
+// hasTimeouts reports whether any set of rs has expiring elements.
+func hasTimeouts(rs *ir.Ruleset) bool {
+	return slices.ContainsFunc(rs.Sets, func(s ir.Set) bool { return s.HasTimeouts() })
+}
+
+// stripTimeouts returns rs with all element expiries removed (the elements
+// stay, permanent). Sets are copied; elements are shared.
+func stripTimeouts(rs *ir.Ruleset) *ir.Ruleset {
+	if !hasTimeouts(rs) {
+		return rs
+	}
+	out := *rs
+	out.Sets = slices.Clone(rs.Sets)
+	for i := range out.Sets {
+		out.Sets[i].Expires = nil
+	}
+	return &out
 }
 
 func (a *Applier) checkTable(rs *ir.Ruleset) error {
@@ -272,18 +369,25 @@ func (a *Applier) checkTable(rs *ir.Ruleset) error {
 //     rule counters and handles survive.
 //   - ModeFull: anything else, and whenever the comparison is uncertain
 //     (table missing, read error, unrecognized rule, a set with flags this
-//     package does not create, Options.DisableElementSync). The whole table
-//     is replaced (see the package documentation).
+//     package does not create, Options.DisableElementSync), or when the
+//     element update would rewrite most of the data
+//     (Options.ElementSyncMaxChangePercent). The whole table is replaced
+//     (see the package documentation).
 //
-// See planElements for how the kernel's structure is compared.
+// See planElements for how the path is chosen.
+//
+// Expiring elements (ir.Set.Expires): elements whose expiry is at or before
+// Options.Now() are dropped first (ir.Unexpired), and the generation marker
+// is the Fingerprint of the result. The others are written with a
+// per-element timeout, so the kernel removes them on time by itself. If the
+// kernel rejects that with EOPNOTSUPP (an interval set backend without
+// timeout support), Apply retries once without timeouts, and from then on
+// writes expiring elements as permanent ones for the lifetime of the
+// Applier: the agent then removes them when it re-renders after they expire
+// (ApplyStats.Reason says so).
 func (a *Applier) Apply(ctx context.Context, rs *ir.Ruleset) error {
 	if err := a.checkTable(rs); err != nil {
 		return err
-	}
-	gen := Fingerprint(rs)
-	p, err := compile(rs, gen)
-	if err != nil {
-		return fmt.Errorf("nftables: %w", err)
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -291,41 +395,82 @@ func (a *Applier) Apply(ctx context.Context, rs *ir.Ruleset) error {
 		return err
 	}
 	start := time.Now()
+	now := a.opts.Now()
+	in := ir.Unexpired(rs, now)
+	if a.noKernelTimeouts {
+		in = stripTimeouts(in)
+	}
+	st, gen, err := a.applyPrepared(ctx, in, now)
+	if err != nil && hasTimeouts(in) && errors.Is(err, unix.EOPNOTSUPP) {
+		stripped := stripTimeouts(in)
+		if st2, gen2, err2 := a.applyPrepared(ctx, stripped, now); err2 == nil {
+			a.noKernelTimeouts = true
+			st2.Reason = strings.TrimPrefix(st2.Reason+"; ", "; ") +
+				"kernel does not support per-element timeouts in interval sets (" + err.Error() + "): expiring elements are removed by the agent only"
+			st, gen, err, in = st2, gen2, nil, stripped
+		}
+	}
+	if err != nil {
+		a.mem = nil // the kernel state is unchanged, but be conservative
+		return err
+	}
+	st.Duration = time.Since(start)
+	a.stats, a.last = st, gen
+	a.mem = newMemState(in, gen)
+	return nil
+}
+
+// ForgetState drops what the Applier remembers about the last ruleset it
+// applied, so the next Apply plans from the kernel's table (Current) rather
+// than from memory. Callers that found the table modified behind the
+// marker's back (drift detection) call it before re-applying.
+func (a *Applier) ForgetState() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.mem = nil
+}
+
+// applyPrepared applies rs, which has no expired elements, via the element
+// path when possible, otherwise as a full replace. It returns the stats
+// (without Duration) and the generation written.
+func (a *Applier) applyPrepared(ctx context.Context, rs *ir.Ruleset, now time.Time) (ApplyStats, string, error) {
+	gen := Fingerprint(rs)
+	p, err := compile(rs, gen, now)
+	if err != nil {
+		return ApplyStats{}, "", fmt.Errorf("nftables: %w", err)
+	}
 	reason := "element sync disabled (Options.DisableElementSync)"
 	var readTime time.Duration
+	var planned string
 	if !a.opts.DisableElementSync {
-		st, done, why, err := a.applyElements(ctx, rs, p, gen)
-		readTime = st.ReadDuration
+		st, done, why, err := a.applyElements(ctx, rs, p, gen, now)
+		readTime, planned = st.ReadDuration, st.Planned
 		if err != nil {
-			return err
+			return ApplyStats{}, "", err
 		}
 		if done {
-			st.Duration = time.Since(start)
-			a.stats, a.last = st, gen
-			return nil
+			return st, gen, nil
 		}
 		reason = why
 	}
 
 	c, err := a.opts.Dial(p.estimateBytes())
 	if err != nil {
-		return fmt.Errorf("nftables: netlink: %w", err)
+		return ApplyStats{}, "", fmt.Errorf("nftables: netlink: %w", err)
 	}
 	defer func() { _ = c.CloseLasting() }()
 	if err := p.enqueue(c, a.opts.ElementsPerMessage); err != nil {
-		return fmt.Errorf("nftables: building batch: %w", err)
+		return ApplyStats{}, "", fmt.Errorf("nftables: building batch: %w", err)
 	}
 	if err := c.Flush(); err != nil {
-		return &ApplyError{Table: rs.Table, Err: err}
+		return ApplyStats{}, "", &ApplyError{Table: rs.Table, Err: err}
 	}
-	st := ApplyStats{Mode: ModeFull, Reason: reason, SetsChanged: len(rs.Sets), ReadDuration: readTime}
+	st := ApplyStats{Mode: ModeFull, Reason: reason, Planned: planned, SetsChanged: len(rs.Sets), ReadDuration: readTime}
 	for _, s := range rs.Sets {
 		st.ChangedSets = append(st.ChangedSets, s.Name)
 		st.ElementsWritten += len(s.Elements)
 	}
-	st.Duration = time.Since(start)
-	a.stats, a.last = st, gen
-	return nil
+	return st, gen, nil
 }
 
 // ApplyError is returned when the kernel rejects a batch. The kernel
@@ -660,7 +805,10 @@ func (a *Applier) readGeneration(c Conn) (string, error) {
 }
 
 // Current reads back the owned table: sets with their elements (as
-// prefixes), chains, and rules decoded back into IR matches. It returns
+// prefixes), chains, and rules decoded back into IR matches. Per-element
+// timeouts are not returned (Set.Expires is nil, see Normalize); elements
+// whose timeout ran out are left out even if the kernel's garbage collector
+// has not removed them yet. It returns
 // (nil, nil) if the table does not exist. The result is in the normal form
 // described at Normalize; set comments are not read back. Rules that are
 // not a pattern this package emits come back with UnrecognizedVerdict (and
@@ -700,6 +848,12 @@ type kernelInfo struct {
 	unrecognized int
 	// setComments by set name; only read when requested.
 	setComments map[string]string
+	// timeoutSets: named sets with the timeout flag.
+	timeoutSets map[string]bool
+	// expires: per set, the absolute expiry of elements with a timeout,
+	// computed as the time the read started plus the time the kernel
+	// reported as left (so approximate, see planElements).
+	expires map[string]map[netip.Prefix]time.Time
 }
 
 // readState reads the owned table (see Current). With comments set it also
@@ -712,6 +866,7 @@ func (a *Applier) readState(c Conn, comments bool) (*ir.Ruleset, *kernelInfo, er
 	}
 	rs := &ir.Ruleset{Table: t.Name}
 	info := &kernelInfo{}
+	readAt := a.opts.Now()
 
 	sets, err := c.GetSets(t)
 	if err != nil {
@@ -738,12 +893,28 @@ func (a *Applier) readState(c Conn, comments bool) (*ir.Ruleset, *kernelInfo, er
 		if why := setAnomaly(s, is.Family); why != "" {
 			info.anomalies = append(info.anomalies, fmt.Sprintf("set %q: %s", s.Name, why))
 		}
+		if s.HasTimeout {
+			if info.timeoutSets == nil {
+				info.timeoutSets = map[string]bool{}
+			}
+			info.timeoutSets[s.Name] = true
+		}
 		if is.Family != 0 && s.Interval {
-			ps, err := elementsToPrefixes(elems, int(s.KeyType.Bytes))
+			ps, left, err := elementsToPrefixes(elems, int(s.KeyType.Bytes))
 			if err != nil {
 				return nil, nil, fmt.Errorf("nftables: set %q: %w", s.Name, err)
 			}
 			is.Elements = ps
+			if len(left) > 0 {
+				if info.expires == nil {
+					info.expires = map[string]map[netip.Prefix]time.Time{}
+				}
+				exp := make(map[netip.Prefix]time.Time, len(left))
+				for p, d := range left {
+					exp[p] = readAt.Add(d)
+				}
+				info.expires[s.Name] = exp
+			}
 		}
 		rs.Sets = append(rs.Sets, is)
 	}
@@ -803,7 +974,9 @@ func (a *Applier) readState(c Conn, comments bool) (*ir.Ruleset, *kernelInfo, er
 }
 
 // setAnomaly reports how a named set differs from the sets compile creates
-// (interval set of IPv4/IPv6 addresses, no other flags), "" if it does not.
+// (interval set of IPv4/IPv6 addresses, optionally with the timeout flag but
+// no default timeout, no other flags), "" if it does not. Whether the
+// timeout flag matches the desired set is checked by planElements.
 func setAnomaly(s *nft.Set, fam ir.Family) string {
 	var bad []string
 	if fam == 0 {
@@ -814,7 +987,7 @@ func setAnomaly(s *nft.Set, fam ir.Family) string {
 		name string
 	}{
 		{!s.Interval, "not an interval set"}, {s.Constant, "constant"}, {s.IsMap, "map"},
-		{s.HasTimeout || s.Timeout != 0, "timeout"}, {s.Dynamic, "dynamic"},
+		{s.Timeout != 0, "default timeout"}, {s.Dynamic, "dynamic"},
 		{s.Concatenation, "concatenation"}, {s.AutoMerge, "auto-merge"}, {s.Counter, "counter"},
 	} {
 		if f.on {

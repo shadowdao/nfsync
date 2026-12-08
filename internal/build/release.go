@@ -25,9 +25,10 @@ const (
 var ErrNoRelease = errors.New("no release found")
 
 // SourceOptions are the settings used to read (and, for publish, write) a
-// location: a release directory, file:// URL, http(s):// URL or s3:// URL.
-// Region, Endpoint, PathStyle and Profile apply to s3 only and mean the same
-// as the agent's source settings.
+// location: a release directory, file:// URL, http(s):// URL, s3:// URL or
+// consul:// (consul+https://) URL. Region, Endpoint, PathStyle and Profile
+// apply to s3 only, the Consul* fields to consul only; they mean the same as
+// the agent's source settings.
 type SourceOptions struct {
 	Region    string
 	Endpoint  string
@@ -37,6 +38,12 @@ type SourceOptions struct {
 	Timeout time.Duration
 	// UserAgent for http and the S3 SDK app ID. Default "nfsync".
 	UserAgent string
+	// ConsulTokenFile, ConsulCAFile and ConsulDatacenter are
+	// source.consul.token_file, ca_file and datacenter. The token may also
+	// come from CONSUL_HTTP_TOKEN_FILE / CONSUL_HTTP_TOKEN.
+	ConsulTokenFile  string
+	ConsulCAFile     string
+	ConsulDatacenter string
 }
 
 func (o SourceOptions) sourceConfig(url string) config.SourceConfig {
@@ -48,10 +55,15 @@ func (o SourceOptions) sourceConfig(url string) config.SourceConfig {
 		typ = config.SourceS3
 	case strings.HasPrefix(lower, "http://"), strings.HasPrefix(lower, "https://"):
 		typ = config.SourceHTTP
+	case config.IsConsulURL(lower):
+		typ = config.SourceConsul
 	}
 	cfg := config.SourceConfig{Type: typ, URL: url}
 	if typ == config.SourceS3 {
 		cfg.Region, cfg.Endpoint, cfg.PathStyle, cfg.Profile = o.Region, o.Endpoint, o.PathStyle, o.Profile
+	}
+	if typ == config.SourceConsul {
+		cfg.Consul = config.ConsulSourceConfig{TokenFile: o.ConsulTokenFile, CAFile: o.ConsulCAFile, Datacenter: o.ConsulDatacenter}
 	}
 	if o.Timeout > 0 {
 		cfg.Timeout = &config.Duration{Duration: o.Timeout}

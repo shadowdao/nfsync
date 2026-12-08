@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -76,6 +77,10 @@ func validateSourceURL(s *SourceConfig, errs *Errors) {
 		if _, _, err := ParseS3URL(s.URL); err != nil {
 			errs.add("source.url", err.Error(), nil)
 		}
+	case SourceConsul:
+		if _, _, err := ParseConsulURL(s.URL); err != nil {
+			errs.add("source.url", err.Error(), nil)
+		}
 	}
 }
 
@@ -108,5 +113,94 @@ func validateS3Settings(s *SourceConfig, errs *Errors) {
 	}
 	if s.Profile != "" && strings.TrimSpace(s.Profile) != s.Profile {
 		errs.addf("source.profile", nil, "invalid profile name %q", s.Profile)
+	}
+}
+
+// Consul URL schemes: plain HTTP and HTTPS. The default ports are the
+// Consul agent's HTTP (8500) and HTTPS (8501) ports.
+const (
+	ConsulScheme      = "consul"
+	ConsulHTTPSScheme = "consul+https"
+)
+
+// consulDCRE matches Consul datacenter names.
+var consulDCRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`)
+
+// ParseConsulURL splits "consul://host[:port]/key/prefix/" (HTTP) or
+// "consul+https://host[:port]/key/prefix/" (HTTPS) into the HTTP(S) base URL
+// of the Consul agent ("http://host:8500") and the KV key prefix. The port
+// defaults to 8500 (consul://) or 8501 (consul+https://). The prefix is
+// either empty or ends in "/"; it never starts with "/" and has no empty,
+// "." or ".." segments.
+func ParseConsulURL(raw string) (base, prefix string, err error) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", "", fmt.Errorf("invalid URL %q: %v", raw, err)
+	}
+	var scheme, port string
+	switch strings.ToLower(u.Scheme) {
+	case ConsulScheme:
+		scheme, port = "http", "8500"
+	case ConsulHTTPSScheme:
+		scheme, port = "https", "8501"
+	default:
+		return "", "", fmt.Errorf("URL %q must start with consul:// or consul+https://", raw)
+	}
+	if u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" || u.Hostname() == "" {
+		return "", "", fmt.Errorf("URL %q must have the form consul://host[:port]/key/prefix/", raw)
+	}
+	if p := u.Port(); p != "" {
+		n, err := strconv.Atoi(p)
+		if err != nil || n < 1 || n > 65535 {
+			return "", "", fmt.Errorf("URL %q: invalid port %q", raw, p)
+		}
+		port = p
+	}
+	host := u.Hostname()
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	base = scheme + "://" + host + ":" + port
+	p := strings.TrimPrefix(u.Path, "/")
+	p = strings.TrimSuffix(p, "/")
+	if p == "" {
+		return base, "", nil
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", "", fmt.Errorf("URL %q: invalid key prefix %q", raw, u.Path)
+		}
+	}
+	return base, p + "/", nil
+}
+
+// IsConsulURL reports whether raw starts with consul:// or consul+https://.
+func IsConsulURL(raw string) bool {
+	l := strings.ToLower(raw)
+	return strings.HasPrefix(l, ConsulScheme+"://") || strings.HasPrefix(l, ConsulHTTPSScheme+"://")
+}
+
+// validateConsulSettings checks source.consul, and that it is only set for
+// source.type "consul".
+func validateConsulSettings(s *SourceConfig, errs *Errors) {
+	c := s.Consul
+	if s.Type != SourceConsul {
+		if c != (ConsulSourceConfig{}) {
+			errs.addf("source.consul", nil, "only valid for source.type %q", SourceConsul)
+		}
+		return
+	}
+	if c.TokenFile != "" && strings.TrimSpace(c.TokenFile) != c.TokenFile {
+		errs.addf("source.consul.token_file", nil, "invalid path %q", c.TokenFile)
+	}
+	if c.CAFile != "" {
+		if strings.TrimSpace(c.CAFile) != c.CAFile {
+			errs.addf("source.consul.ca_file", nil, "invalid path %q", c.CAFile)
+		} else if !strings.HasPrefix(strings.ToLower(s.URL), ConsulHTTPSScheme+"://") {
+			errs.add("source.consul.ca_file", "needs an HTTPS source URL (consul+https://host:8501/prefix/)", nil)
+		}
+	}
+	if c.Datacenter != "" && !consulDCRE.MatchString(c.Datacenter) {
+		errs.addf("source.consul.datacenter", nil, "invalid datacenter name %q", c.Datacenter)
 	}
 }

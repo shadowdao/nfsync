@@ -20,7 +20,7 @@ var (
 	// ErrSchemaVersion: manifest schema_version is outside 1..SchemaVersion.
 	ErrSchemaVersion = errors.New("unsupported schema_version")
 	// ErrNotImplemented: a recognised but not yet implemented option
-	// (mode "proxy", backend "iptables", trigger "watch", source "consul", ...).
+	// (mode "proxy", backend "iptables", ...).
 	ErrNotImplemented = errors.New("not yet implemented")
 )
 

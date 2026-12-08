@@ -258,8 +258,21 @@ func TestLoadAgentConfigErrors(t *testing.T) {
 		},
 		{name: "proxy mode", env: with("NFSYNC_MODE", "proxy"), want: []string{`mode: "proxy" is not yet implemented`}, sentinel: ErrNotImplemented},
 		{name: "iptables backend", env: with("NFSYNC_BACKEND", "iptables"), want: []string{`backend: "iptables" is not yet implemented`}, sentinel: ErrNotImplemented},
-		{name: "watch trigger", flags: AgentFlags{TriggerType: "watch"}, env: base, want: []string{`trigger.type: "watch" is not yet implemented`}, sentinel: ErrNotImplemented},
-		{name: "consul source", env: with("NFSYNC_SOURCE_TYPE", "consul"), want: []string{`source.type: "consul" is not yet implemented`}, sentinel: ErrNotImplemented},
+		{name: "watch trigger on a file source", flags: AgentFlags{TriggerType: "watch"}, env: base, want: []string{`trigger.type: "watch" needs a source that supports blocking queries (source.type "consul"), not "file"; use "pull"`}},
+		{name: "consul source with a path", env: with("NFSYNC_SOURCE_TYPE", "consul"), want: []string{`source.url: URL "/srv" must start with consul:// or consul+https://`}},
+		{
+			name: "bad consul settings",
+			env: with("NFSYNC_SOURCE_URL", "consul://consul:8500/a//b/", "NFSYNC_SOURCE_CONSUL_CA_FILE", "/etc/ca.pem",
+				"NFSYNC_SOURCE_CONSUL_DATACENTER", "dc 1"),
+			flags: AgentFlags{TriggerInterval: new(time.Duration(0)), TriggerType: "watch"},
+			want: []string{
+				`source.url: URL "consul://consul:8500/a//b/": invalid key prefix "/a//b/"`,
+				`source.consul.ca_file: needs an HTTPS source URL`,
+				`source.consul.datacenter: invalid datacenter name "dc 1"`,
+				`trigger.interval: must be positive for the watch trigger`,
+			},
+		},
+		{name: "consul settings on an http source", env: with("NFSYNC_SOURCE_URL", "https://x/", "NFSYNC_SOURCE_CONSUL_TOKEN_FILE", "/t"), want: []string{`source.consul: only valid for source.type "consul"`}},
 		{
 			name: "bad s3 settings",
 			env: with("NFSYNC_SOURCE_URL", "s3://Bad_Bucket/x", "NFSYNC_SOURCE_REGION", "EU West",
@@ -405,6 +418,50 @@ func TestParseS3URL(t *testing.T) {
 		"s3://bucket/./x", "s3://bucket/x?y", "s3://bucket:9000/x", "s3://u@bucket/x", "s3:bucket"} {
 		if _, _, err := ParseS3URL(bad); err == nil {
 			t.Errorf("ParseS3URL(%q) accepted", bad)
+		}
+	}
+}
+
+func TestLoadAgentConfigConsul(t *testing.T) {
+	cfg, err := LoadAgentConfig("", map[string]string{
+		"NFSYNC_ENVIRONMENT":              "prod",
+		"NFSYNC_SOURCE_URL":               "consul+https://consul.service:8501/nfsync/prod/",
+		"NFSYNC_SOURCE_CONSUL_TOKEN_FILE": "/etc/nfsync/consul-token",
+		"NFSYNC_TRIGGER_TYPE":             "watch",
+		"NFSYNC_PUBLIC_KEYS":              "k:" + testKey,
+	}, AgentFlags{SourceConsulCAFile: "/etc/ssl/consul-ca.pem", SourceConsulDatacenter: "dc1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := SourceConfig{Type: SourceConsul, URL: "consul+https://consul.service:8501/nfsync/prod/", Manifest: "config.json",
+		Timeout: &Duration{DefaultSourceTimeout},
+		Consul:  ConsulSourceConfig{TokenFile: "/etc/nfsync/consul-token", CAFile: "/etc/ssl/consul-ca.pem", Datacenter: "dc1"}}
+	if !reflect.DeepEqual(cfg.Source, want) {
+		t.Errorf("source = %+v, want %+v", cfg.Source, want)
+	}
+	if cfg.Trigger.Type != TriggerWatch || cfg.Trigger.Interval.Duration != DefaultWatchInterval {
+		t.Errorf("trigger = %s %v, want watch %v", cfg.Trigger.Type, cfg.Trigger.Interval, DefaultWatchInterval)
+	}
+}
+
+func TestParseConsulURL(t *testing.T) {
+	for _, tc := range []struct{ in, base, prefix string }{
+		{"consul://127.0.0.1", "http://127.0.0.1:8500", ""},
+		{"consul://consul:8500/", "http://consul:8500", ""},
+		{"consul://consul/nfsync/prod", "http://consul:8500", "nfsync/prod/"},
+		{"consul+https://consul.service/nfsync/prod/", "https://consul.service:8501", "nfsync/prod/"},
+		{"CONSUL+HTTPS://c:443/a/", "https://c:443", "a/"},
+		{"consul://[::1]:8500/a/", "http://[::1]:8500", "a/"},
+	} {
+		b, p, err := ParseConsulURL(tc.in)
+		if err != nil || b != tc.base || p != tc.prefix {
+			t.Errorf("ParseConsulURL(%q) = %q, %q, %v", tc.in, b, p, err)
+		}
+	}
+	for _, bad := range []string{"http://consul/x", "consul://", "consul:///x", "consul://c//x", "consul://c/./x",
+		"consul://c/x?dc=1", "consul://c:0/x", "consul://c:99999/x", "consul://u:p@c/x", "consul:c"} {
+		if _, _, err := ParseConsulURL(bad); err == nil {
+			t.Errorf("ParseConsulURL(%q) accepted", bad)
 		}
 	}
 }

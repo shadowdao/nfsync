@@ -2,6 +2,21 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/shadowdao/nfsync/schema/agent-v1.json",
   "$defs": {
+    "ConsulSourceConfig": {
+      "properties": {
+        "token_file": {
+          "type": "string"
+        },
+        "ca_file": {
+          "type": "string"
+        },
+        "datacenter": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "type": "object"
+    },
     "PublicKey": {
       "properties": {
         "key_id": {
@@ -159,6 +174,9 @@
         },
         "profile": {
           "type": "string"
+        },
+        "consul": {
+          "$ref": "#/$defs/ConsulSourceConfig"
         }
       },
       "additionalProperties": false,

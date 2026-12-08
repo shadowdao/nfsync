@@ -42,10 +42,17 @@ func newAppliedView(in render.Input, des *desired) *appliedView {
 		v.Policies = append(v.Policies, revoke.PolicyView{Policy: p.Policy, State: p.State})
 		kp = append(kp, keyPol{p.Policy, p.State})
 	}
+	// Live: entries still in effect per list, which changes when an entry
+	// expires (in.Lists is filtered, des.listsByName is not).
+	live := make(map[string]int, len(in.Lists))
+	for n, l := range in.Lists {
+		live[n] = l.Len()
+	}
 	key, _ := json.Marshal(struct {
 		Policies []keyPol
 		Lists    map[string]string
-	}{kp, des.shaByName})
+		Live     map[string]int
+	}{kp, des.shaByName, live})
 	return &appliedView{v: v, key: string(key)}
 }
 

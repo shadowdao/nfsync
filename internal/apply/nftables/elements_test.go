@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	nft "github.com/google/nftables"
 	"github.com/google/nftables/expr"
@@ -174,7 +175,11 @@ func TestElementSyncFallbacks(t *testing.T) {
 		}, mutate: func(rs *ir.Ruleset) { rs.Sets[2].Elements = pfx("198.51.100.0/24") }, reason: "1 unrecognized rule"},
 		{name: "set with timeout flag", kernel: func(k *fakeKernel) {
 			k.tables["nfsync"].sets[2].set.HasTimeout = true
-		}, mutate: func(rs *ir.Ruleset) { rs.Sets[2].Elements = pfx("198.51.100.0/24") }, reason: `set "list_bad_v4": timeout`},
+		}, mutate: func(rs *ir.Ruleset) { rs.Sets[2].Elements = pfx("198.51.100.0/24") }, reason: `set "list_bad_v4": timeout flag differs (kernel true, desired false)`},
+		{name: "set with default timeout", kernel: func(k *fakeKernel) {
+			k.tables["nfsync"].sets[2].set.HasTimeout = true
+			k.tables["nfsync"].sets[2].set.Timeout = time.Hour
+		}, mutate: func(rs *ir.Ruleset) { rs.Sets[2].Elements = pfx("198.51.100.0/24") }, reason: `set "list_bad_v4": default timeout`},
 		{name: "set not interval", kernel: func(k *fakeKernel) {
 			k.tables["nfsync"].sets[0].set.Interval = false
 		}, mutate: func(rs *ir.Ruleset) { rs.Sets[2].Elements = pfx("198.51.100.0/24") }, reason: `set "safe_ssh_v4": not an interval set`},
@@ -218,6 +223,10 @@ func TestElementSyncFallbacks(t *testing.T) {
 			k, a := appliedFake(t, tc.opts)
 			if tc.kernel != nil {
 				tc.kernel(k)
+				// Tampering inside the table does not change the marker:
+				// the drift check (which reads the table) makes the
+				// applier forget its state; see TestElementSyncPlansFromMemory.
+				a.ForgetState()
 			}
 			rs := sampleRuleset()
 			tc.mutate(rs)

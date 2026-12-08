@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/netip"
 	"strings"
+	"time"
 )
 
 // DefaultMaxErrors is the number of malformed lines reported in a ParseError
@@ -94,6 +95,17 @@ func Parse(name string, r io.Reader) (List, []Warning, error) {
 // IPv4. Zoned addresses (fe80::1%eth0) are rejected. Gzip input is detected
 // by its magic bytes and decompressed transparently.
 //
+// The trailing note of an entry may contain one expiry token, a
+// whitespace-separated field starting with exactly "expires=" followed by an
+// RFC 3339 time, with or without seconds, optional fractional seconds, and
+// "Z" or a numeric offset (expires=2026-12-09T00:00Z,
+// expires=2026-12-09T01:00:30.5+01:00). The time is stored in UTC in
+// List.Expires. An unparsable time or a second expires= token on the same
+// line is a malformed line. Comment-only lines are ignored even if they
+// contain expires=. Parsing does not look at the clock: entries that have
+// already expired are returned like any other (see List.Unexpired); the
+// result is NormalizeEntries of the parsed entries.
+//
 // All malformed lines are collected into a *ParseError rather than stopping
 // at the first one. I/O and gzip errors are returned as-is (wrapped with the
 // name).
@@ -118,10 +130,10 @@ func ParseWithOptions(name string, r io.Reader, opts ParseOptions) (List, []Warn
 	sc.Buffer(make([]byte, 0, 4096), maxLineLen)
 
 	var (
-		prefixes []netip.Prefix
-		warns    []Warning
-		perr     = &ParseError{Name: name}
-		lineNo   int
+		entries []Entry
+		warns   []Warning
+		perr    = &ParseError{Name: name}
+		lineNo  int
 	)
 	addErr := func(token, msg string) {
 		perr.Total++
@@ -136,8 +148,9 @@ func ParseWithOptions(name string, r io.Reader, opts ParseOptions) (List, []Warn
 		if lineNo == 1 {
 			line = bytes.TrimPrefix(line, []byte("\xef\xbb\xbf")) // UTF-8 BOM
 		}
+		var note []byte
 		if i := bytes.IndexByte(line, '#'); i >= 0 {
-			line = line[:i]
+			line, note = line[:i], line[i+1:]
 		}
 		fields := strings.Fields(string(line))
 		switch len(fields) {
@@ -154,10 +167,15 @@ func ParseWithOptions(name string, r io.Reader, opts ParseOptions) (List, []Warn
 			addErr(tok, err.Error())
 			continue
 		}
+		exp, etok, err := parseExpiry(note)
+		if err != nil {
+			addErr(etok, err.Error())
+			continue
+		}
 		if warn != "" {
 			warns = append(warns, Warning{Name: name, Line: lineNo, Msg: warn})
 		}
-		prefixes = append(prefixes, p)
+		entries = append(entries, Entry{Prefix: p, Expires: exp})
 	}
 	if err := sc.Err(); err != nil {
 		if errors.Is(err, bufio.ErrTooLong) {
@@ -168,7 +186,49 @@ func ParseWithOptions(name string, r io.Reader, opts ParseOptions) (List, []Warn
 	if perr.Total > 0 {
 		return List{}, warns, perr
 	}
-	return Normalize(prefixes), warns, nil
+	return NormalizeEntries(entries), warns, nil
+}
+
+const expiresKey = "expires="
+
+// expiryLayouts are the accepted RFC 3339 forms. Parsing with a layout
+// whose seconds have no fraction still accepts a fraction in the input.
+var expiryLayouts = []string{time.RFC3339, "2006-01-02T15:04Z07:00"}
+
+// parseExpiry finds the expires= token in an entry's note. It returns the
+// expiry in UTC (zero if there is none) or an error with the offending text.
+func parseExpiry(note []byte) (time.Time, string, error) {
+	if !bytes.Contains(note, []byte(expiresKey)) {
+		return time.Time{}, "", nil
+	}
+	var (
+		exp   time.Time
+		found string
+	)
+	for _, f := range strings.Fields(string(note)) {
+		v, ok := strings.CutPrefix(f, expiresKey)
+		if !ok {
+			continue
+		}
+		if found != "" {
+			return time.Time{}, found + " " + f, errors.New("more than one expires= token")
+		}
+		found = f
+		var err error
+		for _, layout := range expiryLayouts {
+			if exp, err = time.Parse(layout, v); err == nil {
+				break
+			}
+		}
+		if err != nil {
+			return time.Time{}, f, errors.New("invalid expires= time (want RFC 3339, e.g. expires=2026-12-09T00:00Z)")
+		}
+		if exp.IsZero() {
+			return time.Time{}, f, errors.New("expires= time out of range")
+		}
+		exp = exp.UTC()
+	}
+	return exp, "", nil
 }
 
 // parseEntry parses one address or prefix token. It returns the masked

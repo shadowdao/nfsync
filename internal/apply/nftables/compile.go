@@ -3,6 +3,7 @@ package nftables
 import (
 	"fmt"
 	"slices"
+	"time"
 
 	nft "github.com/google/nftables"
 	"github.com/google/nftables/binaryutil"
@@ -59,7 +60,12 @@ func (c *compiler) allocID() uint32 {
 // referenced sets must exist (their family decides ip vs ip6 saddr). Other
 // errors (e.g. a jump to a missing chain) are left for the kernel to reject,
 // atomically.
-func compile(rs *ir.Ruleset, generation string) (*program, error) {
+//
+// Expiring set elements (ir.Set.Expires) get per-element timeouts relative
+// to now, and their sets the timeout flag. rs must not contain elements
+// that expired at or before now (callers apply ir.Unexpired with the same
+// now).
+func compile(rs *ir.Ruleset, generation string, now time.Time) (*program, error) {
 	if rs == nil {
 		return nil, fmt.Errorf("nil ruleset")
 	}
@@ -77,15 +83,16 @@ func compile(rs *ir.Ruleset, generation string) (*program, error) {
 		c.setIDs[s.Name] = id
 		p.sets = append(p.sets, setProgram{
 			set: &nft.Set{
-				Table:    t,
-				ID:       id,
-				Name:     s.Name,
-				KeyType:  keyType,
-				Interval: true,
-				Size:     s.Size,
-				Comment:  s.Comment,
+				Table:      t,
+				ID:         id,
+				Name:       s.Name,
+				KeyType:    keyType,
+				Interval:   true,
+				HasTimeout: s.HasTimeouts(),
+				Size:       s.Size,
+				Comment:    s.Comment,
 			},
-			elems: prefixesToElements(s.Elements),
+			elems: prefixesToElements(s.Elements, s.Expires, now),
 		})
 	}
 

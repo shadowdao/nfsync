@@ -103,11 +103,12 @@ and replaces the manifest; an unsigned build removes a stale `config.json.sig`.
 | `--now RFC3339` | current time | Build time; `expires` = now + `expires_in`. |
 | `--sign-key FILE` | none | Sign `config.json` (writes `config.json.sig`). The key file must not be readable by group or others. |
 | `--agent-config FILE` | none | An agent config (`agent.json`): enables the safe-list overlap warning, warns when its `environment` differs, and warns when `--sign-key` isn't one of its `signing.public_keys`. |
-| `--previous LOC` | none | The release currently published: a directory, `file://`, `https://` or `s3://` location. Enables the version and size-change checks. A location with no `config.json` yet is skipped with a note. |
+| `--previous LOC` | none | The release currently published: a directory, `file://`, `https://`, `s3://` or `consul://` location. Enables the version and size-change checks. A location with no `config.json` yet is skipped with a note. |
 | `--max-change-percent P` | `50` | Warn when a list's prefix count changes by more than P% versus `--previous` and by at least 10 entries. `0` disables. |
 | `--strict=false` | strict | Mask entries with host bits set (with a warning) instead of rejecting them. |
 | `--fail-on-warning` | off | Exit with an error, writing nothing, if there is any warning. |
 | `--region`, `--endpoint`, `--path-style`, `--profile`, `--timeout` | | How to read an `s3://` (or `https://`) `--previous`; same meaning as the agent's [s3 settings](sources/s3.md#configuration). |
+| `--consul-token-file`, `--consul-ca-file`, `--consul-datacenter` | | How to read a `consul://` `--previous`; same meaning as the agent's [consul settings](sources/consul.md#configuration). |
 
 Safety checks (warnings go to stderr, prefixed `warning:`):
 
@@ -128,8 +129,8 @@ it. `--previous` checks the previous lists' hashes but not its signature.
 nfsync diff <old> <new> [--format text|markdown|json] [--max-prefixes 50] [--exit-code]
 ```
 
-`old` and `new` are release directories or published locations (`file://`, `https://`, `s3://`, with
-the same s3 flags as `build`). It prints the version, environment and expiry of both sides, policies
+`old` and `new` are release directories or published locations (`file://`, `https://`, `s3://`,
+`consul://`, with the same s3 and `--consul-*` flags as `build`). It prints the version, environment and expiry of both sides, policies
 added, removed or changed (field by field: `ports`, `mode`, `allow`, `deny`, `on_failure`,
 `max_staleness`, `revocation`), and per list whether it was added, removed or changed, with the added
 and removed prefixes (at most `--max-prefixes` of each per list in text and markdown; JSON has all).
@@ -145,7 +146,7 @@ it fails.
 ### `nfsync publish`
 
 ```sh
-nfsync publish <release-dir> --dest <file:///path | s3://bucket/prefix/ | https://host/path/> [flags]
+nfsync publish <release-dir> --dest <file:///path | s3://bucket/prefix/ | https://host/path/ | consul://host:8500/prefix/> [flags]
 ```
 
 It first verifies the release: `config.json` is a valid, unexpired manifest in plain JSON,
@@ -163,6 +164,7 @@ publishing again is cheap and only the lists that changed are uploaded.
 | `file:///srv/nfsync/prod` (or a plain path) | Each file is written to a temporary file in the destination directory and renamed into place. |
 | `s3://bucket/prefix/` | `PutObject` with credentials from the AWS SDK chain. Lists get `Cache-Control: public, max-age=31536000, immutable`, the manifest and signature `no-cache`. Existing objects are compared by size and ETag (MD5). |
 | `https://host/path/` | HTTP `PUT` of each file, for a server that accepts uploads (WebDAV: nginx `dav_methods PUT`, Apache `mod_dav`, rclone serve webdav, an artifact repository). Credentials in the URL (`https://user:pass@host/...`) are sent as basic auth. A `409 Conflict` creates the parent collection (`lists/`) with `MKCOL` and retries. Existing files are compared by downloading them. |
+| `consul://host:8500/prefix/` (`consul+https://` for HTTPS) | Consul KV: lists with `PUT /v1/kv`, then the signature and manifest together in one transaction, check-and-set on the manifest so a concurrent publish is never overwritten. Token from `--consul-token-file`, `CONSUL_HTTP_TOKEN_FILE` or `CONSUL_HTTP_TOKEN`. Values are limited to 512 KiB by default. See [consul](sources/consul.md#publishing). |
 
 | Flag | Description |
 |---|---|
@@ -172,6 +174,7 @@ publishing again is cheap and only the lists that changed are uploaded.
 | `--dry-run` | Verify and print the plan (which objects would be uploaded, which are unchanged); upload nothing. |
 | `--skip-override-lists` | Don't upload lists that have a per-list `source`. By default they are uploaded to that location (for `s3://`, with the `--region`/`--endpoint`/`--path-style`/`--profile` settings when `--dest` is also `s3://`, like the agent). |
 | `--region`, `--endpoint`, `--path-style`, `--profile`, `--timeout` | S3 settings, as for the agent's [s3 source](sources/s3.md#configuration). |
+| `--consul-token-file`, `--consul-ca-file`, `--consul-datacenter` | Consul settings, as for the agent's [consul source](sources/consul.md#configuration). |
 
 `publish` never deletes anything. Old list files stay, so agents still on the previous manifest can
 fetch them; prune them separately (see [s3](sources/s3.md#publishing)).
@@ -273,6 +276,7 @@ Plain text, one entry per line:
   rejected.
 - Duplicates, overlapping and adjacent prefixes are merged automatically.
 - A list file may be gzip-compressed (detected by content).
+- An entry can expire (see below).
 - Lists of tens of thousands of entries are fine: 60,000 prefixes load into the kernel in under
   100 ms.
 
@@ -283,6 +287,47 @@ content hash so it never changes once published:
 sha=$(nfsync hash lists/office-vpn.txt | cut -d' ' -f1)
 cp lists/office-vpn.txt "release/lists/office-vpn.$sha.txt"
 ```
+
+### Expiring entries
+
+Put an `expires=<time>` token in an entry's trailing comment to make it temporary:
+
+```
+203.0.113.7      # abuse ticket 42 expires=2026-12-09T00:00Z
+198.51.100.0/24  # expires=2026-12-09T01:00+01:00 partner trial
+2001:db8::/48    # expires=2026-12-09T00:00:00.5Z
+```
+
+- The token is any whitespace-separated word of the comment that starts with exactly `expires=`
+  (lowercase); the rest of the comment is free text. Comment-only lines (`# expires=...`) are
+  ignored.
+- The time is RFC 3339: date, `T`, time with or without seconds, optional fractional seconds, and
+  `Z` or a numeric offset (`2026-12-09T00:00Z`, `2026-12-09T00:00:00Z`, `2026-12-09T01:00+01:00`,
+  `2026-12-09T00:00:00.5Z`). It is converted to UTC. A date without a time or zone, an invalid time,
+  or two `expires=` tokens on one line is a malformed line.
+- The entry is in effect until that instant and gone from then on. Entries without the token are
+  permanent.
+- Overlaps are resolved per address: an address stays listed as long as the longest-lived entry
+  that contains it. So a duplicate keeps the later expiry (permanent wins); an entry inside a
+  prefix that lives at least as long disappears into it; and when an expiring prefix contains a
+  longer-lived entry, the prefix is split, e.g. `10.0.0.0/24 # expires=X` plus a permanent
+  `10.0.0.0/26` becomes `10.0.0.0/26` (permanent), `10.0.0.64/26` and `10.0.0.128/25` (both
+  expiring at X). Adjacent prefixes are merged only when they expire at the same time.
+- The normalized file written by `nfsync build` carries the token on each expiring line, as
+  `<prefix> # expires=<UTC time>`.
+- `nfsync build` warns about entries that have already expired at build time (`--now`, default
+  the current time) and leaves them out of the published list; `nfsync validate` reports them.
+- The agent drops entries once they expire, on every reconcile pass. It also gives each unexpired
+  entry an nftables per-element timeout, so the kernel removes it on time even if the agent is
+  down. A set holding expiring entries is created with `flags interval,timeout`; a set gaining its
+  first expiring entry, or losing its last one, is therefore a structural change: the agent
+  replaces the whole table, which resets rule counters.
+- Precision: on current kernels the entry stops matching at its expiry (millisecond resolution); on
+  older ones (e.g. 4.18) the set's garbage collector removes it, about once a second, so it can
+  match for up to a second longer. If a kernel rejects per-element timeouts in interval sets, the
+  agent logs it in the apply reason and falls back to removing expired entries itself on its next
+  reconcile pass or drift check (`trigger.interval`, `drift_check_interval`), which then only
+  happens while it runs.
 
 ## 2. The manifest
 
@@ -423,7 +468,7 @@ Use a separate key per environment if different people may publish to each.
 
 `nfsync publish` does this for you (see [above](#nfsync-publish)). By hand, upload in this order: list
 files, then `config.json.sig`, then `config.json`. Details and examples for each source type: [file](sources/file.md#updating-files-safely),
-[http](sources/http.md#publishing), [s3](sources/s3.md#publishing).
+[http](sources/http.md#publishing), [s3](sources/s3.md#publishing), [consul](sources/consul.md#publishing).
 
 ## Rolling back
 

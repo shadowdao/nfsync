@@ -243,10 +243,12 @@ type RollbackConfig struct {
 
 // SourceConfig says where to fetch the remote manifest from.
 type SourceConfig struct {
-	// Type: "file" | "http" | "s3"; "consul" (later).
+	// Type: "file" | "http" | "s3" | "consul".
 	Type string `json:"type"`
 	// URL is the base location: a directory path for "file", a base URL for
-	// "http", "s3://bucket/prefix/" for "s3". The manifest is
+	// "http", "s3://bucket/prefix/" for "s3", "consul://host:8500/prefix/"
+	// (HTTP) or "consul+https://host:8501/prefix/" for "consul" (the prefix
+	// is a Consul KV key prefix). The manifest is
 	// <URL>/config.json, its signature <URL>/config.json.sig, and lists are
 	// resolved relative to <URL>.
 	URL string `json:"url"`
@@ -272,6 +274,25 @@ type SourceConfig struct {
 	PathStyle bool `json:"path_style,omitempty"`
 	// Profile selects a named profile from the shared AWS config files.
 	Profile string `json:"profile,omitempty"`
+
+	// Consul holds the settings of type "consul" only.
+	Consul ConsulSourceConfig `json:"consul,omitempty"`
+}
+
+// ConsulSourceConfig configures a Consul KV source. The ACL token is never
+// stored in the agent config: it is read from TokenFile, else from the
+// file named by CONSUL_HTTP_TOKEN_FILE, else from CONSUL_HTTP_TOKEN. A
+// token file is re-read on every request, so it can be rotated in place.
+type ConsulSourceConfig struct {
+	// TokenFile is a file holding the Consul ACL token (needs "read" on the
+	// key prefix).
+	TokenFile string `json:"token_file,omitempty"`
+	// CAFile is a PEM CA bundle used to verify the Consul server certificate
+	// (consul+https:// only). Default: CONSUL_CACERT, else the system roots.
+	CAFile string `json:"ca_file,omitempty"`
+	// Datacenter to query. Default: the datacenter of the Consul agent the
+	// URL points at.
+	Datacenter string `json:"datacenter,omitempty"`
 }
 
 // Trigger types.
@@ -283,9 +304,13 @@ const (
 
 // TriggerConfig selects when reconcile runs.
 type TriggerConfig struct {
-	Type     string    `json:"type,omitempty"`     // default "pull"
-	Interval *Duration `json:"interval,omitempty"` // default 60s
+	Type string `json:"type,omitempty"` // default "pull"
+	// Interval is the pull interval (default 60s). For "watch" it is the
+	// longest time between two reconciles and the blocking query wait
+	// (default 5m).
+	Interval *Duration `json:"interval,omitempty"`
 	// JitterPercent of the interval, applied randomly per cycle. Default 20.
+	// Not used by "watch".
 	JitterPercent *int `json:"jitter_percent,omitempty"`
 }
 

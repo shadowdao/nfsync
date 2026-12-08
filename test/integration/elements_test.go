@@ -19,6 +19,7 @@ import (
 
 	"github.com/shadowdao/nfsync/internal/apply/nftables"
 	"github.com/shadowdao/nfsync/internal/ir"
+	"github.com/shadowdao/nfsync/internal/render"
 )
 
 // Element sync (spec decision D6): rulesets that differ from the kernel only
@@ -219,7 +220,16 @@ func TestElementSyncAtomicForReaders(t *testing.T) {
 	const n = 50000
 	l1, l2 := largeV4(n, false), largeV4(n, true)
 	rs1, rs2 := bigRuleset(l1), bigRuleset(l2)
-	a := newApplier(t, nftables.Options{NetNSFd: ns.fd})
+	// Replacing every element is a full replace by default (most elements
+	// changed); this test is about the element path, so it disables that
+	// fallback.
+	def := newApplier(t, nftables.Options{NetNSFd: ns.fd})
+	mustApply(t, def, rs1)
+	mustApply(t, def, rs2)
+	if st := expectMode(t, def, nftables.ModeFull); !strings.HasPrefix(st.Reason, "most elements changed (") {
+		t.Fatalf("default applier: reason %q", st.Reason)
+	}
+	a := newApplier(t, nftables.Options{NetNSFd: ns.fd, ElementSyncMaxChangePercent: 100})
 	mustApply(t, a, rs1)
 	r := newApplier(t, nftables.Options{NetNSFd: ns.fd})
 
@@ -294,9 +304,14 @@ func TestElementSyncAtomicForReaders(t *testing.T) {
 		}
 	}()
 
+	// Bounded by time as well as count: with readers dumping the set
+	// continuously, one update can take 10-20s on some kernels (the writer
+	// waits for the dumps), and the package must stay well within go test's
+	// default 10 minute limit. At least two rounds so both lists are applied.
 	var total, read time.Duration
-	const rounds = 10
-	for i := range rounds {
+	rounds, budget, began := 0, 45*time.Second, time.Now()
+	for i := 0; i < 10 && (i < 2 || time.Since(began) < budget); i++ {
+		rounds++
 		rs := rs2
 		if i%2 == 1 {
 			rs = rs1
@@ -328,8 +343,8 @@ func TestElementSyncAtomicForReaders(t *testing.T) {
 	// With readers dumping the set continuously, the kernel's per-element
 	// inserts contend with the dumps for the set's lock, so these updates
 	// are much slower than without readers (see TestElementSyncTiming).
-	t.Logf("element update replacing all %d elements of one set, with 2 concurrent readers: %v on average (%v of it reading the table)",
-		n, (total / rounds).Round(time.Millisecond), (read / rounds).Round(time.Millisecond))
+	t.Logf("%d element updates replacing all %d elements of one set, with 2 concurrent readers: %v on average (%v of it reading the table)",
+		rounds, n, (total / time.Duration(rounds)).Round(time.Millisecond), (read / time.Duration(rounds)).Round(time.Millisecond))
 	// Current is what nfsync itself relies on (drift detection, element-path
 	// planning): it must never see a partial set. `nft list set` reads a large
 	// set over several netlink messages and, on some kernels, can print a mix
@@ -398,6 +413,10 @@ func TestStructureChangeTakesFullPath(t *testing.T) {
 			mustApply(t, a, base)
 			if tc.tamper != nil {
 				tc.tamper()
+				// Edits that leave the marker alone are found by the
+				// agent's drift check, which makes the applier read the
+				// table back (TestElementSyncPlansFromMemory).
+				a.ForgetState()
 			}
 			mustApply(t, a, tc.next)
 			st := expectMode(t, a, nftables.ModeFull)
@@ -450,7 +469,9 @@ func TestStructureChangeTakesFullPath(t *testing.T) {
 }
 
 // (e) Timing: element-only update vs full replace with 50k IPv4 + 10k IPv6
-// prefixes.
+// prefixes, and how the path is chosen: planned from memory (marker read
+// only) or from the kernel (table read back), and the fallback to a full
+// replace when the sets to rewrite hold most of the elements.
 func TestElementSyncTiming(t *testing.T) {
 	ns := nsOnly(t)
 	ctx := context.Background()
@@ -458,23 +479,33 @@ func TestElementSyncTiming(t *testing.T) {
 	v4b, v6b := largeV4(50000, true), largeV6(10000, true)
 	join := func(a, b []netip.Prefix) []netip.Prefix { return append(slices.Clone(a), b...) }
 	a := newApplier(t, nftables.Options{NetNSFd: ns.fd})
+	e100 := newApplier(t, nftables.Options{NetNSFd: ns.fd, ElementSyncMaxChangePercent: 100})
 	full := newApplier(t, nftables.Options{NetNSFd: ns.fd, DisableElementSync: true})
 
 	type step struct {
-		name string
-		a    *nftables.Applier
-		rs   *ir.Ruleset
-		mode string
+		name    string
+		a       *nftables.Applier
+		rs      *ir.Ruleset
+		mode    string
+		planned string
+		reason  string
 	}
+	const mem, kern = nftables.PlannedMemory, nftables.PlannedKernel
 	steps := []step{
-		{"initial load", a, bigRuleset(join(v4, v6)), nftables.ModeFull},
-		{"one v4 prefix removed", a, bigRuleset(join(v4[1:], v6)), nftables.ModeElements},
-		{"one v4 and one v6 prefix removed", a, bigRuleset(join(v4[1:], v6[1:])), nftables.ModeElements},
-		{"every v4 and v6 prefix replaced", a, bigRuleset(join(v4b, v6b)), nftables.ModeElements},
-		{"unchanged", a, bigRuleset(join(v4b, v6b)), nftables.ModeNoop},
-		{"full replace: back to initial", full, bigRuleset(join(v4, v6)), nftables.ModeFull},
-		{"full replace: one v4 prefix removed", full, bigRuleset(join(v4[1:], v6)), nftables.ModeFull},
-		{"full replace: one v4 and one v6 prefix removed", full, bigRuleset(join(v4[1:], v6[1:])), nftables.ModeFull},
+		{"initial load", a, bigRuleset(join(v4, v6)), nftables.ModeFull, kern, "table does not exist"},
+		// The v4 set holds 50000 of the 60000 elements: rewriting it whole
+		// is more than half the data.
+		{"one v4 prefix removed (default)", a, bigRuleset(join(v4[1:], v6)), nftables.ModeFull, mem, "most elements changed (83%"},
+		{"one v4 prefix removed (fallback off)", e100, bigRuleset(join(v4[2:], v6)), nftables.ModeElements, kern, ""},
+		{"one v4 prefix removed (fallback off)", e100, bigRuleset(join(v4[3:], v6)), nftables.ModeElements, mem, ""},
+		{"one v4 and one v6 prefix removed (fallback off)", e100, bigRuleset(join(v4[4:], v6[1:])), nftables.ModeElements, mem, ""},
+		{"one v6 prefix removed (default)", a, bigRuleset(join(v4[4:], v6[2:])), nftables.ModeElements, kern, ""},
+		{"one v6 prefix removed (default)", a, bigRuleset(join(v4[4:], v6[3:])), nftables.ModeElements, mem, ""},
+		{"every prefix replaced (default)", a, bigRuleset(join(v4b, v6b)), nftables.ModeFull, mem, "most elements changed (99%"},
+		{"every prefix replaced (fallback off)", e100, bigRuleset(join(v4, v6)), nftables.ModeElements, kern, ""},
+		{"unchanged", e100, bigRuleset(join(v4, v6)), nftables.ModeNoop, mem, ""},
+		{"full replace: one v4 prefix removed", full, bigRuleset(join(v4[1:], v6)), nftables.ModeFull, "", ""},
+		{"full replace: one v4 and one v6 prefix removed", full, bigRuleset(join(v4[1:], v6[1:])), nftables.ModeFull, "", ""},
 	}
 	var lines []string
 	for _, s := range steps {
@@ -484,9 +515,50 @@ func TestElementSyncTiming(t *testing.T) {
 		}
 		d := time.Since(start)
 		st := expectMode(t, s.a, s.mode)
-		lines = append(lines, fmt.Sprintf("%-48s %-8s %8v (read %v) sets=%d prefixes=%d",
-			s.name, st.Mode, d.Round(time.Millisecond), st.ReadDuration.Round(time.Millisecond), st.SetsChanged, st.ElementsWritten))
+		if st.Planned != s.planned || !strings.HasPrefix(st.Reason, s.reason) {
+			t.Fatalf("%s: planned %q reason %q, want %q %q", s.name, st.Planned, st.Reason, s.planned, s.reason)
+		}
+		lines = append(lines, fmt.Sprintf("%-48s %-8s %-6s %8v (read %v) sets=%d prefixes=%d",
+			s.name, st.Mode, st.Planned, d.Round(100*time.Microsecond), st.ReadDuration.Round(100*time.Microsecond), st.SetsChanged, st.ElementsWritten))
 		expectInEffect(t, a, s.rs)
 	}
 	t.Logf("apply timings, 50000 v4 + 10000 v6 prefixes:\n%s", strings.Join(lines, "\n"))
+}
+
+// Element updates are planned from memory while the kernel's marker is the
+// one this applier wrote; a table replaced or re-marked by someone else is
+// read back instead.
+func TestElementSyncPlansFromMemory(t *testing.T) {
+	ns := nsOnly(t)
+	a := newApplier(t, nftables.Options{NetNSFd: ns.fd})
+	safe := pfx("192.0.2.0/24")
+	rs := func(deny ...string) *ir.Ruleset {
+		return buildRuleset(safe, policySpec{name: "web", port: policyPort, deny: pfx(deny...)})
+	}
+	mustApply(t, a, rs("203.0.113.0/24"))
+	mustApply(t, a, rs("203.0.113.0/24", "198.51.100.0/24"))
+	if st := expectMode(t, a, nftables.ModeElements); st.Planned != nftables.PlannedMemory || st.ReadDuration > 20*time.Millisecond {
+		t.Fatalf("stats %+v", st)
+	}
+
+	// The table is replaced with `nft -f` (same content as text, no marker
+	// chain): planned from the kernel, which then needs a full replace.
+	nftCLI(t, ns, "-f", writeTemp(t, render.Text(rs("198.51.100.0/24"))))
+	mustApply(t, a, rs("203.0.113.0/24", "198.51.100.0/24"))
+	if st := expectMode(t, a, nftables.ModeFull); st.Planned != nftables.PlannedKernel || st.Reason != "marker chain nfsync_meta missing" {
+		t.Fatalf("after nft -f: stats %+v", st)
+	}
+	expectInEffect(t, a, rs("203.0.113.0/24", "198.51.100.0/24"))
+
+	// Someone edits a set and rewrites the marker: the kernel plan finds
+	// and repairs the set.
+	nftCLI(t, ns, "add", "element", "inet", "nfsync", "list_web_deny_v4", "{ 10.9.9.9 }")
+	nftCLI(t, ns, "flush", "chain", "inet", "nfsync", nftables.MetaChain)
+	nftCLI(t, ns, "add", "rule", "inet", "nfsync", nftables.MetaChain, "return", "comment", `"nfsync-gen:bogus"`)
+	mustApply(t, a, rs("203.0.113.0/24", "198.51.100.0/24"))
+	if st := expectMode(t, a, nftables.ModeElements); st.Planned != nftables.PlannedKernel ||
+		!reflect.DeepEqual(st.ChangedSets, []string{"list_web_deny_v4"}) {
+		t.Fatalf("after re-marking: stats %+v", st)
+	}
+	expectInEffect(t, a, rs("203.0.113.0/24", "198.51.100.0/24"))
 }

@@ -18,14 +18,17 @@ is the convention, not a requirement.
 | `file` | `/srv/nfsync/prod` or `file:///srv/nfsync/prod` | sha256 of the file | [file.md](file.md) |
 | `http` | `https://config.example.com/nfsync/prod/` | HTTP ETag / `If-None-Match` | [http.md](http.md) |
 | `s3` | `s3://my-bucket/nfsync/prod/` | S3 ETag / `If-None-Match` | [s3.md](s3.md) |
+| `consul` | `consul://127.0.0.1:8500/nfsync/prod/` | Key `ModifyIndex`; blocking queries with `trigger.type: "watch"` | [consul.md](consul.md) |
 
 `source.type` can be left out: it is inferred from the URL (`http://`/`https://` → `http`, `s3://` →
-`s3`, anything else → `file`).
+`s3`, `consul://`/`consul+https://` → `consul`, anything else → `file`). For `consul` the base
+location is a KV key prefix and the files are keys under it.
 
 ## What the agent does with a source
 
 Every pass (default every 60 seconds ± 20% jitter, see `trigger` in the
-[agent config](../agent-config.md)):
+[agent config](../agent-config.md); with a `consul` source and `trigger.type: "watch"`, whenever the
+manifest key changes and at least every 5 minutes, see [consul.md](consul.md#watch-trigger)):
 
 1. **Fetch `config.json` conditionally.** If it hasn't changed, the pass ends here: nothing else is
    downloaded and nothing is re-applied.
@@ -68,7 +71,8 @@ bucket:
 }
 ```
 
-`source` takes a base location like `source.url` (`https://`, `s3://`, or a local path). The list is
+`source` takes a base location like `source.url` (`https://`, `s3://`, or a local path; not
+`consul://`, since overrides exist for lists too large for the main source). The list is
 fetched from `<source>/<ref>` and is still verified against the manifest's sha256.
 
 - An `s3://` override inherits `region`, `endpoint`, `path_style` and `profile` from the main source
@@ -87,7 +91,8 @@ Upload in this order so agents never see a manifest that points at missing lists
 
 Between steps 2 and 3 an agent may briefly fetch the old manifest with the new signature (or the
 reverse). The signature check rejects that pair, the agent keeps enforcing what it has, and the next
-pass picks up the matching pair. Keep old list files for a while so agents still running the previous
+pass picks up the matching pair. (`nfsync publish` to `consul://` writes both in one transaction, so
+there this window does not exist.) Keep old list files for a while so agents still running the previous
 config can fetch them after a restart.
 
 Rolling back means publishing an older config **with a higher `version`** (re-sign it), because agents

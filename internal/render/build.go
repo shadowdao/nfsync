@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/shadowdao/nfsync/internal/config"
 	"github.com/shadowdao/nfsync/internal/ir"
@@ -201,7 +202,7 @@ func Render(in Input) (*ir.Ruleset, error) {
 			if fam == ir.IPv6 {
 				src = l.V6
 			}
-			elems, err := normalize(src, fam)
+			elems, err := normalize(src, fam, l.Expires)
 			if err != nil {
 				return nil, fmt.Errorf("render: list %q: %w", name, err)
 			}
@@ -210,6 +211,7 @@ func Render(in Input) (*ir.Ruleset, error) {
 				Family:   fam,
 				Size:     SetSize(len(elems)),
 				Elements: elems,
+				Expires:  setExpires(elems, l.Expires),
 			})
 		}
 	}
@@ -316,7 +318,7 @@ func safeEntry(e config.SafeEntry) ([]ir.Set, []ir.Rule, error) {
 		if len(src) == 0 {
 			continue
 		}
-		elems, err := normalize(src, fam)
+		elems, err := normalize(src, fam, nil)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -470,10 +472,32 @@ func portRanges(in []config.PortRange) ([]ir.PortRange, error) {
 	return out, nil
 }
 
+// setExpires returns the expiries of elems (nil if none expires).
+func setExpires(elems []netip.Prefix, exp map[netip.Prefix]time.Time) map[netip.Prefix]time.Time {
+	if len(exp) == 0 {
+		return nil
+	}
+	var out map[netip.Prefix]time.Time
+	for _, p := range elems {
+		if t, ok := exp[p]; ok {
+			if out == nil {
+				out = map[netip.Prefix]time.Time{}
+			}
+			out[p] = t
+		}
+	}
+	return out
+}
+
 // normalize copies, family-checks, masks, sorts and removes prefixes contained
 // in another one, so the result is valid for an interval set without
 // auto-merge (decision D6). Lists are normalized upstream; this is defensive.
-func normalize(in []netip.Prefix, fam ir.Family) ([]netip.Prefix, error) {
+// A contained prefix that would outlive its container (exp: per-prefix
+// expiries, see lists.List) is an error, since dropping it would end its
+// membership early; lists.NormalizeEntries never produces that. Expired
+// entries are kept: the caller filters them (lists.List.Unexpired), and
+// emitters never write an expired element.
+func normalize(in []netip.Prefix, fam ir.Family, exp map[netip.Prefix]time.Time) ([]netip.Prefix, error) {
 	out := make([]netip.Prefix, 0, len(in))
 	for _, p := range in {
 		if !p.IsValid() {
@@ -495,6 +519,12 @@ func normalize(in []netip.Prefix, fam ir.Family) ([]netip.Prefix, error) {
 	kept := out[:0]
 	for _, p := range out {
 		if len(kept) > 0 && kept[len(kept)-1].Contains(p.Addr()) {
+			k := kept[len(kept)-1]
+			if ke, ok := exp[k]; ok {
+				if pe, ok := exp[p]; !ok || pe.After(ke) {
+					return nil, fmt.Errorf("%v (expiring) contains %v, which expires later or never (list not normalized)", k, p)
+				}
+			}
 			continue
 		}
 		kept = append(kept, p)

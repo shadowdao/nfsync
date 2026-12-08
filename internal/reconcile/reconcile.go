@@ -14,7 +14,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/netip"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -301,6 +303,22 @@ func (a *Agent) markSourceOK() {
 	a.d.Reporter.Update(func(s *report.Status) { s.SourceLastSuccess = &t })
 }
 
+// SourceContact records a successful contact with the source that fetched
+// nothing (the watch trigger's blocking query reporting no change). It
+// counts for staleness only when etag is the ETag of the manifest last
+// fetched and accepted, i.e. the source still serves what is enforced; an
+// unchanged but rejected manifest does not refresh it. It reports whether
+// the contact was recorded.
+func (a *Agent) SourceContact(etag string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.current == nil || etag == "" || etag != a.manifestETag {
+		return false
+	}
+	a.markSourceOK()
+	return true
+}
+
 // verifyNew verifies a freshly fetched manifest: signature first (before any
 // parsing), then strict parse, semantic validation, anti-rollback, list
 // download and hash verification, and list-size checks.
@@ -442,9 +460,12 @@ func (a *Agent) checkLists(des *desired) error {
 	if m.Filter == nil {
 		return nil
 	}
+	// Sizes count only entries not yet expired, so an allow list whose
+	// entries have all expired is rejected as empty (lockout) like any other.
+	now := a.d.Now()
 	sizes := make(map[string]int, len(des.listsByName))
 	for name, l := range des.listsByName {
-		sizes[name] = l.Len()
+		sizes[name] = l.Unexpired(now).Len()
 		des.warnings = append(des.warnings, config.WarnDenyAll(m, name, lists.ContainsDefaultRoute(l))...)
 	}
 	des.warnings = append(des.warnings, safeListConflicts(m, des.listsByName, a.d.Config.SafeList)...)
@@ -532,19 +553,26 @@ func (a *Agent) applyKernel(ctx context.Context, rs *ir.Ruleset) error {
 // renderInput builds render.Input, applying max_staleness / on_failure
 // (spec section 6). Fail-open is only possible when the manifest passed
 // validation with AllowFailOpen, i.e. the local config permits it.
+//
+// List entries whose expiry (`# expires=...`, spec 4.3) has passed are
+// dropped here, on every pass: Reconcile re-enforces each pass, and the
+// rendered ruleset then differs from the applied one, so an expiry is
+// enforced (and the generation marker updated) by the next pass even when
+// the manifest did not change. The kernel removes them on time by itself
+// via per-element timeouts.
 func (a *Agent) renderInput(des *desired) (render.Input, []report.PolicyStatus, string) {
+	now := a.d.Now()
 	in := render.Input{
 		Table:          a.d.Config.TableName,
 		DefaultInbound: a.d.Config.DefaultInbound,
 		SafeList:       a.d.Config.SafeList,
-		Lists:          des.listsByName,
+		Lists:          unexpiredLists(des.listsByName, now),
 	}
 	enforcement := report.EnforcementClosed
 	var statuses []report.PolicyStatus
 	if des.manifest.Filter == nil {
 		return in, statuses, enforcement
 	}
-	now := a.d.Now()
 	for _, p := range des.manifest.Filter.Policies {
 		st := render.Enforcing
 		label := "enforcing"
@@ -564,9 +592,45 @@ func (a *Agent) renderInput(des *desired) (render.Input, []report.PolicyStatus, 
 	return in, statuses, enforcement
 }
 
+// unexpiredLists returns byName without the entries expired at now. The
+// map is copied only if some entry expired.
+func unexpiredLists(byName map[string]lists.List, now time.Time) map[string]lists.List {
+	var out map[string]lists.List
+	for name, l := range byName {
+		u := l.Unexpired(now)
+		if u.Len() == l.Len() {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]lists.List, len(byName))
+			for n, l := range byName {
+				out[n] = l
+			}
+		}
+		out[name] = u
+	}
+	if out == nil {
+		return byName
+	}
+	return out
+}
+
+// driftExpiryTolerance: set elements expiring this close to the drift
+// check's clock may or may not be gone from the kernel yet (its timeouts
+// run on its own clock, and older kernels remove expired elements about
+// once a second); both states count as in sync.
+const driftExpiryTolerance = 2 * time.Second
+
 // CheckDrift verifies the kernel still has our table (decision D9) and
 // re-applies the last ruleset if it was removed or changed. It reports
 // whether drift was found.
+//
+// The comparison covers set elements exactly (not just counts), so it also
+// catches edits inside the table that leave the generation marker alone.
+// The applier plans element updates against the ruleset it applied last
+// when the marker matches (nftables.Applier), so on drift it is told to
+// forget that state (ForgetState) before re-applying, which makes it read
+// the table back.
 func (a *Agent) CheckDrift(ctx context.Context) (bool, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -577,11 +641,19 @@ func (a *Agent) CheckDrift(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("read current ruleset: %w", err)
 	}
-	if cur != nil && fingerprint(cur) == fingerprint(a.applied) {
-		return false, nil
+	if cur != nil {
+		got, now := fingerprint(cur), a.d.Now()
+		for _, at := range []time.Time{now, now.Add(-driftExpiryTolerance), now.Add(driftExpiryTolerance)} {
+			if got == fingerprint(ir.Unexpired(a.applied, at)) {
+				return false, nil
+			}
+		}
 	}
 	a.d.Log.Warn("ruleset drift detected; re-applying", "table_present", cur != nil)
 	a.d.Reporter.Update(func(s *report.Status) { s.DriftEvents++ })
+	if f, ok := a.d.Applier.(interface{ ForgetState() }); ok {
+		f.ForgetState()
+	}
 	if err := a.applyKernel(ctx, a.applied); err != nil {
 		return true, fmt.Errorf("re-apply after drift: %w", err)
 	}
@@ -589,14 +661,27 @@ func (a *Agent) CheckDrift(ctx context.Context) (bool, error) {
 }
 
 // fingerprint summarizes what drift detection compares: set names and
-// element counts, chain names and rule counts. Cheap and robust to
-// formatting differences in read-back rules.
+// elements (sorted), chain names and rule counts. Robust to formatting
+// differences in read-back rules; element expiries are not compared (the
+// kernel reports only the time left).
 func fingerprint(rs *ir.Ruleset) string {
 	var b bytes.Buffer
 	sets := append([]ir.Set(nil), rs.Sets...)
 	sort.Slice(sets, func(i, j int) bool { return sets[i].Name < sets[j].Name })
 	for _, s := range sets {
-		fmt.Fprintf(&b, "s:%s:%d;", s.Name, len(s.Elements))
+		fmt.Fprintf(&b, "s:%s:%d:", s.Name, len(s.Elements))
+		elems := slices.Clone(s.Elements)
+		slices.SortFunc(elems, func(x, y netip.Prefix) int {
+			if c := x.Addr().Compare(y.Addr()); c != 0 {
+				return c
+			}
+			return x.Bits() - y.Bits()
+		})
+		for _, p := range elems {
+			b.WriteString(p.String())
+			b.WriteByte(',')
+		}
+		b.WriteByte(';')
 	}
 	chains := append([]ir.Chain(nil), rs.Chains...)
 	sort.Slice(chains, func(i, j int) bool { return chains[i].Name < chains[j].Name })
@@ -606,11 +691,29 @@ func fingerprint(rs *ir.Ruleset) string {
 	return b.String()
 }
 
+// sameRuleset reports whether a and b are the same ruleset, including
+// element expiries (compared as absolute times, so the result does not
+// depend on the clock).
 func sameRuleset(a, b *ir.Ruleset) bool {
-	if a == nil || b == nil {
+	if a == nil || b == nil || len(a.Sets) != len(b.Sets) {
 		return false
 	}
-	return render.Text(a) == render.Text(b)
+	for i := range a.Sets {
+		if !maps.EqualFunc(a.Sets[i].Expires, b.Sets[i].Expires, time.Time.Equal) {
+			return false
+		}
+	}
+	return render.TextAt(withoutExpiries(a), time.Time{}) == render.TextAt(withoutExpiries(b), time.Time{})
+}
+
+// withoutExpiries returns rs with Set.Expires cleared (sets copied).
+func withoutExpiries(rs *ir.Ruleset) *ir.Ruleset {
+	c := *rs
+	c.Sets = slices.Clone(rs.Sets)
+	for i := range c.Sets {
+		c.Sets[i].Expires = nil
+	}
+	return &c
 }
 
 // sectionHashes hashes each top-level stanza separately (spec 4.2).

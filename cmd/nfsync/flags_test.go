@@ -40,3 +40,21 @@ func TestAgentFlagsReachConfig(t *testing.T) {
 		t.Fatal("unset flags must stay nil")
 	}
 }
+
+func TestConsulFlagsReachConfig(t *testing.T) {
+	fs := flag.NewFlagSet("t", flag.ContinueOnError)
+	_, get := agentFlags(fs)
+	err := fs.Parse([]string{
+		"--source-url", "consul://consul:8500/nfsync/prod/", "--trigger", "watch",
+		"--source-consul-token-file", "/run/consul-token", "--source-consul-ca-file", "/etc/ca.pem",
+		"--source-consul-datacenter", "dc2",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := get()
+	if f.SourceConsulTokenFile != "/run/consul-token" || f.SourceConsulCAFile != "/etc/ca.pem" ||
+		f.SourceConsulDatacenter != "dc2" || f.TriggerType != "watch" {
+		t.Fatalf("consul flags: %+v", f)
+	}
+}

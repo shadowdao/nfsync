@@ -3,7 +3,7 @@ VERSION   ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo de
 LDFLAGS   := -s -w -X main.version=$(VERSION)
 export CGO_ENABLED=0
 
-.PHONY: build build-all dist test vet integration s3-integration schema clean
+.PHONY: build build-all dist test vet integration s3-integration consul-integration schema clean
 
 build:
 	$(GO) build -trimpath -ldflags '$(LDFLAGS)' -o bin/nfsync ./cmd/nfsync
@@ -29,6 +29,11 @@ integration:
 # s3 source tests against a real MinIO; runs in throwaway containers.
 s3-integration:
 	./test/s3/run.sh
+
+# consul source, watch trigger and publish tests against a real Consul (dev
+# mode, ACLs on); runs in throwaway containers.
+consul-integration:
+	./test/consul/run.sh
 
 schema: build
 	./bin/nfsync schema > schema/v1.json

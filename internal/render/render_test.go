@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/shadowdao/nfsync/internal/config"
 	"github.com/shadowdao/nfsync/internal/ir"
@@ -46,7 +47,19 @@ var testLists = map[string]lists.List{
 	"blocklist-abuse": {V4: pr("203.0.113.0/24", "198.18.0.0/15", "192.0.2.1/32", "192.0.2.3/32", "192.0.2.5/32", "192.0.2.7/32", "192.0.2.9/32", "192.0.2.11/32", "192.0.2.13/32", "192.0.2.15/32", "0.0.0.0/8"), V6: pr("2001:db8:bad::/48")},
 	"mixed":           {V4: pr("100.64.0.0/10", "192.0.2.0/25", "192.0.2.128/25"), V6: pr("fd00::/8")},
 	"unused":          {V4: pr("1.1.1.1/32")},
+	"temp-blocks": {
+		V4: pr("192.0.2.0/24", "198.51.100.0/24", "203.0.113.7/32"),
+		V6: pr("2001:db8:bad::/48"),
+		Expires: map[netip.Prefix]time.Time{
+			netip.MustParsePrefix("192.0.2.0/24"):      goldenNow.Add(-time.Hour), // already expired: not printed
+			netip.MustParsePrefix("203.0.113.7/32"):    time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC),
+			netip.MustParsePrefix("2001:db8:bad::/48"): time.Date(2026, 12, 10, 1, 2, 3, 500e6, time.UTC),
+		},
+	},
 }
+
+// goldenNow is the time golden output's element timeouts are relative to.
+var goldenNow = time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
 
 func pol(name, mode string, tcp, udp []config.PortRange, allow, deny []string) config.Policy {
 	return config.Policy{Name: name, Mode: mode, Ports: config.Ports{TCP: tcp, UDP: udp}, Allow: allow, Deny: deny}
@@ -99,6 +112,10 @@ func goldenCases() []goldenCase {
 				{Policy: pol("web", config.PolicyDenyListed, ports("443"), nil, nil, []string{"blocklist-abuse"})},
 			},
 		}},
+		{name: "expiring_entries", in: Input{
+			Table: "nfsync", DefaultInbound: config.InboundDrop, SafeList: sshSafe, Lists: testLists,
+			Policies: []PolicyInput{{Policy: pol("public-web", config.PolicyDenyListed, ports("80", "443"), nil, nil, []string{"temp-blocks"})}},
+		}},
 		{name: "udp_ranges", in: Input{
 			Table: "nfsync", DefaultInbound: config.InboundDrop, SafeList: sshSafe, Lists: testLists,
 			Policies: []PolicyInput{
@@ -123,8 +140,8 @@ func TestGolden(t *testing.T) {
 				t.Fatal(err)
 			}
 			checkPrecedence(t, rs)
-			got := Text(rs)
-			if again := Text(mustRender(t, tc)); again != got {
+			got := TextAt(rs, goldenNow)
+			if again := TextAt(mustRender(t, tc), goldenNow); again != got {
 				t.Fatal("rendering is not deterministic")
 			}
 			path := filepath.Join("testdata", tc.name+".nft")
@@ -337,8 +354,57 @@ func TestErrors(t *testing.T) {
 	}
 }
 
+func TestExpiringEntries(t *testing.T) {
+	var tc goldenCase
+	for _, c := range goldenCases() {
+		if c.name == "expiring_entries" {
+			tc = c
+		}
+	}
+	rs := mustRender(t, tc)
+	var set *ir.Set
+	for i := range rs.Sets {
+		if rs.Sets[i].Name == "list_temp_blocks_v4" {
+			set = &rs.Sets[i]
+		}
+	}
+	// The renderer passes expiries through (the agent filters expired
+	// entries before rendering); TextAt leaves expired ones out.
+	if set == nil || len(set.Elements) != 3 || len(set.Expires) != 2 {
+		t.Fatalf("set %+v", set)
+	}
+	if strings.Contains(TextAt(rs, goldenNow), "192.0.2.0/24") {
+		t.Fatal("expired element printed")
+	}
+	// Once every expiring element of a set has expired, it loses the
+	// timeout flag.
+	later := TextAt(rs, time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC))
+	if strings.Contains(later, "203.0.113.7") || !strings.Contains(later, "flags interval\n\t\telements = { 198.51.100.0/24 }") {
+		t.Fatalf("later:\n%s", later)
+	}
+
+	for d, want := range map[time.Duration]string{
+		0: "1s", time.Millisecond: "1s", time.Second: "1s", 1500 * time.Millisecond: "2s",
+		time.Hour: "1h", 26*time.Hour + 3*time.Minute + 4*time.Second: "1d2h3m4s", 48 * time.Hour: "2d",
+	} {
+		if got := nftDuration(d); got != want {
+			t.Errorf("nftDuration(%v) = %q, want %q", d, got, want)
+		}
+	}
+
+	// A contained entry outliving its container is rejected.
+	in := tc.in
+	in.Lists = map[string]lists.List{"temp-blocks": {
+		V4:      pr("10.0.0.0/8", "10.1.0.0/16"),
+		Expires: map[netip.Prefix]time.Time{netip.MustParsePrefix("10.0.0.0/8"): goldenNow},
+	}}
+	if _, err := Render(in); err == nil || !strings.Contains(err.Error(), "expires later or never") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
 func TestNormalize(t *testing.T) {
-	got, err := normalize(pr("10.1.0.0/16", "10.0.0.0/8", "10.0.0.5/32", "192.0.2.1/24", "192.0.3.0/24"), ir.IPv4)
+	got, err := normalize(pr("10.1.0.0/16", "10.0.0.0/8", "10.0.0.5/32", "192.0.2.1/24", "192.0.3.0/24"), ir.IPv4, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

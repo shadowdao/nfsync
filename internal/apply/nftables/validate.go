@@ -63,6 +63,17 @@ func checkStructure(rs *ir.Ruleset) error {
 		if s.Size > 0 && uint64(2*len(s.Elements)+1) > uint64(s.Size) {
 			add("set %q: %d prefixes need up to %d interval elements, more than size %d", s.Name, len(s.Elements), 2*len(s.Elements)+1, s.Size)
 		}
+		if len(s.Expires) > 0 {
+			in := make(map[netip.Prefix]bool, len(s.Elements))
+			for _, p := range s.Elements {
+				in[p] = true
+			}
+			for p := range s.Expires {
+				if !in[p] {
+					add("set %q: expiry for %v, which is not an element", s.Name, p)
+				}
+			}
+		}
 		ps := slices.Clone(s.Elements)
 		bad := false
 		for _, p := range ps {

@@ -339,7 +339,16 @@ func TestDatapathNeverOpensDuringUpdates(t *testing.T) {
 	const budget = 15 * time.Second
 	const minUpdates, maxUpdates = 4, 400
 
-	elem := tp.applier(t, nftables.Options{})
+	// Alternating two disjoint lists rewrites (nearly) every element, which
+	// by default is a full replace (most elements changed); the element
+	// subtest turns that fallback off to exercise the element path.
+	def := tp.applier(t, nftables.Options{})
+	mustApply(t, def, rs1)
+	mustApply(t, def, rs2)
+	if st := def.LastApplyStats(); st.Mode != nftables.ModeFull || !strings.HasPrefix(st.Reason, "most elements changed") {
+		t.Fatalf("default applier alternating the lists: mode %q (%s), want full", st.Mode, st.Reason)
+	}
+	elem := tp.applier(t, nftables.Options{ElementSyncMaxChangePercent: 100})
 	full := tp.applier(t, nftables.Options{DisableElementSync: true})
 	mustApply(t, elem, rs0) // validates once; Apply is used below
 

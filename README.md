@@ -1,8 +1,8 @@
 # nfsync
 
 nfsync keeps nftables IP filtering (allow lists and block lists) in sync across many Linux hosts.
-You author policies and IP lists in git, sign them, and publish them to a file share, a web server or
-an S3 bucket. An agent on each host pulls the published config, checks it, and applies it to the
+You author policies and IP lists in git, sign them, and publish them to a file share, a web server,
+an S3 bucket or Consul KV. An agent on each host pulls the published config, checks it, and applies it to the
 kernel atomically. Nothing is redeployed and no cloud firewall API is involved.
 
 > **Status:** under active development (milestone M2 of 6). Interfaces may still change. The design is
@@ -131,6 +131,7 @@ nfsync status                                               # what the running a
   - [Local directory (`file`)](docs/sources/file.md)
   - [HTTP / HTTPS (`http`)](docs/sources/http.md)
   - [S3, Cloudflare R2, MinIO (`s3`)](docs/sources/s3.md)
+  - [Consul KV (`consul`)](docs/sources/consul.md), with the `watch` trigger for near-instant updates
 - [Agent configuration reference](docs/agent-config.md): every setting, its env var and default.
 - [Writing and publishing a config](docs/publishing.md): manifest, lists, signing, publish order.
 - [Design specification](nfsync-spec.md)
@@ -147,7 +148,7 @@ nfsync status                                               # what the running a
 | `nfsync keygen` / `sign` / `hash` | Signing keys, detached signatures, list hashes. |
 | `nfsync build <project-dir> --out DIR` | CI: normalize lists, write a content-addressed release with `config.json` (and `.sig` with `--sign-key`), with safety warnings. |
 | `nfsync diff <old> <new>` | CI: policy and per-list prefix changes between two releases or published locations (`--format markdown` for PR comments). |
-| `nfsync publish <release-dir> --dest URL` | CI: verify a release, then upload lists, signature and manifest in that order to `file://`, `s3://` or `https://` (PUT). |
+| `nfsync publish <release-dir> --dest URL` | CI: verify a release, then upload lists, signature and manifest in that order to `file://`, `s3://`, `https://` (PUT) or `consul://`. |
 | `nfsync schema [--agent]` | JSON Schema for the manifest (or the agent config). |
 
 See [publishing.md](docs/publishing.md#building-a-release) for the project format and a CI example.

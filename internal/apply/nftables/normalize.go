@@ -13,6 +13,9 @@ import (
 //
 //   - set comments are cleared (google/nftables v0.3.0 does not read them
 //     back), set elements are sorted;
+//   - per-element expiries (Set.Expires) are cleared: the kernel reports
+//     only the time left, which cannot be compared exactly. Current does
+//     not return them; Apply compares them separately (planElements);
 //   - a base chain's empty policy becomes accept (what the kernel reports);
 //   - in matches, an nfproto implied by SrcSet or by typed icmp/icmpv6 is
 //     dropped; ct states are in canonical order (invalid, established,
@@ -32,6 +35,7 @@ func Normalize(rs *ir.Ruleset) *ir.Ruleset {
 			s.Elements = nil
 		}
 		s.Comment = ""
+		s.Expires = nil
 		out.Sets = append(out.Sets, s)
 	}
 	for _, c := range rs.Chains {

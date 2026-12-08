@@ -179,7 +179,8 @@ type PublishStep struct {
 }
 
 // Publish uploads r to dest in the safe order of spec 4.4: every list
-// first, then config.json.sig, then config.json. Objects that already exist
+// first, then config.json.sig, then config.json (both in one atomic write
+// when dest is a PairUploader). Objects that already exist
 // with the same content are skipped. It returns the steps taken (or
 // planned, with DryRun).
 func Publish(ctx context.Context, r *LocalRelease, dest Uploader, o PublishOptions) ([]PublishStep, error) {
@@ -188,10 +189,11 @@ func Publish(ctx context.Context, r *LocalRelease, dest Uploader, o PublishOptio
 		logw = io.Discard
 	}
 	var steps []PublishStep
-	put := func(u Uploader, path string, data []byte, kind ObjectKind) error {
+	// check records and logs the step; it reports whether to upload.
+	check := func(u Uploader, path string, data []byte, kind ObjectKind) (bool, error) {
 		same, err := u.Same(ctx, path, data)
 		if err != nil {
-			return fmt.Errorf("%s: check %s: %w", u.Location(), path, err)
+			return false, fmt.Errorf("%s: check %s: %w", u.Location(), path, err)
 		}
 		st := PublishStep{Location: u.Location(), Path: path, Kind: kind, Skipped: same}
 		steps = append(steps, st)
@@ -203,8 +205,11 @@ func Publish(ctx context.Context, r *LocalRelease, dest Uploader, o PublishOptio
 			verb = "would upload"
 		}
 		fmt.Fprintf(logw, "%-12s %s%s (%s, %d bytes)\n", verb, u.Location(), path, kind, len(data))
-		if same || o.DryRun {
-			return nil
+		return !same && !o.DryRun, nil
+	}
+	put := func(u Uploader, path string, data []byte, kind ObjectKind) error {
+		if up, err := check(u, path, data, kind); err != nil || !up {
+			return err
 		}
 		if err := u.Put(ctx, path, data, kind); err != nil {
 			return fmt.Errorf("%s: upload %s: %w", u.Location(), path, err)
@@ -227,6 +232,23 @@ func Publish(ctx context.Context, r *LocalRelease, dest Uploader, o PublishOptio
 		if err := put(u, l.Ref, l.Data, KindList); err != nil {
 			return steps, err
 		}
+	}
+	if pu, ok := dest.(PairUploader); ok {
+		// Signature and manifest in one atomic write (Consul transaction).
+		upSig, err := check(dest, SignatureName, r.Signature, KindSignature)
+		if err != nil {
+			return steps, err
+		}
+		upMan, err := check(dest, ManifestName, r.Raw, KindManifest)
+		if err != nil {
+			return steps, err
+		}
+		if upSig || upMan {
+			if err := pu.PutPair(ctx, SignatureName, r.Signature, ManifestName, r.Raw); err != nil {
+				return steps, fmt.Errorf("%s: upload %s and %s: %w", dest.Location(), SignatureName, ManifestName, err)
+			}
+		}
+		return steps, nil
 	}
 	if err := put(dest, SignatureName, r.Signature, KindSignature); err != nil {
 		return steps, err

@@ -64,10 +64,11 @@ the baseline ruleset or the configuration errors. The JSON Schema is `nfsync sch
 | Setting | Env var / flag | Default | Description |
 |---|---|---|---|
 | `environment` | `NFSYNC_ENVIRONMENT` / `--environment` | **required** | Must equal the manifest's `environment`. |
-| `source.*` | see the [source guides](sources/README.md) | **required** | Where to fetch the config. |
-| `trigger.type` | `NFSYNC_TRIGGER_TYPE` | `pull` | `pull`: reconcile on a timer. `static`: once at start (keeps serving `/status` and repairing drift). |
-| `trigger.interval` | `NFSYNC_TRIGGER_INTERVAL` | `60s` | Time between passes. |
-| `trigger.jitter_percent` | `NFSYNC_TRIGGER_JITTER_PERCENT` | `20` | Randomize each interval by ± this percent, so a fleet doesn't hit the source in lockstep. |
+| `source.*` | see the [source guides](sources/README.md) | **required** | Where to fetch the config. `source.type` is `file`, `http`, `s3` or `consul` (inferred from `source.url`). |
+| `source.consul.token_file`, `.ca_file`, `.datacenter` | `NFSYNC_SOURCE_CONSUL_TOKEN_FILE`, `NFSYNC_SOURCE_CONSUL_CA_FILE`, `NFSYNC_SOURCE_CONSUL_DATACENTER` / `--source-consul-token-file`, `--source-consul-ca-file`, `--source-consul-datacenter` | see [consul.md](sources/consul.md#acl-token) | `consul` sources only. The ACL token is never in this file: it comes from `token_file`, else `CONSUL_HTTP_TOKEN_FILE`, else `CONSUL_HTTP_TOKEN`. See [consul.md](sources/consul.md#configuration). |
+| `trigger.type` | `NFSYNC_TRIGGER_TYPE` | `pull` | `pull`: reconcile on a timer. `static`: once at start (keeps serving `/status` and repairing drift). `watch`: reconcile as soon as the manifest changes, using Consul blocking queries, plus every `interval`; only valid with a `consul` source (any other source type is a config error). See [consul.md](sources/consul.md#watch-trigger). |
+| `trigger.interval` | `NFSYNC_TRIGGER_INTERVAL` | `60s` (`5m` for `watch`) | Time between passes. For `watch`: the longest time between two full reconciles, which also bounds the blocking query's wait (at most `10m`). |
+| `trigger.jitter_percent` | `NFSYNC_TRIGGER_JITTER_PERCENT` | `20` | Randomize each interval by ± this percent, so a fleet doesn't hit the source in lockstep. Not used by `watch`. |
 | `signing.public_keys` | `NFSYNC_PUBLIC_KEYS` (`id:base64,...`) / `--public-key id:base64` | **required** | Trusted ed25519 keys. List several to rotate keys without downtime. |
 | `safe_list` | `NFSYNC_SAFE_LIST` / `--safe-list` | none | Permanent guardrails, see below. |
 | `default_inbound` | `NFSYNC_DEFAULT_INBOUND` / `--default-inbound` | `drop` | Traffic to the host that matches no safe-list entry, policy or established flow: `drop` or `accept`. |
@@ -91,7 +92,8 @@ the baseline ruleset or the configuration errors. The JSON Schema is `nfsync sch
 Durations use Go syntax: `90s`, `5m`, `24h`.
 
 Every setting above also has a command-line flag (`nfsync run --help` lists them): the setting name in
-kebab case, with `source.` settings prefixed `--source-` (`--source-url`, `--source-timeout`, ...) and
+kebab case, with `source.` settings prefixed `--source-` (`--source-url`, `--source-timeout`,
+`--source-consul-token-file`, ...) and
 `rollback.` and `revocation.` settings prefixed `--rollback-` / `--revocation-` (`--rollback-window`,
 `--revocation-methods rules,conntrack`, ...). The
 exceptions are `--trigger` (`trigger.type`), `--interval` (`trigger.interval`) and `--jitter-percent`

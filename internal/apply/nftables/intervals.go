@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/netip"
 	"slices"
+	"time"
 
 	nft "github.com/google/nftables"
 )
@@ -26,7 +27,16 @@ import (
 //     end element is omitted: an open start element extends to the maximum.
 
 // keyRange is an inclusive range of big-endian keys of equal length.
-type keyRange struct{ first, last []byte }
+//
+// timeout is the per-element timeout of the range's start element (0 =
+// none): rangesToElements writes it, elementsToRanges reads it back together
+// with expires, the time the kernel says is left. Like nft, only the start
+// element of an interval carries the timeout; the kernel's garbage
+// collector removes the matching end element with it.
+type keyRange struct {
+	first, last      []byte
+	timeout, expires time.Duration
+}
 
 // increment returns k + 1 and false, or (nil, true) on overflow.
 func increment(k []byte) ([]byte, bool) {
@@ -72,7 +82,7 @@ func rangesToElements(rs []keyRange) []nft.SetElement {
 		out = append(out, nft.SetElement{Key: make([]byte, len(rs[0].first)), IntervalEnd: true})
 	}
 	for _, r := range rs {
-		out = append(out, nft.SetElement{Key: slices.Clone(r.first)})
+		out = append(out, nft.SetElement{Key: slices.Clone(r.first), Timeout: r.timeout})
 		if end, overflow := increment(r.last); !overflow {
 			out = append(out, nft.SetElement{Key: end, IntervalEnd: true})
 		}
@@ -106,6 +116,7 @@ func elementsToRanges(elems []nft.SetElement, keyLen int) ([]keyRange, error) {
 	})
 	var out []keyRange
 	var open []byte
+	var openTimeout, openExpires time.Duration
 	for _, e := range es {
 		if e.IntervalEnd {
 			if open == nil {
@@ -115,7 +126,7 @@ func elementsToRanges(elems []nft.SetElement, keyLen int) ([]keyRange, error) {
 			if bytes.Equal(e.Key, open) {
 				return nil, fmt.Errorf("empty interval at %x", e.Key)
 			}
-			out = append(out, keyRange{first: open, last: decrement(e.Key)})
+			out = append(out, keyRange{first: open, last: decrement(e.Key), timeout: openTimeout, expires: openExpires})
 			open = nil
 			continue
 		}
@@ -123,11 +134,12 @@ func elementsToRanges(elems []nft.SetElement, keyLen int) ([]keyRange, error) {
 			return nil, fmt.Errorf("interval starting at %x has no end before %x", open, e.Key)
 		}
 		open = slices.Clone(e.Key)
+		openTimeout, openExpires = e.Timeout, e.Expires
 	}
 	if open != nil {
 		// Open interval: extends to the top of the key space.
 		top := bytes.Repeat([]byte{0xff}, keyLen)
-		out = append(out, keyRange{first: open, last: top})
+		out = append(out, keyRange{first: open, last: top, timeout: openTimeout, expires: openExpires})
 	}
 	return out, nil
 }
@@ -151,14 +163,28 @@ func prefixRange(p netip.Prefix) keyRange {
 }
 
 // prefixesToElements encodes prefixes (any order; they must not overlap) as
-// interval-set elements for an address set.
-func prefixesToElements(ps []netip.Prefix) []nft.SetElement {
+// interval-set elements for an address set. Prefixes with an entry in
+// expires get a per-element timeout of expires - now, rounded up to the
+// kernel's millisecond resolution (at least 1ms: a zero timeout would make
+// the element permanent). Callers drop expired prefixes first
+// (ir.Unexpired).
+func prefixesToElements(ps []netip.Prefix, expires map[netip.Prefix]time.Time, now time.Time) []nft.SetElement {
 	rs := make([]keyRange, len(ps))
 	for i, p := range ps {
 		rs[i] = prefixRange(p)
+		if t, ok := expires[p]; ok {
+			rs[i].timeout = elementTimeout(t.Sub(now))
+		}
 	}
 	slices.SortFunc(rs, func(a, b keyRange) int { return bytes.Compare(a.first, b.first) })
 	return rangesToElements(rs)
+}
+
+// elementTimeout rounds a remaining lifetime up to whole milliseconds, at
+// least 1ms.
+func elementTimeout(d time.Duration) time.Duration {
+	ms := (d + time.Millisecond - 1) / time.Millisecond
+	return max(ms, 1) * time.Millisecond
 }
 
 // rangeToPrefixes decomposes an inclusive address range into the minimal
@@ -203,20 +229,35 @@ func rangeToPrefixes(r keyRange) ([]netip.Prefix, error) {
 }
 
 // elementsToPrefixes decodes an address interval set back into prefixes.
-func elementsToPrefixes(elems []nft.SetElement, keyLen int) ([]netip.Prefix, error) {
+// For intervals with a per-element timeout, remaining holds the time the
+// kernel reported as left (nil if no element has a timeout). Intervals whose
+// timeout has run out but that the kernel's garbage collector has not
+// removed yet (timeout set, nothing left) are skipped: they no longer match
+// on current kernels and are gone within a GC interval on older ones.
+func elementsToPrefixes(elems []nft.SetElement, keyLen int) (ps []netip.Prefix, remaining map[netip.Prefix]time.Duration, err error) {
 	rs, err := elementsToRanges(elems, keyLen)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	var out []netip.Prefix
 	for _, r := range rs {
-		ps, err := rangeToPrefixes(r)
-		if err != nil {
-			return nil, err
+		if r.timeout != 0 && r.expires <= 0 {
+			continue
 		}
-		out = append(out, ps...)
+		rps, err := rangeToPrefixes(r)
+		if err != nil {
+			return nil, nil, err
+		}
+		ps = append(ps, rps...)
+		if r.timeout != 0 {
+			if remaining == nil {
+				remaining = map[netip.Prefix]time.Duration{}
+			}
+			for _, p := range rps {
+				remaining[p] = r.expires
+			}
+		}
 	}
-	return out, nil
+	return ps, remaining, nil
 }
 
 func portKey(p uint16) []byte { return binary.BigEndian.AppendUint16(nil, p) }

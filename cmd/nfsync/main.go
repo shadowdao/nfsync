@@ -113,13 +113,16 @@ func agentFlags(fs *flag.FlagSet) (cfgPath *string, get func() config.AgentFlags
 	fs.StringVar(&f.Environment, "environment", "", "environment name (must match the manifest)")
 	fs.StringVar(&f.Mode, "mode", "", "agent mode (filter)")
 	fs.StringVar(&f.Backend, "backend", "", "firewall backend (nftables)")
-	fs.StringVar(&f.SourceType, "source-type", "", "file|http|s3 (default: inferred from --source-url)")
+	fs.StringVar(&f.SourceType, "source-type", "", "file|http|s3|consul (default: inferred from --source-url)")
 	fs.StringVar(&f.SourceURL, "source-url", "", "config source base URL or directory")
 	fs.StringVar(&f.SourceManifest, "source-manifest", "", "manifest file name (default config.json)")
 	fs.StringVar(&f.SourceRegion, "source-region", "", "s3 source region")
 	fs.StringVar(&f.SourceEndpoint, "source-endpoint", "", "s3 endpoint override (R2, MinIO)")
 	fs.StringVar(&f.SourceProfile, "source-profile", "", "AWS shared-config profile for the s3 source")
-	fs.StringVar(&f.TriggerType, "trigger", "", "pull|static")
+	fs.StringVar(&f.SourceConsulTokenFile, "source-consul-token-file", "", "consul ACL token file (default: CONSUL_HTTP_TOKEN_FILE, CONSUL_HTTP_TOKEN)")
+	fs.StringVar(&f.SourceConsulCAFile, "source-consul-ca-file", "", "consul+https CA bundle (default: CONSUL_CACERT, system roots)")
+	fs.StringVar(&f.SourceConsulDatacenter, "source-consul-datacenter", "", "consul datacenter to query")
+	fs.StringVar(&f.TriggerType, "trigger", "", "pull|static|watch (watch: consul source)")
 	fs.StringVar(&f.DefaultInbound, "default-inbound", "", "drop|accept")
 	fs.StringVar(&f.StateDir, "state-dir", "", "state directory")
 	fs.StringVar(&f.TableName, "table-name", "", "nftables table to own")
@@ -133,7 +136,7 @@ func agentFlags(fs *flag.FlagSet) (cfgPath *string, get func() config.AgentFlags
 	fs.Var(&force, "force-version", "allow applying a lower manifest version (true|false)")
 	var srcTimeout, interval, drift, rbWindow, rbInterval, rbCmdTimeout optDuration
 	fs.Var(&srcTimeout, "source-timeout", "per-fetch timeout (e.g. 30s)")
-	fs.Var(&interval, "interval", "pull interval (e.g. 60s)")
+	fs.Var(&interval, "interval", "pull interval (e.g. 60s); watch: max time between reconciles (default 5m)")
 	fs.Var(&drift, "drift-check-interval", "kernel table drift check interval")
 	fs.Var(&rbWindow, "rollback-window", "self-check window after structural changes (0s disables)")
 	fs.Var(&rbInterval, "rollback-check-interval", "time between self-checks in the window")
@@ -340,11 +343,13 @@ func cmdRun(args []string) error {
 	// Revocation (spec 8): probe the kill layers once at startup.
 	rev := revoke.New(revoke.Options{Settings: cfg.Revocation, Log: log})
 	rev.Probe()
+	var mainSource source.Source
 	a, rep, err := buildAgent(cfg, log, true, func(d *reconcile.Deps) {
 		if !*once {
 			d.HealthCheck = selfHealthCheck(cfg.Listen)
 		}
 		d.Revoker = rev
+		mainSource = d.Source
 	})
 	if err != nil {
 		return err
@@ -412,6 +417,18 @@ func cmdRun(args []string) error {
 			jitter = *cfg.Trigger.JitterPercent
 		}
 		trigger.Pull(ctx, interval, jitter, pass)
+	case config.TriggerWatch:
+		w, ok := mainSource.(source.Watcher)
+		if !ok {
+			return fmt.Errorf("trigger %q: source type %q does not support blocking queries; use \"pull\"", cfg.Trigger.Type, cfg.Source.Type)
+		}
+		interval := config.DefaultWatchInterval
+		if cfg.Trigger.Interval != nil && cfg.Trigger.Interval.Duration > 0 {
+			interval = cfg.Trigger.Interval.Duration
+		}
+		log.Info("watching the source for changes", "manifest", cfg.Source.Manifest, "max_interval", interval)
+		trigger.Watch(ctx, w, cfg.Source.Manifest, interval, pass,
+			trigger.WithLogger(log), trigger.OnContact(func(idx string) { a.SourceContact(idx) }))
 	default:
 		return fmt.Errorf("trigger %q: %w", cfg.Trigger.Type, config.ErrNotImplemented)
 	}
@@ -513,6 +530,9 @@ func cmdValidate(args []string) error {
 			}
 			if err != nil {
 				return err
+			}
+			if sum := lists.ExpiredSummary(l, time.Now(), 10); sum != "" {
+				fmt.Fprintf(os.Stderr, "warning: list %q (%s): %s; agents ignore them\n", name, ref.Ref, sum)
 			}
 			sizes[name] = l.Len()
 			for _, w := range config.WarnDenyAll(m, name, lists.ContainsDefaultRoute(l)) {

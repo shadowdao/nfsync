@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"net/netip"
 	"reflect"
 	"slices"
 	"strings"
@@ -43,8 +45,14 @@ type ApplyStats struct {
 	// those sets. (Each prefix is one or two interval elements in the
 	// kernel.)
 	ElementsWritten int
-	// ReadDuration is the time spent reading the kernel's table to choose
-	// the path (0 when element sync is disabled).
+	// Planned says what the path was chosen against: PlannedMemory (the
+	// ruleset this Applier applied last; only the generation marker was
+	// read), PlannedKernel (the table was read back), or "" (element sync
+	// disabled). See planElements.
+	Planned string
+	// ReadDuration is the time spent reading kernel state to choose the
+	// path: the marker only when planning from memory, the whole table
+	// otherwise (0 when element sync is disabled).
 	ReadDuration time.Duration
 	// Duration is the time Apply took in total, including ReadDuration.
 	Duration time.Duration
@@ -73,6 +81,24 @@ func (a *Applier) LastApplyStats() ApplyStats {
 // sending the batch.
 const elementRetries = 3
 
+// expiryTolerance is how far apart a desired element expiry and the one
+// read back from the kernel may be and still count as equal. The kernel
+// reports the time left (milliseconds); turning that back into an absolute
+// time adds the dump's latency and scheduling jitter, so an exact
+// comparison would rewrite expiring elements on every apply. An expiry edit
+// smaller than this is not written to the kernel (the marker still is, and
+// the agent drops the element at its desired expiry).
+const expiryTolerance = 2 * time.Second
+
+// Planning sources, as reported by ApplyStats.Planned.
+const (
+	// PlannedMemory: the element update was planned against the ruleset
+	// this Applier applied last, after checking only the marker.
+	PlannedMemory = "memory"
+	// PlannedKernel: the kernel's table was read back (Current) to plan.
+	PlannedKernel = "kernel"
+)
+
 // elemPlan is the outcome of planElements.
 type elemPlan struct {
 	// full is non-empty when a full replace is needed; it says why.
@@ -84,32 +110,123 @@ type elemPlan struct {
 	changed []int
 	// rulesetGen is the kernel ruleset generation the plan was made for.
 	rulesetGen uint32
+	// source is PlannedMemory or PlannedKernel.
+	source string
 }
 
-// planElements decides whether rs can be applied as an element-only update.
+// memState is what an Applier remembers about the ruleset it applied last:
+// the generation marker it wrote and the ruleset itself, as readState would
+// read it back right after the apply.
+type memState struct {
+	gen string
+	// rs is Normalize(applied ruleset) with Set.Expires kept (Normalize
+	// clears them).
+	rs       *ir.Ruleset
+	comments map[string]string
+	// timeoutSets: sets created with the timeout flag. Taken from the
+	// ruleset as applied: a set keeps the flag after its last expiring
+	// element expired.
+	timeoutSets map[string]bool
+}
+
+func newMemState(rs *ir.Ruleset, gen string) *memState {
+	m := &memState{gen: gen, rs: Normalize(rs), comments: map[string]string{}, timeoutSets: map[string]bool{}}
+	for i, s := range rs.Sets {
+		if s.Comment != "" {
+			m.comments[s.Name] = s.Comment
+		}
+		if s.HasTimeouts() {
+			m.timeoutSets[s.Name] = true
+			m.rs.Sets[i].Expires = maps.Clone(s.Expires)
+		}
+	}
+	return m
+}
+
+// view returns the remembered table as of now, in the shape readState
+// returns: elements that expired since the apply are gone (the kernel
+// removed them on its own), and the expiries are exact.
+func (m *memState) view(now time.Time) (*ir.Ruleset, *kernelInfo) {
+	cur := ir.Unexpired(m.rs, now)
+	info := &kernelInfo{metaChain: true, marker: m.gen, setComments: m.comments, timeoutSets: m.timeoutSets}
+	for _, s := range cur.Sets {
+		if s.HasTimeouts() {
+			if info.expires == nil {
+				info.expires = map[string]map[netip.Prefix]time.Time{}
+			}
+			info.expires[s.Name] = s.Expires
+		}
+	}
+	return cur, info
+}
+
+// planElements decides whether rs (which has no expired elements) can be
+// applied as an element-only update, and which sets it must rewrite.
 //
-// The kernel's table is read with the same machinery as Current (dumps
-// bracketed by ruleset generation reads, retried until consistent), plus
-// the set comments and the marker. The update is element-only when the
-// kernel's structure equals the desired structure, where structure is
-// everything except set elements and the generation marker:
+// # What it compares against
 //
-//   - Normalize(rs) and the read-back IR are compared with set elements
+// Planning from memory (ApplyStats.Planned == PlannedMemory): if this
+// Applier applied a ruleset successfully before, and the generation marker
+// in the kernel (one cheap read, see Generation) still equals the one it
+// wrote then, the plan is made against that remembered ruleset, without
+// reading the table back. Reading a table with tens of thousands of
+// elements back costs far more than the update itself. This is safe
+// because:
+//
+//   - the marker is a content hash written in the same transaction as the
+//     table contents, so a matching marker proves the table is the one this
+//     process wrote (or byte-for-byte the same ruleset written by another
+//     nfsync): a table that was deleted, flushed, replaced by `nft -f` or by
+//     another writer of a different ruleset no longer carries it;
+//   - edits inside the table that leave the marker alone (someone adding a
+//     rule or an element by hand) are what the agent's periodic drift check
+//     is for (decision D9: reconcile.CheckDrift reads Current and compares),
+//     which calls ForgetState and re-applies, so the next plan reads the
+//     kernel;
+//   - the element batch flushes and refills every set it changes (decision
+//     D6), so a changed set ends up exactly as desired whatever it held, and
+//     the ruleset generation is re-checked right before the batch is sent
+//     (sendElements), exactly as for a plan made from the kernel.
+//
+// Elements that expired since the remembered apply are dropped from it
+// before comparing (the kernel removed them by their per-element timeout).
+//
+// Planning from the kernel (PlannedKernel) otherwise: on the first apply in
+// this process, after a failed apply or ForgetState, when the marker differs
+// or cannot be read. The table is read with the same machinery as Current
+// (dumps bracketed by ruleset generation reads, retried until consistent),
+// plus set comments, set timeout flags, element timeouts and the marker.
+//
+// # The comparison
+//
+// The update is element-only when the structure is equal, where structure is
+// everything except set elements (and their expiries) and the marker:
+//
+//   - Normalize(rs) and the observed IR are compared with set elements
 //     stripped: table, sets (order, names, families, sizes), chains (order,
 //     names, hooks, priorities, policies) and every rule as decoded;
-//   - set comments (not part of Current) are compared separately;
+//   - set comments (not part of Current) are compared separately, and so is
+//     each set's timeout flag (a set gaining its first or losing its last
+//     expiring element changes structure);
 //   - the read-back must contain nothing the IR cannot express: no rule
 //     that does not decode (UnrecognizedVerdict), no set with flags or key
-//     types compile does not create (map, timeout, constant, ...), no base
-//     chain of another type, and a regular marker chain must exist (the
-//     batch flushes and refills it).
+//     types compile does not create (map, default timeout, constant, ...),
+//     no base chain of another type, and a regular marker chain must exist
+//     (the batch flushes and refills it).
+//
+// A set is rewritten when its prefixes differ or an element's expiry
+// differs (exactly, from memory; by more than expiryTolerance, from the
+// kernel, which only reports the time left).
 //
 // The desired set sizes are also checked against the element counts first:
 // a set that would overflow is left to the full path (where the kernel
-// rejects it atomically, reporting ApplyError).
+// rejects it atomically, reporting ApplyError). Finally, if the sets to
+// rewrite hold most of the ruleset's elements
+// (Options.ElementSyncMaxChangePercent), a full replace is chosen instead.
 //
-// Any read error yields an error; the caller falls back to a full replace.
-func (a *Applier) planElements(rs *ir.Ruleset, p *program, gen string) (*elemPlan, error) {
+// Any read error of the kernel planning yields an error; the caller falls
+// back to a full replace.
+func (a *Applier) planElements(rs *ir.Ruleset, p *program, gen string, now time.Time) (*elemPlan, error) {
 	for i, s := range rs.Sets {
 		if s.Size > 0 && len(p.sets[i].elems) > int(s.Size) {
 			return &elemPlan{full: fmt.Sprintf("set %q: %d interval elements exceed its size %d", s.Name, len(p.sets[i].elems), s.Size)}, nil
@@ -120,6 +237,15 @@ func (a *Applier) planElements(rs *ir.Ruleset, p *program, gen string) (*elemPla
 		return nil, fmt.Errorf("netlink: %w", err)
 	}
 	defer func() { _ = c.CloseLasting() }()
+	if a.mem != nil {
+		marker, rgen, err := snapshotGen(c, func() (string, error) { return a.readGeneration(c) })
+		if err == nil && marker == a.mem.gen {
+			cur, info := a.mem.view(now)
+			pl := a.planAgainst(cur, info, rs, gen, 0)
+			pl.rulesetGen, pl.source = rgen, PlannedMemory
+			return pl, nil
+		}
+	}
 	type state struct {
 		cur  *ir.Ruleset
 		info *kernelInfo
@@ -131,39 +257,81 @@ func (a *Applier) planElements(rs *ir.Ruleset, p *program, gen string) (*elemPla
 	if err != nil {
 		return nil, err
 	}
-	cur, info := st.cur, st.info
+	pl := a.planAgainst(st.cur, st.info, rs, gen, expiryTolerance)
+	pl.rulesetGen, pl.source = rgen, PlannedKernel
+	return pl, nil
+}
+
+// planAgainst compares rs with an observed table (see planElements).
+// tolerance is how far element expiries may differ and still be equal.
+func (a *Applier) planAgainst(cur *ir.Ruleset, info *kernelInfo, rs *ir.Ruleset, gen string, tolerance time.Duration) *elemPlan {
 	switch {
 	case cur == nil:
-		return &elemPlan{full: "table does not exist"}, nil
+		return &elemPlan{full: "table does not exist"}
 	case len(info.anomalies) > 0:
-		return &elemPlan{full: "kernel table has objects this package does not create: " + strings.Join(info.anomalies, "; ")}, nil
+		return &elemPlan{full: "kernel table has objects this package does not create: " + strings.Join(info.anomalies, "; ")}
 	case info.unrecognized > 0:
-		return &elemPlan{full: fmt.Sprintf("%d unrecognized rule(s) in the kernel table", info.unrecognized)}, nil
+		return &elemPlan{full: fmt.Sprintf("%d unrecognized rule(s) in the kernel table", info.unrecognized)}
 	case !info.metaChain:
-		return &elemPlan{full: "marker chain " + MetaChain + " missing"}, nil
+		return &elemPlan{full: "marker chain " + MetaChain + " missing"}
 	}
 	want := Normalize(rs)
 	if d := structureDiff(cur, want); d != "" {
-		return &elemPlan{full: "structure differs: " + d}, nil
+		return &elemPlan{full: "structure differs: " + d}
 	}
 	for _, s := range rs.Sets {
 		if got := info.setComments[s.Name]; got != s.Comment {
-			return &elemPlan{full: fmt.Sprintf("set %q comment differs", s.Name)}, nil
+			return &elemPlan{full: fmt.Sprintf("set %q comment differs", s.Name)}
+		}
+		if got := info.timeoutSets[s.Name]; got != s.HasTimeouts() {
+			return &elemPlan{full: fmt.Sprintf("set %q: timeout flag differs (kernel %v, desired %v)", s.Name, got, s.HasTimeouts())}
 		}
 	}
-	pl := &elemPlan{rulesetGen: rgen}
+	pl := &elemPlan{}
 	for i := range want.Sets {
-		if !slices.Equal(cur.Sets[i].Elements, want.Sets[i].Elements) {
+		if !slices.Equal(cur.Sets[i].Elements, want.Sets[i].Elements) ||
+			!expiriesEqual(info.expires[rs.Sets[i].Name], rs.Sets[i].Expires, tolerance) {
 			pl.changed = append(pl.changed, i)
 		}
 	}
 	pl.noop = len(pl.changed) == 0 && info.marker == gen
-	return pl, nil
+	if pct := a.opts.ElementSyncMaxChangePercent; pct < 100 && len(pl.changed) > 0 {
+		total, written := 0, 0
+		for _, s := range rs.Sets {
+			total += len(s.Elements)
+		}
+		for _, i := range pl.changed {
+			written += len(rs.Sets[i].Elements)
+		}
+		if total > ElementSyncFallbackFloor && written*100 >= pct*total {
+			pl.full = fmt.Sprintf("most elements changed (%d%%: the changed sets hold %d of %d elements; threshold %d%%)",
+				written*100/total, written, total, pct)
+		}
+	}
+	return pl
 }
 
-// structureDiff compares two normalized rulesets ignoring set elements. It
-// returns "" if they are equal, otherwise a short description of the first
-// difference.
+// expiriesEqual compares per-element expiries: the same elements expire, at
+// times at most tolerance apart.
+func expiriesEqual(got, want map[netip.Prefix]time.Time, tolerance time.Duration) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for p, w := range want {
+		g, ok := got[p]
+		if !ok {
+			return false
+		}
+		if d := g.Sub(w); d > tolerance || d < -tolerance {
+			return false
+		}
+	}
+	return true
+}
+
+// structureDiff compares two normalized rulesets ignoring set elements (and
+// their expiries). It returns "" if they are equal, otherwise a short
+// description of the first difference.
 func structureDiff(cur, want *ir.Ruleset) string {
 	if cur.Table != want.Table {
 		return fmt.Sprintf("table %q vs %q", cur.Table, want.Table)
@@ -174,6 +342,7 @@ func structureDiff(cur, want *ir.Ruleset) string {
 	for i := range want.Sets {
 		c, w := cur.Sets[i], want.Sets[i]
 		c.Elements, w.Elements = nil, nil
+		c.Expires, w.Expires = nil, nil
 		if !reflect.DeepEqual(c, w) {
 			return fmt.Sprintf("set %d: kernel %q (family %d, size %d), desired %q (family %d, size %d)",
 				i, c.Name, c.Family, c.Size, w.Name, w.Family, w.Size)
@@ -207,17 +376,19 @@ var errRaced = errors.New("ruleset changed between reading and writing")
 // is now in effect; otherwise reason says why the caller must do a full
 // replace. err is only returned for context cancellation. st carries
 // ReadDuration in every case.
-func (a *Applier) applyElements(ctx context.Context, rs *ir.Ruleset, p *program, gen string) (st ApplyStats, done bool, reason string, err error) {
+func (a *Applier) applyElements(ctx context.Context, rs *ir.Ruleset, p *program, gen string, now time.Time) (st ApplyStats, done bool, reason string, err error) {
 	for attempt := 1; ; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return st, false, "", err
 		}
 		t0 := time.Now()
-		pl, err := a.planElements(rs, p, gen)
+		pl, err := a.planElements(rs, p, gen, now)
 		st.ReadDuration += time.Since(t0)
 		if err != nil {
+			st.Planned = PlannedKernel
 			return st, false, "reading kernel state: " + err.Error(), nil
 		}
+		st.Planned = pl.source
 		if pl.full != "" {
 			return st, false, pl.full, nil
 		}

@@ -28,7 +28,10 @@
 //	}
 package ir
 
-import "net/netip"
+import (
+	"net/netip"
+	"time"
+)
 
 // Family of a set's elements.
 type Family int
@@ -64,7 +67,77 @@ type Set struct {
 	Family   Family
 	Size     uint32 // explicit set size; 0 = let the emitter pick
 	Elements []netip.Prefix
-	Comment  string
+	// Expires is the absolute expiry of the elements that have one (list
+	// entries with `# expires=...`, spec 4.3); keys must be in Elements,
+	// elements not in the map are permanent. Nil when nothing expires.
+	//
+	// Emitters: a set with at least one expiring element is created with
+	// the timeout flag (`flags interval,timeout`; part of the set's
+	// structure) and each such element gets a per-element timeout of
+	// (expiry - now) at the time it is written, so the kernel removes it on
+	// time even if the agent is not running. Elements whose expiry has
+	// passed must never be written (a zero timeout would mean "permanent");
+	// emitters apply Unexpired first.
+	Expires map[netip.Prefix]time.Time `json:",omitempty"`
+	Comment string
+}
+
+// HasTimeouts reports whether s has expiring elements (and therefore needs
+// the timeout flag).
+func (s *Set) HasTimeouts() bool { return len(s.Expires) > 0 }
+
+// Unexpired returns rs without the set elements whose expiry is at or before
+// now (and with those dropped from Expires; a set left without expiring
+// elements gets Expires nil, so it loses the timeout flag). Sets without
+// expiring elements are shared with rs, not copied; rs is not modified. It
+// returns rs itself when nothing in it has expired at now.
+func Unexpired(rs *Ruleset, now time.Time) *Ruleset {
+	if rs == nil {
+		return nil
+	}
+	expired := false
+	for i := range rs.Sets {
+		for _, t := range rs.Sets[i].Expires {
+			if !t.After(now) {
+				expired = true
+				break
+			}
+		}
+	}
+	if !expired {
+		return rs
+	}
+	out := *rs
+	out.Sets = make([]Set, len(rs.Sets))
+	for i, s := range rs.Sets {
+		if !s.HasTimeouts() {
+			out.Sets[i] = s
+			continue
+		}
+		var exp map[netip.Prefix]time.Time
+		elems := make([]netip.Prefix, 0, len(s.Elements))
+		for _, p := range s.Elements {
+			t, ok := s.Expires[p]
+			if !ok {
+				elems = append(elems, p)
+				continue
+			}
+			if !t.After(now) {
+				continue
+			}
+			if exp == nil {
+				exp = make(map[netip.Prefix]time.Time, len(s.Expires))
+			}
+			exp[p] = t
+			elems = append(elems, p)
+		}
+		if len(elems) == 0 {
+			elems = nil
+		}
+		s.Elements, s.Expires = elems, exp
+		out.Sets[i] = s
+	}
+	return &out
 }
 
 // Chain is a base chain (Hook != "") or a regular chain.

@@ -38,6 +38,10 @@ const (
 	DefaultMaxKills = 5000
 )
 
+// DefaultWatchInterval is trigger.interval for the watch trigger: the
+// blocking query wait and the longest time between two reconciles.
+const DefaultWatchInterval = 5 * time.Minute
+
 // AllRevocationMethods is the default local revocation.methods.
 var AllRevocationMethods = []string{RevokeRules, RevokeConntrack, RevokeSockets}
 
@@ -46,7 +50,7 @@ const (
 	SourceFile   = "file"
 	SourceHTTP   = "http"
 	SourceS3     = "s3"
-	SourceConsul = "consul" // later, not yet implemented
+	SourceConsul = "consul"
 )
 
 // Backends.
@@ -70,6 +74,9 @@ type AgentFlags struct {
 	SourceEndpoint         string         // --source-endpoint (s3)
 	SourcePathStyle        *bool          // --source-path-style (s3)
 	SourceProfile          string         // --source-profile (s3)
+	SourceConsulTokenFile  string         // --source-consul-token-file
+	SourceConsulCAFile     string         // --source-consul-ca-file
+	SourceConsulDatacenter string         // --source-consul-datacenter
 	TriggerType            string         // --trigger
 	TriggerInterval        *time.Duration // --interval
 	JitterPercent          *int           // --jitter-percent
@@ -119,7 +126,7 @@ type AgentFlags struct {
 //	NFSYNC_ENVIRONMENT               environment
 //	NFSYNC_MODE                      mode ("filter")
 //	NFSYNC_BACKEND                   backend ("nftables")
-//	NFSYNC_SOURCE_TYPE               source.type ("file" | "http" | "s3")
+//	NFSYNC_SOURCE_TYPE               source.type ("file" | "http" | "s3" | "consul")
 //	NFSYNC_SOURCE_URL                source.url
 //	NFSYNC_SOURCE_MANIFEST           source.manifest
 //	NFSYNC_SOURCE_TIMEOUT            source.timeout (Go duration, "30s")
@@ -127,7 +134,10 @@ type AgentFlags struct {
 //	NFSYNC_SOURCE_ENDPOINT           source.endpoint (s3)
 //	NFSYNC_SOURCE_PATH_STYLE         source.path_style (s3; true/false)
 //	NFSYNC_SOURCE_PROFILE            source.profile (s3)
-//	NFSYNC_TRIGGER_TYPE              trigger.type ("static" | "pull")
+//	NFSYNC_SOURCE_CONSUL_TOKEN_FILE  source.consul.token_file
+//	NFSYNC_SOURCE_CONSUL_CA_FILE     source.consul.ca_file
+//	NFSYNC_SOURCE_CONSUL_DATACENTER  source.consul.datacenter
+//	NFSYNC_TRIGGER_TYPE              trigger.type ("static" | "pull" | "watch")
 //	NFSYNC_TRIGGER_INTERVAL          trigger.interval (Go duration)
 //	NFSYNC_TRIGGER_JITTER_PERCENT    trigger.jitter_percent (integer)
 //	NFSYNC_PUBLIC_KEYS               signing.public_keys, "id:base64[,id:base64...]"
@@ -152,7 +162,9 @@ type AgentFlags struct {
 //	NFSYNC_REVOCATION_MAX_CONNTRACK_PERCENT
 //	                                 revocation.max_conntrack_percent (0-100)
 //
-// An empty variable counts as unset.
+// An empty variable counts as unset. The consul source also reads the
+// standard Consul variables CONSUL_HTTP_TOKEN, CONSUL_HTTP_TOKEN_FILE and
+// CONSUL_CACERT when it is opened (they are not part of the config).
 func LoadAgentConfig(path string, env map[string]string, flags AgentFlags) (*AgentConfig, error) {
 	cfg := &AgentConfig{}
 	var safe []safeOrigin
@@ -282,6 +294,9 @@ func applyEnv(c *AgentConfig, env map[string]string, errs *Errors) []safeOrigin 
 	str("NFSYNC_SOURCE_ENDPOINT", &c.Source.Endpoint)
 	boolean("NFSYNC_SOURCE_PATH_STYLE", &c.Source.PathStyle)
 	str("NFSYNC_SOURCE_PROFILE", &c.Source.Profile)
+	str("NFSYNC_SOURCE_CONSUL_TOKEN_FILE", &c.Source.Consul.TokenFile)
+	str("NFSYNC_SOURCE_CONSUL_CA_FILE", &c.Source.Consul.CAFile)
+	str("NFSYNC_SOURCE_CONSUL_DATACENTER", &c.Source.Consul.Datacenter)
 	str("NFSYNC_TRIGGER_TYPE", &c.Trigger.Type)
 	dur("NFSYNC_TRIGGER_INTERVAL", &c.Trigger.Interval)
 	integer("NFSYNC_TRIGGER_JITTER_PERCENT", &c.Trigger.JitterPercent)
@@ -371,6 +386,9 @@ func applyFlags(c *AgentConfig, f AgentFlags, errs *Errors) []safeOrigin {
 		c.Source.PathStyle = *f.SourcePathStyle
 	}
 	str(f.SourceProfile, &c.Source.Profile)
+	str(f.SourceConsulTokenFile, &c.Source.Consul.TokenFile)
+	str(f.SourceConsulCAFile, &c.Source.Consul.CAFile)
+	str(f.SourceConsulDatacenter, &c.Source.Consul.Datacenter)
 	str(f.TriggerType, &c.Trigger.Type)
 	dur(f.TriggerInterval, &c.Trigger.Interval, "--interval")
 	if f.JitterPercent != nil {
@@ -596,8 +614,8 @@ func canonicalPrefix(s string) (netip.Prefix, error) {
 
 // ApplyAgentDefaults fills unset fields with the defaults of spec 4.1/D7.
 // An empty source.type is inferred from source.url: "http://" or "https://"
-// gives "http", "s3://" gives "s3", anything else (a path or "file://")
-// gives "file".
+// gives "http", "s3://" gives "s3", "consul://" or "consul+https://" gives
+// "consul", anything else (a path or "file://") gives "file".
 func ApplyAgentDefaults(c *AgentConfig) {
 	def := func(dst *string, v string) {
 		if *dst == "" {
@@ -640,6 +658,8 @@ func ApplyAgentDefaults(c *AgentConfig) {
 			c.Source.Type = SourceHTTP
 		case strings.HasPrefix(u, "s3://"):
 			c.Source.Type = SourceS3
+		case IsConsulURL(u):
+			c.Source.Type = SourceConsul
 		default:
 			c.Source.Type = SourceFile
 		}
@@ -648,6 +668,9 @@ func ApplyAgentDefaults(c *AgentConfig) {
 	defDur(&c.Source.Timeout, DefaultSourceTimeout)
 
 	def(&c.Trigger.Type, TriggerPull)
+	if c.Trigger.Type == TriggerWatch {
+		defDur(&c.Trigger.Interval, DefaultWatchInterval)
+	}
 	defDur(&c.Trigger.Interval, DefaultPullInterval)
 	defInt(&c.Trigger.JitterPercent, DefaultJitterPercent)
 }
@@ -676,13 +699,11 @@ func ValidateAgentConfig(c *AgentConfig) error {
 	}
 
 	switch c.Source.Type {
-	case SourceFile, SourceHTTP, SourceS3:
-	case SourceConsul:
-		errs.addf("source.type", ErrNotImplemented, "%q is %v", c.Source.Type, ErrNotImplemented)
+	case SourceFile, SourceHTTP, SourceS3, SourceConsul:
 	case "":
 		errs.add("source.type", "must be set (or inferable from source.url)", nil)
 	default:
-		errs.addf("source.type", nil, "invalid source type %q: must be %q, %q or %q", c.Source.Type, SourceFile, SourceHTTP, SourceS3)
+		errs.addf("source.type", nil, "invalid source type %q: must be %q, %q, %q or %q", c.Source.Type, SourceFile, SourceHTTP, SourceS3, SourceConsul)
 	}
 	if strings.TrimSpace(c.Source.URL) == "" {
 		errs.add("source.url", "must not be empty", nil)
@@ -690,6 +711,7 @@ func ValidateAgentConfig(c *AgentConfig) error {
 		validateSourceURL(&c.Source, &errs)
 	}
 	validateS3Settings(&c.Source, &errs)
+	validateConsulSettings(&c.Source, &errs)
 	if m := c.Source.Manifest; m == "" || strings.ContainsAny(m, `/\`) || m == "." || m == ".." {
 		errs.addf("source.manifest", nil, "must be a plain file name, got %q", m)
 	}
@@ -700,12 +722,17 @@ func ValidateAgentConfig(c *AgentConfig) error {
 	switch c.Trigger.Type {
 	case TriggerStatic, TriggerPull:
 	case TriggerWatch:
-		errs.add("trigger.type", `"watch" is `+ErrNotImplemented.Error(), ErrNotImplemented)
+		// Only sources with blocking queries can be watched. Refusing the
+		// config (rather than silently polling) keeps "watch" meaning
+		// "changes arrive within seconds".
+		if c.Source.Type != "" && c.Source.Type != SourceConsul {
+			errs.addf("trigger.type", nil, "\"watch\" needs a source that supports blocking queries (source.type %q), not %q; use \"pull\"", SourceConsul, c.Source.Type)
+		}
 	default:
-		errs.addf("trigger.type", nil, "invalid trigger %q: must be %q or %q", c.Trigger.Type, TriggerStatic, TriggerPull)
+		errs.addf("trigger.type", nil, "invalid trigger %q: must be %q, %q or %q", c.Trigger.Type, TriggerStatic, TriggerPull, TriggerWatch)
 	}
-	if c.Trigger.Type == TriggerPull && (c.Trigger.Interval == nil || c.Trigger.Interval.Duration <= 0) {
-		errs.add("trigger.interval", "must be positive for the pull trigger", nil)
+	if (c.Trigger.Type == TriggerPull || c.Trigger.Type == TriggerWatch) && (c.Trigger.Interval == nil || c.Trigger.Interval.Duration <= 0) {
+		errs.addf("trigger.interval", nil, "must be positive for the %s trigger", c.Trigger.Type)
 	}
 	if j := c.Trigger.JitterPercent; j != nil && (*j < 0 || *j > 100) {
 		errs.addf("trigger.jitter_percent", nil, "must be 0-100, got %d", *j)

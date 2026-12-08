@@ -4,9 +4,11 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 
 	nft "github.com/google/nftables"
 	"github.com/google/nftables/expr"
+	"golang.org/x/sys/unix"
 )
 
 // fakeKernel is an in-memory stand-in for nf_tables that understands the
@@ -27,6 +29,25 @@ type fakeKernel struct {
 	onRulesetGen func()
 	// failList makes ListTablesOfFamily fail (read errors).
 	failList error
+	// clock, if set, is the kernel's time: elements with a timeout expire
+	// (GetSetElements reports the time left and omits expired elements).
+	// Without it, elements report their full timeout as left.
+	clock func() time.Time
+	// rejectTimeouts makes a Flush that creates a set with the timeout flag
+	// fail with EOPNOTSUPP (a kernel without timeout support).
+	rejectTimeouts bool
+	// reads counts GetSets and GetSetElements calls.
+	reads int
+	// pendingTimeoutSet: the pending batch creates a set with the timeout
+	// flag.
+	pendingTimeoutSet bool
+}
+
+func (k *fakeKernel) now() time.Time {
+	if k.clock == nil {
+		return time.Time{}
+	}
+	return k.clock()
 }
 
 type fakeTable struct {
@@ -38,6 +59,19 @@ type fakeTable struct {
 type fakeSet struct {
 	set   nft.Set
 	elems []nft.SetElement
+	// deadlines[i] is when elems[i] expires (zero: never).
+	deadlines []time.Time
+}
+
+func (fs *fakeSet) add(now time.Time, vs []nft.SetElement) {
+	for _, v := range vs {
+		var d time.Time
+		if fs.set.HasTimeout && v.Timeout != 0 {
+			d = now.Add(v.Timeout)
+		}
+		fs.elems = append(fs.elems, v)
+		fs.deadlines = append(fs.deadlines, d)
+	}
 }
 
 func newFakeKernel() *fakeKernel { return &fakeKernel{tables: map[string]*fakeTable{}} }
@@ -76,7 +110,12 @@ func (c *fakeConn) DelTable(t *nft.Table) {
 }
 
 func (c *fakeConn) AddSet(s *nft.Set, vals []nft.SetElement) error {
-	c.rec("add set %s %s id=%d anon=%v interval=%v n=%d", s.Table.Name, s.Name, s.ID, s.Anonymous, s.Interval, len(vals))
+	if s.HasTimeout {
+		c.k.pendingTimeoutSet = true
+		c.rec("add set %s %s id=%d anon=%v interval=%v timeout=true n=%d", s.Table.Name, s.Name, s.ID, s.Anonymous, s.Interval, len(vals))
+	} else {
+		c.rec("add set %s %s id=%d anon=%v interval=%v n=%d", s.Table.Name, s.Name, s.ID, s.Anonymous, s.Interval, len(vals))
+	}
 	cp := *s
 	vs := slices.Clone(vals)
 	c.queue(func(ts map[string]*fakeTable) error {
@@ -88,7 +127,9 @@ func (c *fakeConn) AddSet(s *nft.Set, vals []nft.SetElement) error {
 			cp.Name = fmt.Sprintf("__set%d", c.k.anonSeq)
 			c.k.anonSeq++
 		}
-		t.sets = append(t.sets, &fakeSet{set: cp, elems: vs})
+		fs := &fakeSet{set: cp}
+		fs.add(c.k.now(), vs)
+		t.sets = append(t.sets, fs)
 		return nil
 	})
 	return nil
@@ -105,7 +146,7 @@ func (c *fakeConn) SetAddElements(s *nft.Set, vals []nft.SetElement) error {
 		}
 		for _, fs := range t.sets {
 			if fs.set.Name == name {
-				fs.elems = append(fs.elems, vs...)
+				fs.add(c.k.now(), vs)
 				return nil
 			}
 		}
@@ -124,7 +165,7 @@ func (c *fakeConn) FlushSet(s *nft.Set) {
 		}
 		for _, fs := range t.sets {
 			if fs.set.Name == name && !fs.set.Anonymous {
-				fs.elems = nil
+				fs.elems, fs.deadlines = nil, nil
 				return nil
 			}
 		}
@@ -224,11 +265,16 @@ func (c *fakeConn) Flush() error {
 	c.rec("flush")
 	pending := c.k.pending
 	c.k.pending = nil
+	defer func() { c.k.pendingTimeoutSet = false }()
 	if c.k.beforeFlush != nil {
 		c.k.beforeFlush()
 	}
 	if c.k.failFlush != nil {
 		return c.k.failFlush
+	}
+	if c.k.rejectTimeouts && c.k.pendingTimeoutSet {
+		c.k.pendingTimeoutSet = false
+		return fmt.Errorf("conn.Receive: %w", unix.EOPNOTSUPP)
 	}
 	// Transaction: apply to a deep copy, commit only on success.
 	work := map[string]*fakeTable{}
@@ -248,7 +294,7 @@ func (c *fakeConn) Flush() error {
 func (t *fakeTable) clone() *fakeTable {
 	out := &fakeTable{chains: slices.Clone(t.chains), rules: map[string][]*nft.Rule{}}
 	for _, fs := range t.sets {
-		out.sets = append(out.sets, &fakeSet{set: fs.set, elems: slices.Clone(fs.elems)})
+		out.sets = append(out.sets, &fakeSet{set: fs.set, elems: slices.Clone(fs.elems), deadlines: slices.Clone(fs.deadlines)})
 	}
 	for n, rs := range t.rules {
 		out.rules[n] = slices.Clone(rs)
@@ -287,6 +333,7 @@ func (c *fakeConn) ListChainsOfTableFamily(nft.TableFamily) ([]*nft.Chain, error
 }
 
 func (c *fakeConn) GetSets(t *nft.Table) ([]*nft.Set, error) {
+	c.k.reads++
 	ft := c.k.tables[t.Name]
 	if ft == nil {
 		return nil, errors.New("ENOENT")
@@ -304,10 +351,25 @@ func (c *fakeConn) GetSetElements(s *nft.Set) ([]nft.SetElement, error) {
 	if ft == nil {
 		return nil, errors.New("ENOENT")
 	}
+	c.k.reads++
 	for _, fs := range ft.sets {
 		if fs.set.Name == s.Name {
+			var out []nft.SetElement
+			now := c.k.now()
+			for i, e := range fs.elems {
+				if d := fs.deadlines[i]; !d.IsZero() {
+					if c.k.clock != nil {
+						e.Expires = d.Sub(now)
+						if e.Expires <= 0 {
+							continue // expired (the kernel skips them in dumps)
+						}
+					} else {
+						e.Expires = e.Timeout
+					}
+				}
+				out = append(out, e)
+			}
 			// The kernel dumps rbtree sets in descending order.
-			out := slices.Clone(fs.elems)
 			slices.Reverse(out)
 			return out, nil
 		}

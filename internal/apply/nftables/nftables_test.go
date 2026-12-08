@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	nft "github.com/google/nftables"
 	"github.com/google/nftables/binaryutil"
@@ -66,7 +67,7 @@ func sampleRuleset() *ir.Ruleset {
 func TestPrefixesToElementsMatchesNft(t *testing.T) {
 	// Expected values from `nft --debug=netlink` (nftables 1.1.3) for
 	// elements = { 10.0.0.0/8, 192.168.1.0/24, 255.255.255.255/32 }.
-	got := prefixesToElements(pfx("192.168.1.0/24", "255.255.255.255/32", "10.0.0.0/8"))
+	got := prefixesToElements(pfx("192.168.1.0/24", "255.255.255.255/32", "10.0.0.0/8"), nil, time.Time{})
 	want := []nft.SetElement{
 		{Key: []byte{0, 0, 0, 0}, IntervalEnd: true},
 		{Key: []byte{10, 0, 0, 0}},
@@ -79,10 +80,10 @@ func TestPrefixesToElementsMatchesNft(t *testing.T) {
 		t.Fatalf("got %v\nwant %v", got, want)
 	}
 	// 0.0.0.0/0: a single open start element, no leading end marker.
-	if got := prefixesToElements(pfx("0.0.0.0/0")); !reflect.DeepEqual(got, []nft.SetElement{{Key: []byte{0, 0, 0, 0}}}) {
+	if got := prefixesToElements(pfx("0.0.0.0/0"), nil, time.Time{}); !reflect.DeepEqual(got, []nft.SetElement{{Key: []byte{0, 0, 0, 0}}}) {
 		t.Fatalf("0.0.0.0/0: got %v", got)
 	}
-	if got := prefixesToElements(nil); got != nil {
+	if got := prefixesToElements(nil, nil, time.Time{}); got != nil {
 		t.Fatalf("empty: got %v", got)
 	}
 }
@@ -102,9 +103,9 @@ func TestIntervalRoundTrip(t *testing.T) {
 		if ps[0].Addr().Is6() {
 			keyLen = 16
 		}
-		elems := prefixesToElements(ps)
+		elems := prefixesToElements(ps, nil, time.Time{})
 		r.Shuffle(len(elems), func(i, j int) { elems[i], elems[j] = elems[j], elems[i] })
-		got, err := elementsToPrefixes(elems, keyLen)
+		got, _, err := elementsToPrefixes(elems, keyLen)
 		if err != nil {
 			t.Fatalf("%v: %v", ps, err)
 		}
@@ -132,7 +133,7 @@ func TestRangeToPrefixes(t *testing.T) {
 
 func ruleExprs(t *testing.T, rs *ir.Ruleset, chain string, idx int) ruleProgram {
 	t.Helper()
-	p, err := compile(rs, "g")
+	p, err := compile(rs, "g", time.Time{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -296,7 +297,7 @@ func TestDecodeRoundTrip(t *testing.T) {
 		{Match: ir.Match{L4Proto: ir.ICMP, ICMPTypes: []string{"echo-request", "destination-unreachable"}}, Verdict: ir.Accept},
 	}
 	rs.Chains[1].Rules = append(rs.Chains[1].Rules, extra...)
-	p, err := compile(rs, "g")
+	p, err := compile(rs, "g", time.Time{})
 	if err != nil {
 		t.Fatal(err)
 	}

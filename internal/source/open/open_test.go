@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/shadowdao/nfsync/internal/config"
+	"github.com/shadowdao/nfsync/internal/source/consulsrc"
 	"github.com/shadowdao/nfsync/internal/source/file"
 	"github.com/shadowdao/nfsync/internal/source/httpsrc"
 	"github.com/shadowdao/nfsync/internal/source/open"
@@ -47,6 +48,8 @@ func TestSource(t *testing.T) {
 		{config.SourceConfig{URL: "http://example.com/"}, "http"},
 		{config.SourceConfig{URL: "s3://bucket/prod/", Region: "eu-west-1"}, "s3"},
 		{config.SourceConfig{Type: "s3", URL: "s3://bucket", Endpoint: "http://minio:9000", PathStyle: true}, "s3"},
+		{config.SourceConfig{URL: "consul://127.0.0.1:8500/nfsync/prod/"}, "consul"},
+		{config.SourceConfig{Type: "consul", URL: "consul+https://consul:8501/x/", Consul: config.ConsulSourceConfig{Datacenter: "dc1"}}, "consul"},
 	} {
 		s, err := open.Source(ctx, tc.cfg, open.Options{})
 		if err != nil {
@@ -61,6 +64,8 @@ func TestSource(t *testing.T) {
 			got = "http"
 		case *s3src.Source:
 			got = "s3"
+		case *consulsrc.Source:
+			got = "consul"
 		}
 		if got != tc.want {
 			t.Errorf("%+v: got %T, want %s", tc.cfg, s, tc.want)
@@ -74,7 +79,8 @@ func TestSource(t *testing.T) {
 
 	for _, bad := range []config.SourceConfig{
 		{Type: "ftp", URL: "ftp://x"},
-		{Type: "consul", URL: "consul://x"},
+		{Type: "consul", URL: "http://x"},
+		{Type: "consul", URL: "consul+https://x/", Consul: config.ConsulSourceConfig{CAFile: "/nonexistent/ca.pem"}},
 		{Type: "http", URL: "ftp://x"},
 		{Type: "s3", URL: "s3://Bad_Bucket"},
 		{Type: "file", URL: ""},
@@ -98,7 +104,7 @@ func TestOverride(t *testing.T) {
 			t.Errorf("Override(%q): %v", u, err)
 		}
 	}
-	bad := []string{"relative/dir", "ftp://x/y", "gs://bucket/x", "consul://x", "https://", "http://x/?q=1", "s3://B/", "file://remote/x"}
+	bad := []string{"relative/dir", "ftp://x/y", "gs://bucket/x", "consul://x", "consul+https://x/y/", "https://", "http://x/?q=1", "s3://B/", "file://remote/x"}
 	for _, u := range bad {
 		if _, err := open.Override(ctx, u, main, open.Options{}); err == nil {
 			t.Errorf("Override(%q) accepted", u)
