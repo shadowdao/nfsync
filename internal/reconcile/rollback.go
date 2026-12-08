@@ -63,11 +63,12 @@ type saved struct {
 	lastSizes  map[string]int
 	listStatus map[string]report.ListStatus
 	status     report.Status
+	view       *appliedView
 }
 
 func (a *Agent) saveLocked() saved {
 	return saved{applied: a.applied, current: a.current, lastSizes: a.lastSizes,
-		listStatus: a.listStatus, status: a.d.Reporter.Snapshot()}
+		listStatus: a.listStatus, status: a.d.Reporter.Snapshot(), view: a.view}
 }
 
 func (a *Agent) rollbackWindow() time.Duration {
@@ -290,6 +291,7 @@ func (a *Agent) rollbackLocked(ctx context.Context, prev saved, des *desired, sh
 	}
 
 	a.current, a.lastSizes, a.listStatus = prev.current, prev.lastSizes, prev.listStatus
+	a.view = prev.view
 	now := a.d.Now()
 	ev := &report.RollbackEvent{At: now, Version: version, ManifestSHA256: sha, Reason: reason, Retry: interrupted}
 	a.d.Reporter.Update(func(s *report.Status) {

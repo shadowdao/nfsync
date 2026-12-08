@@ -341,9 +341,31 @@ cp lists/office-vpn.txt "release/lists/office-vpn.$sha.txt"
 | `deny`, `allow` | List names from `lists`. Both may be set: deny is checked first and always wins. |
 | `on_failure` | `closed` (default) or `open`, applied when `max_staleness` is exceeded. `open` is only accepted by agents with `allow_fail_open: true`; others reject the whole manifest. |
 | `max_staleness` | Optional. If the agent hasn't reached the source for this long, the policy switches to `on_failure`. For a `deny_listed` policy, **closed means its ports are dropped entirely**. |
+| `revocation` | Optional. How established connections of newly blocked sources are cut; see below. |
 
 Per packet on a policy's ports: safe list → deny lists (drop) → allow lists (accept) → the mode's
 default.
+
+#### Revocation
+
+When a manifest blocks a source that the previous one allowed (added to a deny list, removed from an
+`allow_listed` policy's allow list, a new policy on a port), agents cut its established
+connections: the rules drop its next packet, the agent deletes the flow's conntrack entries and
+destroys the server's TCP socket (the client gets a reset). Per policy:
+
+```json
+"revocation": { "drop_established": true, "methods": ["rules", "conntrack", "sockets"], "max_kills": 5000 }
+```
+
+| Field | Default | Description |
+|---|---|---|
+| `drop_established` | `true` | `false` keeps only the rules: no conntrack/socket kills, for long uploads or streams. Their packets are still dropped. |
+| `methods` | all | Subset of `rules`, `conntrack`, `sockets`. Intersected with the agent's local `revocation.methods`: a manifest can only narrow it. `rules` is always in force. |
+| `max_kills` | `5000` | If more flows or sockets would be killed for this policy in one apply, none are (the block still applies) and agents flag the policy in `/status`. Agents may also cap kills at a share of their conntrack table. |
+
+The safe list and the agent's own connections are never killed. Kills happen right after a list
+update, and only after the rollback window for structural changes; a rollback does not restore
+killed connections. See [agent configuration](agent-config.md#revocation).
 
 ### Lists
 

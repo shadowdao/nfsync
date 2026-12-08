@@ -41,9 +41,13 @@ type Status struct {
 	LastRollback      *RollbackEvent    `json:"last_rollback,omitempty"`
 	Lists             []ListStatus      `json:"lists,omitempty"`
 	LastApplyMode     string            `json:"last_apply_mode,omitempty"` // full | elements | noop
-	FlowsKilled       uint64            `json:"flows_killed_last_apply"`
-	SocketsKilled     uint64            `json:"sockets_killed_last_apply"`
-	AgentVersion      string            `json:"agent_version"`
+	// FlowsKilled and SocketsKilled are the totals of the last revocation
+	// run (spec section 8), i.e. of the last apply or staleness transition
+	// that newly blocked sources. Details are in Revocation.LastRun.
+	FlowsKilled   uint64            `json:"flows_killed_last_apply"`
+	SocketsKilled uint64            `json:"sockets_killed_last_apply"`
+	Revocation    *RevocationStatus `json:"revocation,omitempty"`
+	AgentVersion  string            `json:"agent_version"`
 }
 
 // RollbackEvent describes the last structural change the rollback timer
@@ -56,6 +60,58 @@ type RollbackEvent struct {
 	// Retry is true when the same manifest will be tried again (the window
 	// was interrupted by shutdown rather than failing a check).
 	Retry bool `json:"retry,omitempty"`
+}
+
+// RevocationStatus describes the revocation layers (spec section 8): local
+// settings, detected capabilities, and the last run.
+type RevocationStatus struct {
+	Enabled bool `json:"enabled"`
+	// Methods is the local allow-list (revocation.methods).
+	Methods   []string       `json:"methods"`
+	Conntrack Capability     `json:"conntrack"`
+	Sockets   Capability     `json:"sockets"`
+	LastRun   *RevocationRun `json:"last_run,omitempty"`
+}
+
+// Capability is the result of probing one kill layer at startup.
+type Capability struct {
+	Supported bool   `json:"supported"`
+	Detail    string `json:"detail,omitempty"`
+}
+
+// RevocationRun is one revocation pass after an apply.
+type RevocationRun struct {
+	At            time.Time `json:"at"`
+	Trigger       string    `json:"trigger"` // apply | staleness
+	ConfigVersion uint64    `json:"config_version"`
+	DurationMS    float64   `json:"duration_ms"`
+	FlowsKilled   int       `json:"flows_killed"`
+	SocketsKilled int       `json:"sockets_killed"`
+	// ConntrackEntries is the conntrack table size seen by this run (0 if
+	// it was not read).
+	ConntrackEntries int `json:"conntrack_entries,omitempty"`
+	// Policies lists the policies that had flows or sockets to kill.
+	Policies []PolicyRevocation `json:"policies,omitempty"`
+	Errors   []string           `json:"errors,omitempty"`
+}
+
+// PolicyRevocation is one policy's part of a revocation run.
+type PolicyRevocation struct {
+	Name string `json:"name"`
+	// Methods are the effective methods (local ∩ manifest; empty when
+	// drop_established is false).
+	Methods []string `json:"methods"`
+	// Flows and Sockets are the candidates found; FlowsKilled and
+	// SocketsKilled what was actually removed.
+	Flows         int `json:"flows"`
+	Sockets       int `json:"sockets"`
+	FlowsKilled   int `json:"flows_killed"`
+	SocketsKilled int `json:"sockets_killed"`
+	// Skipped says why nothing was killed: "max_kills" or
+	// "max_conntrack_percent" (blast-radius limits; Limit is the limit
+	// that was exceeded). The block itself (rules) is in force regardless.
+	Skipped string `json:"skipped,omitempty"`
+	Limit   int    `json:"limit,omitempty"`
 }
 
 // ListStatus describes one applied list and its change in the last apply
@@ -106,6 +162,17 @@ func (r *Reporter) Snapshot() Status {
 	s.Policies = append([]PolicyStatus(nil), s.Policies...)
 	s.Warnings = append([]string(nil), s.Warnings...)
 	s.Lists = append([]ListStatus(nil), s.Lists...)
+	if s.Revocation != nil {
+		rv := *s.Revocation
+		rv.Methods = append([]string(nil), rv.Methods...)
+		if rv.LastRun != nil {
+			lr := *rv.LastRun
+			lr.Policies = append([]PolicyRevocation(nil), lr.Policies...)
+			lr.Errors = append([]string(nil), lr.Errors...)
+			rv.LastRun = &lr
+		}
+		s.Revocation = &rv
+	}
 	if s.SourceLastSuccess != nil {
 		s.StaleSeconds = int64(r.now().Sub(*s.SourceLastSuccess) / time.Second)
 	}

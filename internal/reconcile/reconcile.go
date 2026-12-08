@@ -26,6 +26,7 @@ import (
 	"github.com/shadowdao/nfsync/internal/lists"
 	"github.com/shadowdao/nfsync/internal/render"
 	"github.com/shadowdao/nfsync/internal/report"
+	"github.com/shadowdao/nfsync/internal/revoke"
 	"github.com/shadowdao/nfsync/internal/sign"
 	"github.com/shadowdao/nfsync/internal/source"
 	"github.com/shadowdao/nfsync/internal/state"
@@ -51,6 +52,15 @@ type Deps struct {
 	// daemon wires it to GET /healthz on its own listen address. Nil skips
 	// it (tests, run --once). It must not call into the Agent.
 	HealthCheck func(ctx context.Context) error
+	// Revoker, if set, kills established flows of newly blocked sources
+	// after an apply (spec section 8). Nil: rules only.
+	Revoker Revoker
+}
+
+// Revoker is the revocation layer (implemented by revoke.Revoker).
+type Revoker interface {
+	Run(ctx context.Context, oldState, newState *revoke.View, trigger string) *report.RevocationRun
+	Status() report.RevocationStatus
 }
 
 // Agent holds the in-memory view of what is applied.
@@ -65,6 +75,7 @@ type Agent struct {
 	sourceOK     time.Time // last successful contact with the source
 	lastSizes    map[string]int
 	listStatus   map[string]report.ListStatus // by list name, from the last apply
+	view         *appliedView                 // what a.applied enforces, for revocation (nil = baseline)
 
 	// rejected holds manifests (sha256 of their bytes) that failed the
 	// rollback self-check; they are not applied again. Memory only: a
@@ -116,6 +127,7 @@ func (a *Agent) ApplyBaseline(ctx context.Context) error {
 		return fmt.Errorf("apply baseline: %w", err)
 	}
 	a.current = nil
+	a.view = nil
 	a.d.Reporter.Update(func(s *report.Status) {
 		s.Configured = false
 		s.Enforcement = report.EnforcementBaseline
@@ -168,12 +180,16 @@ func (a *Agent) Reconcile(ctx context.Context) error {
 	// Staleness may have changed policy states even when nothing new arrived.
 	// Skipped when shutting down.
 	if a.current != nil && ctx.Err() == nil {
+		before := a.view
 		if serr := a.enforceLocked(ctx, a.current); serr != nil {
 			a.d.Log.Error("re-enforce failed", "err", serr)
 			a.d.Reporter.SetError(serr)
 			if err == nil {
 				err = serr
 			}
+		} else {
+			// e.g. a policy failing closed (never one failing open).
+			a.revokeLocked(ctx, before, revoke.TriggerStaleness)
 		}
 	}
 	return err
@@ -235,6 +251,9 @@ func (a *Agent) reconcileLocked(ctx context.Context) error {
 		}
 		a.d.Log.Info("self-check passed", "version", des.manifest.Version)
 	}
+	// Revocation runs once the change is final: right after an element-only
+	// apply, after the rollback window for a structural one (spec 8, 9).
+	a.revokeLocked(ctx, prev.view, revoke.TriggerApply)
 	a.generation++
 	if err := a.d.Store.Save(state.Bundle{
 		Manifest:    des.manifestRaw,
@@ -442,6 +461,7 @@ func (a *Agent) enforceLocked(ctx context.Context, des *desired) error {
 	}
 	listStats := a.listStats(des) // before a.current moves to des
 	a.current = des
+	a.view = newAppliedView(in, des)
 	sizes := make(map[string]int, len(des.listsByName))
 	for n, l := range des.listsByName {
 		sizes[n] = l.Len()

@@ -182,6 +182,31 @@ type AgentConfig struct {
 	// Rollback configures the self-check run after structural changes
 	// (spec section 9, D7).
 	Rollback RollbackConfig `json:"rollback,omitempty"`
+	// Revocation limits how established flows of newly blocked sources
+	// are killed (spec section 8). The manifest's per-policy revocation
+	// settings can only narrow these.
+	Revocation RevocationConfig `json:"revocation,omitempty"`
+}
+
+// RevocationConfig is the agent-local part of revocation (spec section 8).
+//
+// After an apply that newly blocks sources on a policy port, the agent
+// deletes their conntrack entries ("conntrack") and destroys the matching
+// local TCP sockets ("sockets"); rule ordering ("rules") already drops the
+// next packet and is always on. The effective methods of a policy are the
+// intersection of Methods and the policy's revocation.methods.
+type RevocationConfig struct {
+	// Enabled turns killing of established flows on or off. Default true.
+	// When false only "rules" applies.
+	Enabled *bool `json:"enabled,omitempty"`
+	// Methods is the local allow-list of revocation methods: any of
+	// "rules", "conntrack", "sockets". Default all three.
+	Methods []string `json:"methods,omitempty"`
+	// MaxConntrackPercent skips the kill for a policy whose flows to kill
+	// exceed this percentage of the conntrack table (never limiting fewer
+	// than 100 flows). Default 20; 0 disables this limit (max_kills of the
+	// manifest still applies).
+	MaxConntrackPercent *int `json:"max_conntrack_percent,omitempty"`
 }
 
 // RollbackConfig configures the rollback timer (spec section 9, D7).

@@ -19,6 +19,32 @@
         "public_key"
       ]
     },
+    "RevocationConfig": {
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "methods": {
+          "items": {
+            "type": "string",
+            "enum": [
+              "rules",
+              "conntrack",
+              "sockets"
+            ]
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
+        "max_conntrack_percent": {
+          "type": "integer",
+          "maximum": 100,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "type": "object"
+    },
     "RollbackConfig": {
       "properties": {
         "window": {
@@ -229,6 +255,9 @@
     },
     "rollback": {
       "$ref": "#/$defs/RollbackConfig"
+    },
+    "revocation": {
+      "$ref": "#/$defs/RevocationConfig"
     }
   },
   "additionalProperties": false,

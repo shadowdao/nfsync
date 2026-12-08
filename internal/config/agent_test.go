@@ -47,6 +47,8 @@ func TestLoadAgentConfigDefaults(t *testing.T) {
 		AllowlistShrinkPercent: new(50),
 		Rollback: RollbackConfig{Window: &Duration{30 * time.Second}, CheckInterval: &Duration{5 * time.Second},
 			CommandTimeout: &Duration{10 * time.Second}},
+		Revocation: RevocationConfig{Enabled: new(true), Methods: []string{"rules", "conntrack", "sockets"},
+			MaxConntrackPercent: new(20)},
 	}
 	if !reflect.DeepEqual(cfg, want) {
 		t.Errorf("got  %+v\nwant %+v", cfg, want)
@@ -437,6 +439,44 @@ func TestLoadAgentConfigRollback(t *testing.T) {
 		}
 		if !reflect.DeepEqual(cfg.Rollback.Command, want) || cfg.Rollback.Window.Duration != 2*time.Second {
 			t.Errorf("env %q: rollback = %+v", spec, cfg.Rollback)
+		}
+	}
+}
+
+func TestLoadAgentConfigRevocation(t *testing.T) {
+	base := map[string]string{
+		"NFSYNC_ENVIRONMENT": "prod",
+		"NFSYNC_SOURCE_URL":  "/srv/nfsync",
+		"NFSYNC_PUBLIC_KEYS": "k1:" + testKey,
+	}
+	env := func(kv ...string) map[string]string {
+		m := map[string]string{}
+		for k, v := range base {
+			m[k] = v
+		}
+		for i := 0; i < len(kv); i += 2 {
+			m[kv[i]] = kv[i+1]
+		}
+		return m
+	}
+	cfg, err := LoadAgentConfig("", env("NFSYNC_REVOCATION_ENABLED", "false",
+		"NFSYNC_REVOCATION_METHODS", "rules, conntrack", "NFSYNC_REVOCATION_MAX_CONNTRACK_PERCENT", "5"), AgentFlags{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rv := cfg.Revocation
+	if *rv.Enabled || !reflect.DeepEqual(rv.Methods, []string{"rules", "conntrack"}) || *rv.MaxConntrackPercent != 5 {
+		t.Errorf("revocation %+v", rv)
+	}
+	for _, bad := range [][]string{
+		{"NFSYNC_REVOCATION_METHODS", "rules,ss"},
+		{"NFSYNC_REVOCATION_METHODS", "rules,rules"},
+		{"NFSYNC_REVOCATION_MAX_CONNTRACK_PERCENT", "101"},
+		{"NFSYNC_REVOCATION_ENABLED", "maybe"},
+	} {
+		_, err := LoadAgentConfig("", env(bad...), AgentFlags{})
+		if err == nil || !strings.Contains(err.Error(), "revocation") && !strings.Contains(err.Error(), "REVOCATION") {
+			t.Errorf("%v: err %v", bad, err)
 		}
 	}
 }

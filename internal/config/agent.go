@@ -32,7 +32,14 @@ const (
 	DefaultRollbackWindow         = 30 * time.Second
 	DefaultRollbackCheckInterval  = 5 * time.Second
 	DefaultRollbackCommandTimeout = 10 * time.Second
+	// DefaultMaxConntrackPercent is revocation.max_conntrack_percent.
+	DefaultMaxConntrackPercent = 20
+	// DefaultMaxKills is a policy's revocation.max_kills when unset (D7).
+	DefaultMaxKills = 5000
 )
+
+// AllRevocationMethods is the default local revocation.methods.
+var AllRevocationMethods = []string{RevokeRules, RevokeConntrack, RevokeSockets}
 
 // Source types.
 const (
@@ -78,7 +85,10 @@ type AgentFlags struct {
 	RollbackCheckInterval  *time.Duration // --rollback-check-interval
 	RollbackCommandTimeout *time.Duration // --rollback-command-timeout
 	// RollbackCommand: JSON array or space-separated words (--rollback-command).
-	RollbackCommand string
+	RollbackCommand               string
+	RevocationEnabled             *bool  // --revocation-enabled
+	RevocationMethods             string // --revocation-methods, comma-separated
+	RevocationMaxConntrackPercent *int   // --revocation-max-conntrack-percent
 	// PublicKeys: each "key_id:base64-public-key" (--public-key, repeatable).
 	PublicKeys []string
 	// SafeList: each in the safe-list spec format of ParseSafeListSpec
@@ -136,6 +146,11 @@ type AgentFlags struct {
 //	                                 ('["/usr/bin/curl","-fsS","http://..."]'),
 //	                                 or whitespace-separated words
 //	NFSYNC_ROLLBACK_COMMAND_TIMEOUT  rollback.command_timeout (Go duration)
+//	NFSYNC_REVOCATION_ENABLED        revocation.enabled (true/false)
+//	NFSYNC_REVOCATION_METHODS        revocation.methods, comma-separated
+//	                                 ("rules,conntrack,sockets")
+//	NFSYNC_REVOCATION_MAX_CONNTRACK_PERCENT
+//	                                 revocation.max_conntrack_percent (0-100)
 //
 // An empty variable counts as unset.
 func LoadAgentConfig(path string, env map[string]string, flags AgentFlags) (*AgentConfig, error) {
@@ -289,6 +304,23 @@ func applyEnv(c *AgentConfig, env map[string]string, errs *Errors) []safeOrigin 
 			c.Rollback.Command = argv
 		}
 	}
+	if v, ok := get("NFSYNC_REVOCATION_ENABLED"); ok {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			errs.addf(loc("NFSYNC_REVOCATION_ENABLED"), nil, "invalid boolean %q (use true or false)", v)
+		} else {
+			c.Revocation.Enabled = &b
+		}
+	}
+	if v, ok := get("NFSYNC_REVOCATION_METHODS"); ok {
+		c.Revocation.Methods = []string{}
+		for _, m := range strings.Split(v, ",") {
+			if m = strings.TrimSpace(m); m != "" {
+				c.Revocation.Methods = append(c.Revocation.Methods, m)
+			}
+		}
+	}
+	integer("NFSYNC_REVOCATION_MAX_CONNTRACK_PERCENT", &c.Revocation.MaxConntrackPercent)
 
 	if v, ok := get("NFSYNC_PUBLIC_KEYS"); ok {
 		keys, err := parsePublicKeySpecs(strings.Split(v, ","), loc("NFSYNC_PUBLIC_KEYS"))
@@ -361,6 +393,20 @@ func applyFlags(c *AgentConfig, f AgentFlags, errs *Errors) []safeOrigin {
 	dur(f.RollbackWindow, &c.Rollback.Window, "--rollback-window")
 	dur(f.RollbackCheckInterval, &c.Rollback.CheckInterval, "--rollback-check-interval")
 	dur(f.RollbackCommandTimeout, &c.Rollback.CommandTimeout, "--rollback-command-timeout")
+	if f.RevocationEnabled != nil {
+		c.Revocation.Enabled = new(*f.RevocationEnabled)
+	}
+	if f.RevocationMethods != "" {
+		c.Revocation.Methods = []string{}
+		for _, m := range strings.Split(f.RevocationMethods, ",") {
+			if m = strings.TrimSpace(m); m != "" {
+				c.Revocation.Methods = append(c.Revocation.Methods, m)
+			}
+		}
+	}
+	if f.RevocationMaxConntrackPercent != nil {
+		c.Revocation.MaxConntrackPercent = new(*f.RevocationMaxConntrackPercent)
+	}
 	if f.RollbackCommand != "" {
 		argv, err := parseCommandSpec(f.RollbackCommand)
 		if err != nil {
@@ -579,6 +625,13 @@ func ApplyAgentDefaults(c *AgentConfig) {
 	defDur(&c.Rollback.Window, DefaultRollbackWindow)
 	defDur(&c.Rollback.CheckInterval, DefaultRollbackCheckInterval)
 	defDur(&c.Rollback.CommandTimeout, DefaultRollbackCommandTimeout)
+	if c.Revocation.Enabled == nil {
+		c.Revocation.Enabled = new(true)
+	}
+	if c.Revocation.Methods == nil {
+		c.Revocation.Methods = slices.Clone(AllRevocationMethods)
+	}
+	defInt(&c.Revocation.MaxConntrackPercent, DefaultMaxConntrackPercent)
 
 	if c.Source.Type == "" && c.Source.URL != "" {
 		u := strings.ToLower(c.Source.URL)
@@ -718,6 +771,23 @@ func ValidateAgentConfig(c *AgentConfig) error {
 		if len(cmd) == 0 || strings.TrimSpace(cmd[0]) == "" {
 			errs.add("rollback.command", "must be a non-empty argv list whose first element is the program", nil)
 		}
+	}
+	seenMethod := map[string]bool{}
+	for i, m := range c.Revocation.Methods {
+		mp := joinIndex("revocation.methods", i)
+		switch m {
+		case RevokeRules, RevokeConntrack, RevokeSockets:
+		default:
+			errs.addf(mp, nil, "invalid method %q: must be one of %q, %q, %q", m, RevokeRules, RevokeConntrack, RevokeSockets)
+			continue
+		}
+		if seenMethod[m] {
+			errs.addf(mp, nil, "method %q listed twice", m)
+		}
+		seenMethod[m] = true
+	}
+	if p := c.Revocation.MaxConntrackPercent; p != nil && (*p < 0 || *p > 100) {
+		errs.addf("revocation.max_conntrack_percent", nil, "must be 0-100 (0 disables the limit), got %d", *p)
 	}
 	return errs.err()
 }

@@ -86,6 +86,11 @@ func AgentConfigSchema() ([]byte, error) {
 	setProp(s, "default_inbound", enum(InboundDrop, InboundAccept))
 	setProp(s, "table_name", func(p *jsonschema.Schema) { p.Pattern = NamePattern })
 	setProp(s, "allowlist_shrink_percent", percent)
+	setProp(defs["RevocationConfig"], "max_conntrack_percent", percent)
+	setProp(defs["RevocationConfig"], "methods", func(p *jsonschema.Schema) {
+		enum(RevokeRules, RevokeConntrack, RevokeSockets)(p.Items)
+		p.UniqueItems = true
+	})
 	setProp(defs["SourceConfig"], "type", enum(SourceFile, SourceHTTP, SourceS3, SourceConsul))
 	setProp(defs["TriggerConfig"], "type", enum(TriggerStatic, TriggerPull, TriggerWatch))
 	setProp(defs["TriggerConfig"], "jitter_percent", percent)

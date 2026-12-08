@@ -105,6 +105,9 @@ trap 'kill $pid 2>/dev/null || true' EXIT
 for _ in $(seq 50); do curl -fsS http://127.0.0.1:19180/healthz >/dev/null 2>&1 && break; sleep 0.1; done
 curl -fsS http://127.0.0.1:19180/healthz >/dev/null || fail "healthz not 200 with last-known-good"
 status=$(curl -fsS http://127.0.0.1:19180/status); grep -q '"config_version": 5' <<<"$status" || fail "status: $(curl -s http://127.0.0.1:19180/status)"
+# Revocation capabilities are probed at startup and reported (spec 8).
+grep -A3 '"conntrack": {' <<<"$status" | grep -q '"supported": true' || fail "conntrack revocation not reported as supported: $status"
+grep -q 'revocation capabilities' "$w/daemon.log" || fail "capability detection not logged"
 grep -q '"last_error"' <<<"$status" || fail "source outage not reported"
 nftq '198.51.100.0/24' list set inet nfsync list_block_v4 || fail "outage changed enforcement"
 kill $pid

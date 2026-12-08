@@ -27,6 +27,7 @@ import (
 	"github.com/shadowdao/nfsync/internal/reconcile"
 	"github.com/shadowdao/nfsync/internal/render"
 	"github.com/shadowdao/nfsync/internal/report"
+	"github.com/shadowdao/nfsync/internal/revoke"
 	"github.com/shadowdao/nfsync/internal/sign"
 	"github.com/shadowdao/nfsync/internal/source"
 	"github.com/shadowdao/nfsync/internal/source/open"
@@ -124,7 +125,9 @@ func agentFlags(fs *flag.FlagSet) (cfgPath *string, get func() config.AgentFlags
 	fs.StringVar(&f.TableName, "table-name", "", "nftables table to own")
 	fs.StringVar(&f.Listen, "listen", "", "status listen address")
 	fs.StringVar(&f.RollbackCommand, "rollback-command", "", "self-check command after structural changes (JSON array or words)")
-	var pathStyle, failOpen, force optBool
+	fs.StringVar(&f.RevocationMethods, "revocation-methods", "", "allowed revocation methods: rules,conntrack,sockets")
+	var pathStyle, failOpen, force, revoke optBool
+	fs.Var(&revoke, "revocation-enabled", "kill established flows of newly blocked addresses (true|false)")
 	fs.Var(&pathStyle, "source-path-style", "s3 path-style addressing (true|false)")
 	fs.Var(&failOpen, "allow-fail-open", "honor on_failure: open from the manifest (true|false)")
 	fs.Var(&force, "force-version", "allow applying a lower manifest version (true|false)")
@@ -135,7 +138,8 @@ func agentFlags(fs *flag.FlagSet) (cfgPath *string, get func() config.AgentFlags
 	fs.Var(&rbWindow, "rollback-window", "self-check window after structural changes (0s disables)")
 	fs.Var(&rbInterval, "rollback-check-interval", "time between self-checks in the window")
 	fs.Var(&rbCmdTimeout, "rollback-command-timeout", "timeout for each --rollback-command run")
-	var jitter, shrink optInt
+	var jitter, shrink, ctPercent optInt
+	fs.Var(&ctPercent, "revocation-max-conntrack-percent", "skip kills above this share of the conntrack table (0 disables)")
 	fs.Var(&jitter, "jitter-percent", "pull interval jitter in percent")
 	fs.Var(&shrink, "allowlist-shrink-percent", "reject allow lists shrinking by more than this percent (0 disables)")
 	var keys, safe multiFlag
@@ -147,6 +151,7 @@ func agentFlags(fs *flag.FlagSet) (cfgPath *string, get func() config.AgentFlags
 		out.SourceTimeout, out.TriggerInterval, out.DriftCheckInterval = srcTimeout.p, interval.p, drift.p
 		out.RollbackWindow, out.RollbackCheckInterval, out.RollbackCommandTimeout = rbWindow.p, rbInterval.p, rbCmdTimeout.p
 		out.JitterPercent, out.AllowlistShrinkPercent = jitter.p, shrink.p
+		out.RevocationEnabled, out.RevocationMaxConntrackPercent = revoke.p, ctPercent.p
 		out.PublicKeys, out.SafeList = keys, safe
 		return out
 	}
@@ -332,14 +337,19 @@ func cmdRun(args []string) error {
 	log := newLogger()
 	// The rollback self-check (spec 9) includes our own /healthz, except
 	// with --once where nothing serves it.
+	// Revocation (spec 8): probe the kill layers once at startup.
+	rev := revoke.New(revoke.Options{Settings: cfg.Revocation, Log: log})
+	rev.Probe()
 	a, rep, err := buildAgent(cfg, log, true, func(d *reconcile.Deps) {
 		if !*once {
 			d.HealthCheck = selfHealthCheck(cfg.Listen)
 		}
+		d.Revoker = rev
 	})
 	if err != nil {
 		return err
 	}
+	rep.Update(func(s *report.Status) { st := rev.Status(); s.Revocation = &st })
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 

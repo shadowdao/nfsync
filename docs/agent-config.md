@@ -50,6 +50,11 @@ the baseline ruleset or the configuration errors. The JSON Schema is `nfsync sch
     "window": "30s",
     "check_interval": "5s",
     "command": ["/usr/bin/curl", "-fsS", "--max-time", "3", "http://127.0.0.1:8080/health"]
+  },
+  "revocation": {
+    "enabled": true,
+    "methods": ["rules", "conntrack", "sockets"],
+    "max_conntrack_percent": 20
   }
 }
 ```
@@ -77,6 +82,9 @@ the baseline ruleset or the configuration errors. The JSON Schema is `nfsync sch
 | `rollback.check_interval` | `NFSYNC_ROLLBACK_CHECK_INTERVAL` | `5s` | Time between self-checks within the window. |
 | `rollback.command` | `NFSYNC_ROLLBACK_COMMAND` (JSON array, or space-separated words) | none | Extra check: argv list run without a shell; exit status `0` means healthy. |
 | `rollback.command_timeout` | `NFSYNC_ROLLBACK_COMMAND_TIMEOUT` | `10s` | Limit for each run of `rollback.command` (and of the `/healthz` self-request). |
+| `revocation.enabled` | `NFSYNC_REVOCATION_ENABLED` | `true` | Kill established flows of newly blocked sources (conntrack entries, sockets). `false` leaves only the rules. See [Revocation](#revocation). |
+| `revocation.methods` | `NFSYNC_REVOCATION_METHODS` (comma-separated) | `["rules","conntrack","sockets"]` | Local allow-list of revocation methods. A manifest can narrow it per policy, never widen it. |
+| `revocation.max_conntrack_percent` | `NFSYNC_REVOCATION_MAX_CONNTRACK_PERCENT` | `20` | Skip the kill for a policy whose flows to kill exceed this share of the conntrack table (never limits fewer than 100 flows); `0` disables this limit. |
 | `mode` | `NFSYNC_MODE` | `filter` | `proxy` is reserved for a later milestone. |
 | `backend` | `NFSYNC_BACKEND` | `nftables` | `iptables` is reserved for a later milestone. |
 
@@ -84,7 +92,8 @@ Durations use Go syntax: `90s`, `5m`, `24h`.
 
 Every setting above also has a command-line flag (`nfsync run --help` lists them): the setting name in
 kebab case, with `source.` settings prefixed `--source-` (`--source-url`, `--source-timeout`, ...) and
-`rollback.` settings prefixed `--rollback-` (`--rollback-window`, `--rollback-command`, ...). The
+`rollback.` and `revocation.` settings prefixed `--rollback-` / `--revocation-` (`--rollback-window`,
+`--revocation-methods rules,conntrack`, ...). The
 exceptions are `--trigger` (`trigger.type`), `--interval` (`trigger.interval`) and `--jitter-percent`
 (`trigger.jitter_percent`). Boolean flags take an optional value (`--allow-fail-open`,
 `--force-version=false`).
@@ -122,6 +131,60 @@ During the window the reconcile pass is blocked (drift checks and the next pull 
 --once` takes at least `window` to return for a structural change. If the agent is stopped during the
 window, the unconfirmed change is reverted before exit and is retried on the next start. Killed
 connections (revocation) are not restored by a rollback.
+
+## Revocation
+
+When an apply blocks a source that was allowed before (an IP added to a deny list, removed from an
+allow list of an `allow_listed` policy, a new policy on a port, or a policy failing closed after
+`max_staleness`), its established connections are cut in up to three layers:
+
+1. **`rules`** (always on): policy rules are evaluated on every packet before the generic
+   `ct state established accept`, so the next packet of the flow is dropped.
+2. **`conntrack`**: the flow's conntrack entries are deleted, so NAT state and established-accept
+   rules elsewhere (Docker's, other tables) stop carrying it.
+3. **`sockets`**: the local TCP socket is destroyed (`SOCK_DESTROY`, kernel option
+   `CONFIG_INET_DIAG_DESTROY`), so the application sees the connection fail at once (the peer gets a
+   RST) instead of waiting for TCP timeouts.
+
+At startup the agent probes both kill layers and logs the result (`revocation capabilities`); the
+`sockets` probe destroys a throwaway loopback connection of its own. If a layer is unavailable (no
+`CAP_NET_ADMIN`, kernel without `CONFIG_INET_DIAG_DESTROY`, `nf_conntrack_netlink` missing) the agent
+warns and uses the others; `/status` shows the result under `revocation.conntrack` and
+`revocation.sockets`.
+
+**Which flows.** For every candidate the agent evaluates the remote address against the previous and
+the new config exactly like the ruleset (safe list, then the policy owning the port: deny, allow,
+default; failed closed drops, failed open accepts) and kills the flow only if the old config let it
+through and the new one drops it. Prefix splits and merges in lists are therefore handled exactly.
+Candidates are:
+
+- conntrack entries (TCP, UDP) whose original destination is a local address and whose original
+  source is not, on a policy port (the pre-DNAT port, as matched by the rules);
+- TCP sockets in this network namespace that were accepted (a listening socket exists on the local
+  port), with a non-local peer, on a policy port. UDP sockets are not destroyed (server UDP sockets are
+  usually shared by all peers); containers' sockets live in their own namespaces and are not seen, and
+  a socket behind a port-changing DNAT is not matched; their conntrack entries are still deleted.
+
+**Safety rails.**
+
+- Flows the safe list accepts are never killed.
+- The agent's own connections are never killed: connections it initiates (such as to its config
+  source) are outbound, so they are not candidates, and sockets held by the agent process are skipped
+  as well.
+- Blast-radius limits per policy: if a policy would kill more than its `max_kills` (manifest, default
+  5000) flows or sockets, or more flows than `max_conntrack_percent` of the conntrack table, nothing is
+  killed for that policy. The block itself is in force regardless; `/status` flags the policy
+  (`skipped: "max_kills"` or `"max_conntrack_percent"`).
+- A policy with `revocation.drop_established: false` in the manifest uses only the rules (for long
+  uploads or streams that should drain; note their packets are still dropped by the rules).
+- Methods are the intersection of the local `revocation.methods` and the policy's
+  `revocation.methods`: the remote config can tighten, never loosen.
+
+**When.** For list (element-only) updates, right after the apply. For a structural change, only
+after the [rollback window](#rollback-timer) has passed: until then the change may still be rolled
+back, and killed connections cannot be restored. During the window the new rules already drop the
+revoked flows' packets; only the cleanup waits. A rolled-back change kills nothing. Loading
+last-known-good at start, and the first config over the boot-time baseline, revoke nothing.
 
 ## Safe list
 
@@ -178,5 +241,8 @@ source outage you don't want a load balancer or autoscaling group to replace eve
 
 `GET /status` (or `nfsync status`) returns JSON with `config_version`, `applied_at`,
 `source_last_success`, `stale_seconds`, `enforcement`, `last_error`, per-policy states, per-list
-counts and changes, warnings, drift events, and rollbacks (`rollbacks`, `last_rollback`). If a load balancer must reach it, set `listen` to a
+counts and changes, warnings, drift events, rollbacks (`rollbacks`, `last_rollback`), and revocation:
+`flows_killed_last_apply` / `sockets_killed_last_apply` (totals of the last revocation run) and
+`revocation` (local settings, probed capabilities, and `last_run` with its trigger, duration,
+conntrack table size, per-policy candidates, kills and skipped limits, and errors). If a load balancer must reach it, set `listen` to a
 reachable address **and** add the load balancer's source range to the safe list.
