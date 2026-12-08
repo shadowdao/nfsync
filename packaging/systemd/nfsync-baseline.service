@@ -1,0 +1,20 @@
+[Unit]
+Description=nfsync baseline firewall (last-known-good or drop-all plus safe list)
+Documentation=https://github.com/shadowdao/nfsync
+DefaultDependencies=no
+Wants=network-pre.target
+Before=network-pre.target nfsync.service
+After=local-fs.target systemd-modules-load.service
+# Add Before=<protected-service>.service in a drop-in for services that must
+# never start unprotected.
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/nfsync apply-baseline --config /etc/nfsync/agent.json
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=sysinit.target

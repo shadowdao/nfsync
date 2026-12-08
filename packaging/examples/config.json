@@ -1,0 +1,30 @@
+{
+  "$schema": "https://github.com/shadowdao/nfsync/schema/v1.json",
+  "schema_version": 1,
+  "version": 1,
+  "environment": "prod",
+  "expires": "2026-12-15T00:00:00Z",
+  "filter": {
+    "policies": [
+      {
+        "name": "public-web",
+        "ports": { "tcp": [80, 443] },
+        "mode": "deny_listed",
+        "deny": ["blocklist-manual"],
+        "on_failure": "closed"
+      },
+      {
+        "name": "admin",
+        "ports": { "tcp": [8443] },
+        "mode": "allow_listed",
+        "allow": ["office-vpn"],
+        "deny": ["blocklist-manual"],
+        "on_failure": "closed"
+      }
+    ],
+    "lists": {
+      "blocklist-manual": { "ref": "lists/blocklist-manual.REPLACE_SHA256.txt", "sha256": "REPLACE_SHA256" },
+      "office-vpn": { "ref": "lists/office-vpn.REPLACE_SHA256.txt", "sha256": "REPLACE_SHA256" }
+    }
+  }
+}

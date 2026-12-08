@@ -1,0 +1,21 @@
+{
+  "environment": "prod",
+  "source": {
+    "type": "http",
+    "url": "https://config.example.com/nfsync/prod/"
+  },
+  "trigger": { "type": "pull", "interval": "60s", "jitter_percent": 20 },
+  "signing": {
+    "public_keys": [
+      { "key_id": "prod-2026", "public_key": "REPLACE_WITH_BASE64_ED25519_PUBLIC_KEY" }
+    ]
+  },
+  "safe_list": [
+    { "name": "ssh", "proto": "tcp", "ports": [22], "sources": ["10.0.0.0/8", "2001:db8:100::/48"] },
+    { "name": "lb-health", "proto": "tcp", "ports": [9180], "sources": ["10.0.0.0/16"] }
+  ],
+  "default_inbound": "drop",
+  "allow_fail_open": false,
+  "state_dir": "/var/lib/nfsync",
+  "listen": "127.0.0.1:9180"
+}

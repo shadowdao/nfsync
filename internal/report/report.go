@@ -1,0 +1,121 @@
+// Package report serves /healthz and /status (spec section 11) and holds the
+// agent's observable state.
+package report
+
+import (
+	"encoding/json"
+	"net/http"
+	"sync"
+	"time"
+)
+
+// Enforcement values.
+const (
+	EnforcementBaseline = "baseline" // never configured: drop all except the safe list
+	EnforcementClosed   = "closed"
+	EnforcementOpen     = "open" // at least one policy failed open (allow_fail_open honored)
+)
+
+// PolicyStatus is the per-policy state exposed in /status.
+type PolicyStatus struct {
+	Name  string `json:"name"`
+	State string `json:"state"` // enforcing | failed_closed | failed_open
+}
+
+// Status is the /status document.
+type Status struct {
+	Configured        bool              `json:"configured"`
+	ConfigVersion     uint64            `json:"config_version,omitempty"`
+	ManifestSHA256    string            `json:"manifest_sha256,omitempty"`
+	SectionHashes     map[string]string `json:"section_hashes,omitempty"`
+	AppliedAt         *time.Time        `json:"applied_at,omitempty"`
+	SourceLastSuccess *time.Time        `json:"source_last_success,omitempty"`
+	StaleSeconds      int64             `json:"stale_seconds"`
+	Enforcement       string            `json:"enforcement"`
+	LastError         string            `json:"last_error,omitempty"`
+	LastErrorAt       *time.Time        `json:"last_error_at,omitempty"`
+	Policies          []PolicyStatus    `json:"policies,omitempty"`
+	Warnings          []string          `json:"warnings,omitempty"`
+	DriftEvents       uint64            `json:"drift_events"`
+	FlowsKilled       uint64            `json:"flows_killed_last_apply"`
+	SocketsKilled     uint64            `json:"sockets_killed_last_apply"`
+	AgentVersion      string            `json:"agent_version"`
+}
+
+// Reporter holds the current Status. Safe for concurrent use.
+type Reporter struct {
+	mu  sync.RWMutex
+	st  Status
+	now func() time.Time
+}
+
+// New returns a Reporter in the baseline (never configured) state.
+func New(agentVersion string) *Reporter {
+	return &Reporter{st: Status{Enforcement: EnforcementBaseline, AgentVersion: agentVersion}, now: time.Now}
+}
+
+// Update mutates the status under the lock.
+func (r *Reporter) Update(f func(*Status)) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	f(&r.st)
+}
+
+// SetError records err (nil clears nothing; use Update to clear).
+func (r *Reporter) SetError(err error) {
+	if err == nil {
+		return
+	}
+	t := r.now()
+	r.Update(func(s *Status) { s.LastError = err.Error(); s.LastErrorAt = &t })
+}
+
+// Snapshot returns a copy of the status with stale_seconds computed.
+func (r *Reporter) Snapshot() Status {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	s := r.st
+	s.SectionHashes = cloneMap(s.SectionHashes)
+	s.Policies = append([]PolicyStatus(nil), s.Policies...)
+	s.Warnings = append([]string(nil), s.Warnings...)
+	if s.SourceLastSuccess != nil {
+		s.StaleSeconds = int64(r.now().Sub(*s.SourceLastSuccess) / time.Second)
+	}
+	return s
+}
+
+// Handler serves /healthz and /status.
+//
+// /healthz is 503 only when the agent has never applied a config (baseline);
+// a stale but enforced config is healthy (spec 6, "Health semantics").
+func (r *Reporter) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		s := r.Snapshot()
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		if !s.Configured {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			w.Write([]byte("baseline: never configured\n"))
+			return
+		}
+		w.Write([]byte("ok\n"))
+	})
+	mux.HandleFunc("GET /status", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		enc := json.NewEncoder(w)
+		enc.SetIndent("", "  ")
+		enc.Encode(r.Snapshot())
+	})
+	return mux
+}
+
+func cloneMap(m map[string]string) map[string]string {
+	if m == nil {
+		return nil
+	}
+	c := make(map[string]string, len(m))
+	for k, v := range m {
+		c[k] = v
+	}
+	return c
+}
