@@ -70,20 +70,29 @@ containers and Kubernetes NodePorts are therefore filtered on the port the clien
 
 ## Install
 
-nfsync is a single static binary with no runtime dependencies (it talks to the kernel over netlink; the
-`nft` tool is optional). Supported: Ubuntu 20.04+, Debian 11+, Amazon Linux 2023+, AlmaLinux 8+,
-Rocky Linux 8+, on `amd64` and `arm64`. It needs `CAP_NET_ADMIN`.
+nfsync ships like Terraform: a single statically linked binary with no runtime dependencies. It talks
+to the kernel over netlink, so even the `nft` tool is optional. Supported: Ubuntu 20.04+, Debian 11+,
+Amazon Linux 2023+, AlmaLinux 8+, Rocky Linux 8+, on `amd64` and `arm64`. It needs `CAP_NET_ADMIN`.
 
 ```sh
-make build-all                         # dist/nfsync-linux-amd64, dist/nfsync-linux-arm64
-install -m 0755 dist/nfsync-linux-amd64 /usr/bin/nfsync
+v=0.1.0 arch=amd64                                       # or arm64
+curl -fLO "https://.../nfsync_${v}_linux_${arch}.zip"
+curl -fLO "https://.../nfsync_${v}_SHA256SUMS"
+sha256sum --ignore-missing -c "nfsync_${v}_SHA256SUMS"
+unzip "nfsync_${v}_linux_${arch}.zip" nfsync && install -m 0755 nfsync /usr/bin/nfsync
+```
+
+Then add a config and the systemd units (both optional: the binary runs on its own too):
+
+```sh
 install -d -m 0700 /etc/nfsync
 install -m 0600 packaging/examples/agent.json /etc/nfsync/agent.json   # then edit it
 install -m 0644 packaging/systemd/*.service /etc/systemd/system/
 systemctl enable --now nfsync-baseline.service nfsync.service
 ```
 
-Packages (`.deb`/`.rpm`) and release binaries will come with the first tagged release.
+Build from source with Go 1.27+: `make build` (host) or `make dist` (release zips for both
+architectures plus `SHA256SUMS`, reproducible).
 
 ## Quick start
 
