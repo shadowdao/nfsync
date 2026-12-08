@@ -18,6 +18,24 @@
 // the kernel aborts the whole transaction and the previous table stays as it
 // was (integration test: TestApplyAtomicOnKernelError).
 //
+// # Element-only updates
+//
+// When the kernel's table differs from the new ruleset only in set elements
+// (spec decision D6), Apply sends a smaller batch instead, again one
+// transaction:
+//
+//	for each set whose elements changed:
+//	  flush set inet <t> <set>
+//	  add element inet <t> <set> { ... }   in chunks
+//	flush chain inet <t> nfsync_meta
+//	add rule inet <t> nfsync_meta return comment "nfsync-gen:<fingerprint>"
+//
+// Readers never see a set empty or half-filled, rule counters and handles
+// survive, and unchanged sets are not touched. How Apply decides is
+// documented at Apply and planElements; LastApplyMode / LastApplyStats
+// report what happened, and Options.DisableElementSync forces full
+// replaces.
+//
 // # Generation marker
 //
 // Apply stores a generation marker in the table: a regular chain named
@@ -57,6 +75,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	nft "github.com/google/nftables"
 	"github.com/google/nftables/userdata"
@@ -93,7 +112,9 @@ type Conn interface {
 	DelTable(*nft.Table)
 	AddSet(*nft.Set, []nft.SetElement) error
 	SetAddElements(*nft.Set, []nft.SetElement) error
+	FlushSet(*nft.Set)
 	AddChain(*nft.Chain) *nft.Chain
+	FlushChain(*nft.Chain)
 	AddRule(*nft.Rule) *nft.Rule
 	Flush() error
 	ListTablesOfFamily(nft.TableFamily) ([]*nft.Table, error)
@@ -104,9 +125,14 @@ type Conn interface {
 	CloseLasting() error
 	// RulesetGen returns the kernel's nftables ruleset generation ID
 	// (NFT_MSG_GETGEN), which changes on every committed transaction (in
-	// any table). Readers use it to get a consistent snapshot across
-	// several dumps.
+	// any table), after waiting for a transaction being committed right now
+	// to finish. Readers use it to get a consistent snapshot across several
+	// dumps.
 	RulesetGen() (uint32, error)
+	// SetComments returns the comments (NFTNL_UDATA_SET_COMMENT userdata) of
+	// the named sets of table t, by set name; sets without a comment are
+	// absent. google/nftables v0.3.0 does not read set comments back.
+	SetComments(t *nft.Table) (map[string]string, error)
 }
 
 // DialFunc opens a Conn. batchBytes is an estimate of the largest netlink
@@ -135,14 +161,18 @@ type Options struct {
 	// ElementsPerMessage is the number of set elements per netlink message.
 	// Default 1024.
 	ElementsPerMessage int
+	// DisableElementSync makes every Apply a full table replace, even when
+	// only set elements changed (debugging; see Apply).
+	DisableElementSync bool
 }
 
 // Applier implements apply.Applier over netlink. It is safe for concurrent
 // use; applies are serialized.
 type Applier struct {
-	opts Options
-	mu   sync.Mutex
-	last string
+	opts  Options
+	mu    sync.Mutex
+	last  string
+	stats ApplyStats
 }
 
 var _ apply.Applier = (*Applier)(nil)
@@ -227,9 +257,25 @@ func (a *Applier) checkTable(rs *ir.Ruleset) error {
 	return nil
 }
 
-// Apply atomically replaces the owned table with rs in one netlink batch.
+// Apply makes the owned table enforce rs, atomically, in one netlink batch.
 // It does not call Validate (callers do; the kernel rejects what is
 // structurally wrong, atomically).
+//
+// Apply picks one of three paths (spec decision D6; LastApplyMode reports
+// which one ran):
+//
+//   - ModeNoop: the kernel's table already equals rs and carries its
+//     generation marker. Nothing is written.
+//   - ModeElements: the kernel's table differs from rs only in set elements
+//     (or only in the marker). One batch flushes and refills each set whose
+//     elements differ and rewrites the marker; nothing else is touched, so
+//     rule counters and handles survive.
+//   - ModeFull: anything else, and whenever the comparison is uncertain
+//     (table missing, read error, unrecognized rule, a set with flags this
+//     package does not create, Options.DisableElementSync). The whole table
+//     is replaced (see the package documentation).
+//
+// See planElements for how the kernel's structure is compared.
 func (a *Applier) Apply(ctx context.Context, rs *ir.Ruleset) error {
 	if err := a.checkTable(rs); err != nil {
 		return err
@@ -244,6 +290,23 @@ func (a *Applier) Apply(ctx context.Context, rs *ir.Ruleset) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	start := time.Now()
+	reason := "element sync disabled (Options.DisableElementSync)"
+	var readTime time.Duration
+	if !a.opts.DisableElementSync {
+		st, done, why, err := a.applyElements(ctx, rs, p, gen)
+		readTime = st.ReadDuration
+		if err != nil {
+			return err
+		}
+		if done {
+			st.Duration = time.Since(start)
+			a.stats, a.last = st, gen
+			return nil
+		}
+		reason = why
+	}
+
 	c, err := a.opts.Dial(p.estimateBytes())
 	if err != nil {
 		return fmt.Errorf("nftables: netlink: %w", err)
@@ -255,7 +318,13 @@ func (a *Applier) Apply(ctx context.Context, rs *ir.Ruleset) error {
 	if err := c.Flush(); err != nil {
 		return &ApplyError{Table: rs.Table, Err: err}
 	}
-	a.last = gen
+	st := ApplyStats{Mode: ModeFull, Reason: reason, SetsChanged: len(rs.Sets), ReadDuration: readTime}
+	for _, s := range rs.Sets {
+		st.ChangedSets = append(st.ChangedSets, s.Name)
+		st.ElementsWritten += len(s.Elements)
+	}
+	st.Duration = time.Since(start)
+	a.stats, a.last = st, gen
 	return nil
 }
 
@@ -378,12 +447,29 @@ type netlinkConn struct {
 	netns int
 }
 
+// RulesetGen first sends an empty nfnetlink batch: the kernel takes the
+// nftables commit mutex at batch begin, so this returns only after a
+// transaction being committed concurrently has finished. Without this
+// barrier the generation ID alone does not bracket dumps reliably:
+// nf_tables_commit applies set element deletions (nft_set_commit_update,
+// e.g. of a flush set) before it bumps the generation, so a set dump can
+// see elements disappear while NFTA_GEN_ID still has the old value.
+// The empty batch commits nothing and does not change the generation. The
+// kernel processes netlink input synchronously, so the batch is done when
+// the send returns.
 func (c *netlinkConn) RulesetGen() (uint32, error) {
 	nl, err := netlink.Dial(unix.NETLINK_NETFILTER, &netlink.Config{NetNS: c.netns})
 	if err != nil {
 		return 0, err
 	}
 	defer nl.Close()
+	batchHdr := []byte{unix.AF_UNSPEC, unix.NFNETLINK_V0, 0, unix.NFNL_SUBSYS_NFTABLES} // nfgenmsg, res_id big endian
+	if _, err := nl.SendMessages([]netlink.Message{
+		{Header: netlink.Header{Type: netlink.HeaderType(unix.NFNL_MSG_BATCH_BEGIN), Flags: netlink.Request}, Data: batchHdr},
+		{Header: netlink.Header{Type: netlink.HeaderType(unix.NFNL_MSG_BATCH_END), Flags: netlink.Request}, Data: batchHdr},
+	}); err != nil {
+		return 0, fmt.Errorf("commit barrier: %w", err)
+	}
 	msgs, err := nl.Execute(netlink.Message{
 		Header: netlink.Header{
 			Type:  netlink.HeaderType(unix.NFNL_SUBSYS_NFTABLES<<8 | unix.NFT_MSG_GETGEN),
@@ -415,6 +501,57 @@ func (c *netlinkConn) RulesetGen() (uint32, error) {
 	return 0, errors.New("no generation ID in NFT_MSG_NEWGEN reply")
 }
 
+func (c *netlinkConn) SetComments(t *nft.Table) (map[string]string, error) {
+	nl, err := netlink.Dial(unix.NETLINK_NETFILTER, &netlink.Config{NetNS: c.netns})
+	if err != nil {
+		return nil, err
+	}
+	defer nl.Close()
+	attrs, err := netlink.MarshalAttributes([]netlink.Attribute{
+		{Type: unix.NFTA_SET_TABLE, Data: []byte(t.Name + "\x00")},
+	})
+	if err != nil {
+		return nil, err
+	}
+	msgs, err := nl.Execute(netlink.Message{
+		Header: netlink.Header{
+			Type:  netlink.HeaderType(unix.NFNL_SUBSYS_NFTABLES<<8 | unix.NFT_MSG_GETSET),
+			Flags: netlink.Request | netlink.Dump,
+		},
+		Data: append([]byte{byte(t.Family), unix.NFNETLINK_V0, 0, 0}, attrs...),
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]string{}
+	for _, m := range msgs {
+		if len(m.Data) < 4 {
+			continue
+		}
+		ad, err := netlink.NewAttributeDecoder(m.Data[4:])
+		if err != nil {
+			return nil, err
+		}
+		ad.ByteOrder = binary.BigEndian
+		var name, comment string
+		for ad.Next() {
+			switch ad.Type() {
+			case unix.NFTA_SET_NAME:
+				name = ad.String()
+			case unix.NFTA_SET_USERDATA:
+				comment, _ = userdata.GetString(ad.Bytes(), userdata.NFTNL_UDATA_SET_COMMENT)
+			}
+		}
+		if err := ad.Err(); err != nil {
+			return nil, err
+		}
+		if name != "" && comment != "" {
+			out[name] = comment
+		}
+	}
+	return out, nil
+}
+
 // snapshotRetries bounds how often a multi-dump read is retried when a
 // transaction commits in the middle of it.
 const snapshotRetries = 20
@@ -422,22 +559,29 @@ const snapshotRetries = 20
 // snapshot runs read until the ruleset generation is the same before and
 // after it, so the dumps it makes describe one committed state.
 func snapshot[T any](c Conn, read func() (T, error)) (T, error) {
+	v, _, err := snapshotGen(c, read)
+	return v, err
+}
+
+// snapshotGen is snapshot that also returns the ruleset generation the
+// result describes.
+func snapshotGen[T any](c Conn, read func() (T, error)) (T, uint32, error) {
 	var zero T
 	for range snapshotRetries {
 		before, err := c.RulesetGen()
 		if err != nil {
-			return zero, fmt.Errorf("nftables: ruleset generation: %w", err)
+			return zero, 0, fmt.Errorf("nftables: ruleset generation: %w", err)
 		}
 		v, err := read()
 		after, gerr := c.RulesetGen()
 		if gerr != nil {
-			return zero, fmt.Errorf("nftables: ruleset generation: %w", gerr)
+			return zero, 0, fmt.Errorf("nftables: ruleset generation: %w", gerr)
 		}
 		if before == after {
-			return v, err
+			return v, before, err
 		}
 	}
-	return zero, ErrRulesetChanging
+	return zero, 0, ErrRulesetChanging
 }
 
 // ErrRulesetChanging is returned by Current and Generation when nftables
@@ -508,10 +652,8 @@ func (a *Applier) readGeneration(c Conn) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("nftables: read marker: %w", err)
 		}
-		for _, r := range rules {
-			if s, ok := userdata.GetString(r.UserData, userdata.TypeComment); ok && strings.HasPrefix(s, markerPrefix) {
-				return strings.TrimPrefix(s, markerPrefix), nil
-			}
+		if m := markerOf(rules); m != "" {
+			return m, nil
 		}
 	}
 	return "", nil
@@ -538,22 +680,49 @@ func (a *Applier) Current(ctx context.Context) (*ir.Ruleset, error) {
 }
 
 func (a *Applier) readCurrent(c Conn) (*ir.Ruleset, error) {
+	rs, _, err := a.readState(c, false)
+	return rs, err
+}
+
+// kernelInfo is what readState learns about the owned table beyond the IR
+// that Current returns. The element-sync planner needs it to decide whether
+// the kernel's table is exactly what this package would have created.
+type kernelInfo struct {
+	// metaChain: the marker chain exists and is a regular chain.
+	metaChain bool
+	// marker is the generation marker ("" if absent).
+	marker string
+	// anomalies describe objects whose properties the IR cannot express
+	// and that differ from what compile emits (set flags, key types, a
+	// base chain of another type, a marker chain with a hook).
+	anomalies []string
+	// unrecognized counts rules decoded with UnrecognizedVerdict.
+	unrecognized int
+	// setComments by set name; only read when requested.
+	setComments map[string]string
+}
+
+// readState reads the owned table (see Current). With comments set it also
+// reads set comments. It returns (nil, nil, nil) if the table does not
+// exist.
+func (a *Applier) readState(c Conn, comments bool) (*ir.Ruleset, *kernelInfo, error) {
 	t, err := findTable(c, a.opts.Table)
 	if err != nil || t == nil {
-		return nil, err
+		return nil, nil, err
 	}
 	rs := &ir.Ruleset{Table: t.Name}
+	info := &kernelInfo{}
 
 	sets, err := c.GetSets(t)
 	if err != nil {
-		return nil, fmt.Errorf("nftables: list sets: %w", err)
+		return nil, nil, fmt.Errorf("nftables: list sets: %w", err)
 	}
 	anon := map[string]anonContents{}
 	for _, s := range sets {
 		s.Table = t
 		elems, err := c.GetSetElements(s)
 		if err != nil {
-			return nil, fmt.Errorf("nftables: set %q elements: %w", s.Name, err)
+			return nil, nil, fmt.Errorf("nftables: set %q elements: %w", s.Name, err)
 		}
 		if s.Anonymous || strings.HasPrefix(s.Name, "__") {
 			anon[s.Name] = anonContents{interval: s.Interval, elems: elems}
@@ -566,10 +735,13 @@ func (a *Applier) readCurrent(c Conn) (*ir.Ruleset, error) {
 		case nft.TypeIP6Addr.Name:
 			is.Family = ir.IPv6
 		}
+		if why := setAnomaly(s, is.Family); why != "" {
+			info.anomalies = append(info.anomalies, fmt.Sprintf("set %q: %s", s.Name, why))
+		}
 		if is.Family != 0 && s.Interval {
 			ps, err := elementsToPrefixes(elems, int(s.KeyType.Bytes))
 			if err != nil {
-				return nil, fmt.Errorf("nftables: set %q: %w", s.Name, err)
+				return nil, nil, fmt.Errorf("nftables: set %q: %w", s.Name, err)
 			}
 			is.Elements = ps
 		}
@@ -578,14 +750,27 @@ func (a *Applier) readCurrent(c Conn) (*ir.Ruleset, error) {
 
 	chains, err := tableChains(c, t)
 	if err != nil {
-		return nil, fmt.Errorf("nftables: %w", err)
+		return nil, nil, fmt.Errorf("nftables: %w", err)
 	}
 	for _, ch := range chains {
 		if ch.Name == MetaChain {
+			if ch.Hooknum != nil {
+				info.anomalies = append(info.anomalies, "marker chain "+MetaChain+" is a base chain")
+				continue
+			}
+			info.metaChain = true
+			rules, err := c.GetRules(t, ch)
+			if err != nil {
+				return nil, nil, fmt.Errorf("nftables: read marker: %w", err)
+			}
+			info.marker = markerOf(rules)
 			continue
 		}
 		ic := ir.Chain{Name: ch.Name}
 		if ch.Hooknum != nil {
+			if ch.Type != nft.ChainTypeFilter {
+				info.anomalies = append(info.anomalies, fmt.Sprintf("chain %q has type %q", ch.Name, ch.Type))
+			}
 			ic.Hook = hookName(uint32(*ch.Hooknum))
 			if ch.Priority != nil {
 				ic.Priority = int(*ch.Priority)
@@ -597,16 +782,54 @@ func (a *Applier) readCurrent(c Conn) (*ir.Ruleset, error) {
 		}
 		rules, err := c.GetRules(t, ch)
 		if err != nil {
-			return nil, fmt.Errorf("nftables: chain %q rules: %w", ch.Name, err)
+			return nil, nil, fmt.Errorf("nftables: chain %q rules: %w", ch.Name, err)
 		}
 		for _, r := range rules {
 			dr, err := decodeRule(r.Exprs, r.UserData, anon)
 			if err != nil {
 				dr.Verdict, dr.Target = UnrecognizedVerdict, ""
+				info.unrecognized++
 			}
 			ic.Rules = append(ic.Rules, dr)
 		}
 		rs.Chains = append(rs.Chains, ic)
 	}
-	return rs, nil
+	if comments {
+		if info.setComments, err = c.SetComments(t); err != nil {
+			return nil, nil, fmt.Errorf("nftables: set comments: %w", err)
+		}
+	}
+	return rs, info, nil
+}
+
+// setAnomaly reports how a named set differs from the sets compile creates
+// (interval set of IPv4/IPv6 addresses, no other flags), "" if it does not.
+func setAnomaly(s *nft.Set, fam ir.Family) string {
+	var bad []string
+	if fam == 0 {
+		bad = append(bad, "key type "+s.KeyType.Name)
+	}
+	for _, f := range []struct {
+		on   bool
+		name string
+	}{
+		{!s.Interval, "not an interval set"}, {s.Constant, "constant"}, {s.IsMap, "map"},
+		{s.HasTimeout || s.Timeout != 0, "timeout"}, {s.Dynamic, "dynamic"},
+		{s.Concatenation, "concatenation"}, {s.AutoMerge, "auto-merge"}, {s.Counter, "counter"},
+	} {
+		if f.on {
+			bad = append(bad, f.name)
+		}
+	}
+	return strings.Join(bad, ", ")
+}
+
+// markerOf returns the generation marker held by the marker chain's rules.
+func markerOf(rules []*nft.Rule) string {
+	for _, r := range rules {
+		if s, ok := userdata.GetString(r.UserData, userdata.TypeComment); ok && strings.HasPrefix(s, markerPrefix) {
+			return strings.TrimPrefix(s, markerPrefix)
+		}
+	}
+	return ""
 }

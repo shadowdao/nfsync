@@ -20,6 +20,13 @@ type fakeKernel struct {
 	pending   []func(map[string]*fakeTable) error
 	anonSeq   int
 	gen       uint32
+	// beforeFlush, if set, runs at the start of every Flush (tests use it
+	// to simulate a concurrent transaction).
+	beforeFlush func()
+	// onRulesetGen, if set, runs at the start of every RulesetGen.
+	onRulesetGen func()
+	// failList makes ListTablesOfFamily fail (read errors).
+	failList error
 }
 
 type fakeTable struct {
@@ -107,6 +114,54 @@ func (c *fakeConn) SetAddElements(s *nft.Set, vals []nft.SetElement) error {
 	return nil
 }
 
+func (c *fakeConn) FlushSet(s *nft.Set) {
+	c.rec("flush set %s %s", s.Table.Name, s.Name)
+	name, table := s.Name, s.Table.Name
+	c.queue(func(ts map[string]*fakeTable) error {
+		t := ts[table]
+		if t == nil {
+			return errors.New("ENOENT table")
+		}
+		for _, fs := range t.sets {
+			if fs.set.Name == name && !fs.set.Anonymous {
+				fs.elems = nil
+				return nil
+			}
+		}
+		return errors.New("ENOENT set")
+	})
+}
+
+func (c *fakeConn) FlushChain(ch *nft.Chain) {
+	c.rec("flush chain %s %s", ch.Table.Name, ch.Name)
+	name, table := ch.Name, ch.Table.Name
+	c.queue(func(ts map[string]*fakeTable) error {
+		t := ts[table]
+		if t == nil {
+			return errors.New("ENOENT table")
+		}
+		if !slices.ContainsFunc(t.chains, func(ch *nft.Chain) bool { return ch.Name == name }) {
+			return errors.New("ENOENT chain")
+		}
+		delete(t.rules, name)
+		return nil
+	})
+}
+
+func (c *fakeConn) SetComments(t *nft.Table) (map[string]string, error) {
+	ft := c.k.tables[t.Name]
+	if ft == nil {
+		return nil, errors.New("ENOENT")
+	}
+	out := map[string]string{}
+	for _, fs := range ft.sets {
+		if fs.set.Comment != "" && !fs.set.Anonymous {
+			out[fs.set.Name] = fs.set.Comment
+		}
+	}
+	return out, nil
+}
+
 func (c *fakeConn) AddChain(ch *nft.Chain) *nft.Chain {
 	c.rec("add chain %s %s base=%v", ch.Table.Name, ch.Name, ch.Hooknum != nil)
 	cp := *ch
@@ -169,13 +224,16 @@ func (c *fakeConn) Flush() error {
 	c.rec("flush")
 	pending := c.k.pending
 	c.k.pending = nil
+	if c.k.beforeFlush != nil {
+		c.k.beforeFlush()
+	}
 	if c.k.failFlush != nil {
 		return c.k.failFlush
 	}
-	// Transaction: apply to a copy, commit only on success.
+	// Transaction: apply to a deep copy, commit only on success.
 	work := map[string]*fakeTable{}
 	for n, t := range c.k.tables {
-		work[n] = t
+		work[n] = t.clone()
 	}
 	for _, f := range pending {
 		if err := f(work); err != nil {
@@ -187,9 +245,28 @@ func (c *fakeConn) Flush() error {
 	return nil
 }
 
-func (c *fakeConn) RulesetGen() (uint32, error) { return c.k.gen, nil }
+func (t *fakeTable) clone() *fakeTable {
+	out := &fakeTable{chains: slices.Clone(t.chains), rules: map[string][]*nft.Rule{}}
+	for _, fs := range t.sets {
+		out.sets = append(out.sets, &fakeSet{set: fs.set, elems: slices.Clone(fs.elems)})
+	}
+	for n, rs := range t.rules {
+		out.rules[n] = slices.Clone(rs)
+	}
+	return out
+}
+
+func (c *fakeConn) RulesetGen() (uint32, error) {
+	if c.k.onRulesetGen != nil {
+		c.k.onRulesetGen()
+	}
+	return c.k.gen, nil
+}
 
 func (c *fakeConn) ListTablesOfFamily(f nft.TableFamily) ([]*nft.Table, error) {
+	if c.k.failList != nil {
+		return nil, c.k.failList
+	}
 	var out []*nft.Table
 	for n := range c.k.tables {
 		out = append(out, &nft.Table{Name: n, Family: nft.TableFamilyINet})

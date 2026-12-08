@@ -178,9 +178,11 @@ func newTopology(t *testing.T) *topology {
 	return &topology{server: srv, client: cli}
 }
 
-// applier returns an applier bound to the server namespace.
-func (tp *topology) applier(t *testing.T) *nftables.Applier {
-	return newApplier(t, nftables.Options{NetNSFd: tp.server.fd})
+// applier returns an applier bound to the server namespace (o.NetNSFd is
+// overridden).
+func (tp *topology) applier(t *testing.T, o nftables.Options) *nftables.Applier {
+	o.NetNSFd = tp.server.fd
+	return newApplier(t, o)
 }
 
 func newApplier(t *testing.T, o nftables.Options) *nftables.Applier {

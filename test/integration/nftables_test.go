@@ -238,11 +238,13 @@ func TestApplyAtomicOnKernelError(t *testing.T) {
 // Atomicity of delete+add in one batch: a concurrent reader never sees the
 // table missing or half-built while it is replaced over and over. (Reads
 // spanning several dumps are made consistent with the ruleset generation
-// ID; see Applier.Current.)
+// ID; see Applier.Current.) The two rulesets differ only in set elements,
+// so element sync is disabled to exercise the full replace;
+// TestElementSyncAtomicForReaders covers the element path.
 func TestReplaceIsAtomicForReaders(t *testing.T) {
 	ns := nsOnly(t)
 	ctx := context.Background()
-	a := newApplier(t, nftables.Options{NetNSFd: ns.fd})
+	a := newApplier(t, nftables.Options{NetNSFd: ns.fd, DisableElementSync: true})
 	r := newApplier(t, nftables.Options{NetNSFd: ns.fd}) // reader
 	rsA, rsB := sampleRuleset(false), sampleRuleset(true)
 	mustApply(t, a, rsA)
@@ -291,6 +293,9 @@ func TestReplaceIsAtomicForReaders(t *testing.T) {
 		if err := a.Apply(ctx, rs); err != nil {
 			t.Fatal(err)
 		}
+		if m := a.LastApplyMode(); m != nftables.ModeFull {
+			t.Fatalf("mode %q", m)
+		}
 		time.Sleep(5 * time.Millisecond) // leave readers windows to snapshot
 	}
 	close(stop)
@@ -310,7 +315,7 @@ func TestTrafficBaselineAndPolicies(t *testing.T) {
 	for _, p := range []int{sshPort, policyPort, otherPort} {
 		tp.listen(t, p)
 	}
-	a := tp.applier(t)
+	a := tp.applier(t, nftables.Options{})
 	// No table yet: everything reachable.
 	expectReach(t, tp, clientB, serverV4, otherPort, true)
 
@@ -354,6 +359,8 @@ func TestTrafficBaselineAndPolicies(t *testing.T) {
 	t.Run("blocked port stays blocked across replaces", func(t *testing.T) {
 		rs := buildRuleset(pfx("10.99.0.0/24"))
 		mustApply(t, a, rs)
+		// Re-applying the same ruleset would be a no-op; force replaces.
+		a := tp.applier(t, nftables.Options{DisableElementSync: true})
 		stop := make(chan struct{})
 		var leaks atomic.Int64
 		var wg sync.WaitGroup
@@ -375,6 +382,9 @@ func TestTrafficBaselineAndPolicies(t *testing.T) {
 		for i := 0; i < 50; i++ {
 			if err := a.Apply(context.Background(), rs); err != nil {
 				t.Error(err)
+			}
+			if m := a.LastApplyMode(); m != nftables.ModeFull {
+				t.Fatalf("mode %q", m)
 			}
 		}
 		close(stop)
@@ -457,8 +467,10 @@ func (s *streamer) echoesBetween(from, to time.Time) int {
 }
 
 // (d) THE ordering test (spec section 5): revoking an IP drops an
-// already-established connection immediately, in both modes, while an
-// unaffected connection keeps flowing.
+// already-established connection immediately, in both policy modes, while
+// an unaffected connection keeps flowing. Each case runs through both apply
+// paths: the element-only update (what a list change normally takes) and
+// the full replace.
 func TestLongLivedConnectionRevoked(t *testing.T) {
 	cases := []struct {
 		name          string
@@ -480,42 +492,52 @@ func TestLongLivedConnectionRevoked(t *testing.T) {
 		},
 	}
 	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			tp := newTopology(t)
-			tp.listen(t, policyPort)
-			a := tp.applier(t)
-			mustApply(t, a, tc.before)
-
-			victim := startStreamer(t, tp, clientB, serverV4, policyPort)
-			bystander := startStreamer(t, tp, clientA, serverV4, policyPort)
-			t0 := time.Now()
-			time.Sleep(600 * time.Millisecond)
-			if n := victim.echoesBetween(t0, time.Now()); n < 3 {
-				t.Fatalf("victim: only %d echoes before the change", n)
-			}
-
-			start := time.Now()
-			mustApply(t, a, tc.after)
-			applied := time.Now()
-			t.Logf("apply took %v", applied.Sub(start))
-			time.Sleep(1500 * time.Millisecond)
-			end := time.Now()
-
-			// In-flight echoes may land just after the commit; after 200ms
-			// nothing may get through.
-			grace := applied.Add(200 * time.Millisecond)
-			if n := victim.echoesBetween(grace, end); n != 0 {
-				t.Errorf("victim: %d echoes after revocation (established flow not cut)", n)
-			}
-			if n := bystander.echoesBetween(grace, end); n < 8 {
-				t.Errorf("bystander: only %d echoes after the change, want ~13", n)
-			}
-			// The kernel did not reset the connection: it is the policy
-			// rules, evaluated before ct established accept, that drop it.
-			t.Logf("victim echoes: %d before, %d after; bystander after: %d",
-				victim.echoesBetween(t0, start), victim.echoesBetween(applied, end), bystander.echoesBetween(applied, end))
-		})
+		for _, mode := range []string{nftables.ModeElements, nftables.ModeFull} {
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
+				testRevocation(t, tc.before, tc.after, mode)
+			})
+		}
 	}
+}
+
+func testRevocation(t *testing.T, before, after *ir.Ruleset, mode string) {
+	tp := newTopology(t)
+	tp.listen(t, policyPort)
+	a := tp.applier(t, nftables.Options{DisableElementSync: mode == nftables.ModeFull})
+	mustApply(t, a, before)
+
+	victim := startStreamer(t, tp, clientB, serverV4, policyPort)
+	bystander := startStreamer(t, tp, clientA, serverV4, policyPort)
+	t0 := time.Now()
+	time.Sleep(600 * time.Millisecond)
+	if n := victim.echoesBetween(t0, time.Now()); n < 3 {
+		t.Fatalf("victim: only %d echoes before the change", n)
+	}
+
+	start := time.Now()
+	mustApply(t, a, after)
+	applied := time.Now()
+	st := a.LastApplyStats()
+	t.Logf("apply took %v (mode %s, sets changed %v)", applied.Sub(start), st.Mode, st.ChangedSets)
+	if st.Mode != mode {
+		t.Fatalf("apply mode %q (%s), want %q", st.Mode, st.Reason, mode)
+	}
+	time.Sleep(1500 * time.Millisecond)
+	end := time.Now()
+
+	// In-flight echoes may land just after the commit; after 200ms
+	// nothing may get through.
+	grace := applied.Add(200 * time.Millisecond)
+	if n := victim.echoesBetween(grace, end); n != 0 {
+		t.Errorf("victim: %d echoes after revocation (established flow not cut)", n)
+	}
+	if n := bystander.echoesBetween(grace, end); n < 8 {
+		t.Errorf("bystander: only %d echoes after the change, want ~13", n)
+	}
+	// The kernel did not reset the connection: it is the policy
+	// rules, evaluated before ct established accept, that drop it.
+	t.Logf("victim echoes: %d before, %d after; bystander after: %d",
+		victim.echoesBetween(t0, start), victim.echoesBetween(applied, end), bystander.echoesBetween(applied, end))
 }
 
 // (e) large sets: 50,000 IPv4 and 10,000 IPv6 prefixes.
@@ -572,8 +594,8 @@ func TestLargeSets(t *testing.T) {
 	if want := nftables.Normalize(rs2); !reflect.DeepEqual(cur, want) {
 		t.Fatalf("Current differs from applied large ruleset")
 	}
-	t.Logf("large sets (50000 v4 + 10000 v6 prefixes): initial apply %v, replace %v, Generation %v, Current %v",
-		initial.Round(time.Millisecond), replace.Round(time.Millisecond), genT.Round(time.Microsecond), curT.Round(time.Millisecond))
+	t.Logf("large sets (50000 v4 + 10000 v6 prefixes): initial apply %v, update (mode %s) %v, Generation %v, Current %v",
+		initial.Round(time.Millisecond), a.LastApplyMode(), replace.Round(time.Millisecond), genT.Round(time.Microsecond), curT.Round(time.Millisecond))
 	if memBefore >= 0 && memAfter >= 0 {
 		t.Logf("kernel memory (Slab, /proc/meminfo): +%d KiB after initial apply (approximate, host-wide)", memAfter-memBefore)
 	}
