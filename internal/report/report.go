@@ -37,11 +37,25 @@ type Status struct {
 	Policies          []PolicyStatus    `json:"policies,omitempty"`
 	Warnings          []string          `json:"warnings,omitempty"`
 	DriftEvents       uint64            `json:"drift_events"`
+	Rollbacks         uint64            `json:"rollbacks"`
+	LastRollback      *RollbackEvent    `json:"last_rollback,omitempty"`
 	Lists             []ListStatus      `json:"lists,omitempty"`
 	LastApplyMode     string            `json:"last_apply_mode,omitempty"` // full | elements | noop
 	FlowsKilled       uint64            `json:"flows_killed_last_apply"`
 	SocketsKilled     uint64            `json:"sockets_killed_last_apply"`
 	AgentVersion      string            `json:"agent_version"`
+}
+
+// RollbackEvent describes the last structural change the rollback timer
+// reverted (spec section 9).
+type RollbackEvent struct {
+	At             time.Time `json:"at"`
+	Version        uint64    `json:"version"`         // the rejected manifest's version
+	ManifestSHA256 string    `json:"manifest_sha256"` // the rejected manifest
+	Reason         string    `json:"reason"`
+	// Retry is true when the same manifest will be tried again (the window
+	// was interrupted by shutdown rather than failing a check).
+	Retry bool `json:"retry,omitempty"`
 }
 
 // ListStatus describes one applied list and its change in the last apply

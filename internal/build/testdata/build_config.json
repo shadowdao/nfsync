@@ -1,0 +1,55 @@
+{
+  "$schema": "https://github.com/shadowdao/nfsync/schema/v1.json",
+  "schema_version": 1,
+  "version": 7,
+  "environment": "prod",
+  "expires": "2026-12-10T12:00:00Z",
+  "filter": {
+    "policies": [
+      {
+        "name": "public-web",
+        "ports": {
+          "tcp": [
+            80,
+            443
+          ]
+        },
+        "mode": "deny_listed",
+        "deny": [
+          "abuse"
+        ]
+      },
+      {
+        "name": "admin",
+        "ports": {
+          "tcp": [
+            8443
+          ],
+          "udp": [
+            "60000-61000"
+          ]
+        },
+        "mode": "allow_listed",
+        "allow": [
+          "office-vpn"
+        ],
+        "deny": [
+          "abuse"
+        ],
+        "on_failure": "closed",
+        "max_staleness": "24h0m0s"
+      }
+    ],
+    "lists": {
+      "abuse": {
+        "ref": "lists/abuse.1a7789d6c30646f82ced6e94cd72998b6b0b9ebe789d495300eb1d19306c8bc9.txt",
+        "sha256": "1a7789d6c30646f82ced6e94cd72998b6b0b9ebe789d495300eb1d19306c8bc9",
+        "source": "s3://shared-feeds/nfsync/"
+      },
+      "office-vpn": {
+        "ref": "lists/office-vpn.47dc4172c70340f41f030e0d2cabfb051e30f85427b8a0632abc929016e8dc7a.txt",
+        "sha256": "47dc4172c70340f41f030e0d2cabfb051e30f85427b8a0632abc929016e8dc7a"
+      }
+    }
+  }
+}

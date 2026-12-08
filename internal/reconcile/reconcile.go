@@ -47,6 +47,10 @@ type Deps struct {
 	Reporter   *report.Reporter
 	Log        *slog.Logger
 	Now        func() time.Time
+	// HealthCheck, if set, is one of the rollback self-checks (spec 9): the
+	// daemon wires it to GET /healthz on its own listen address. Nil skips
+	// it (tests, run --once). It must not call into the Agent.
+	HealthCheck func(ctx context.Context) error
 }
 
 // Agent holds the in-memory view of what is applied.
@@ -61,6 +65,13 @@ type Agent struct {
 	sourceOK     time.Time // last successful contact with the source
 	lastSizes    map[string]int
 	listStatus   map[string]report.ListStatus // by list name, from the last apply
+
+	// rejected holds manifests (sha256 of their bytes) that failed the
+	// rollback self-check; they are not applied again. Memory only: a
+	// restart retries each once.
+	rejected map[string]rejection
+	// revertTo is a rollback target whose apply failed; Reconcile retries it.
+	revertTo *ir.Ruleset
 }
 
 // desired is a verified, validated manifest with its list contents.
@@ -139,13 +150,24 @@ func (a *Agent) LoadLastKnownGood(ctx context.Context) error {
 func (a *Agent) Reconcile(ctx context.Context) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.revertTo != nil {
+		if err := a.applyLocked(ctx, a.revertTo); err != nil {
+			err = fmt.Errorf("rollback: re-apply previous ruleset: %w", err)
+			a.d.Log.Error("reconcile failed", "err", err)
+			a.d.Reporter.SetError(err)
+			return err
+		}
+		a.revertTo = nil
+		a.d.Log.Info("rollback: previous ruleset restored")
+	}
 	err := a.reconcileLocked(ctx)
 	if err != nil {
 		a.d.Log.Error("reconcile failed", "err", err)
 		a.d.Reporter.SetError(err)
 	}
 	// Staleness may have changed policy states even when nothing new arrived.
-	if a.current != nil {
+	// Skipped when shutting down.
+	if a.current != nil && ctx.Err() == nil {
 		if serr := a.enforceLocked(ctx, a.current); serr != nil {
 			a.d.Log.Error("re-enforce failed", "err", serr)
 			a.d.Reporter.SetError(serr)
@@ -187,13 +209,31 @@ func (a *Agent) reconcileLocked(ctx context.Context) error {
 		return nil
 	}
 
+	sha := lists.SHA256Hex(data)
+	if r, ok := a.rejected[sha]; ok {
+		// Remember the ETag so an unchanged source stays a cheap no-op;
+		// the rollback stays visible in last_error and last_rollback.
+		a.manifestETag = etag
+		a.markSourceOK()
+		return fmt.Errorf("manifest version %d (sha256 %s) was rolled back at %s (%s); waiting for a new manifest",
+			r.version, sha, r.at.Format(time.RFC3339), r.reason)
+	}
+
 	des, err := a.verifyNew(ctx, data, sig)
 	if err != nil {
 		return err
 	}
 	a.markSourceOK()
+	prev := a.saveLocked()
 	if err := a.enforceLocked(ctx, des); err != nil {
 		return err
+	}
+	if w := a.rollbackWindow(); w > 0 && a.structuralChange(prev.applied) {
+		a.d.Log.Info("structural change applied; running self-check", "version", des.manifest.Version, "window", w)
+		if err := a.selfCheck(ctx, des.manifest.Version, w); err != nil {
+			return a.rollbackLocked(ctx, prev, des, sha, etag, err)
+		}
+		a.d.Log.Info("self-check passed", "version", des.manifest.Version)
 	}
 	a.generation++
 	if err := a.d.Store.Save(state.Bundle{

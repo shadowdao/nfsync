@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs the s3 source integration tests (build tag s3integration) against a
+# Runs the s3 source and publish integration tests (build tag s3integration) against a
 # real MinIO server (`make s3-integration`). Everything runs in Docker on a
 # private network, so it works when the Docker daemon is remote or belongs
 # to the host of a dev/CI container (published ports would not be reachable
@@ -92,7 +92,7 @@ set -eu
 run=()
 if [ -n "$NFSYNC_S3_RUN" ]; then run=(-run "$NFSYNC_S3_RUN"); fi
 go version
-go test -tags s3integration -count=1 -v "${run[@]}" ./internal/source/s3src/...
+go test -tags s3integration -count=1 -v "${run[@]}" ./internal/source/s3src/... ./internal/build/...
 '
 docker create --name "$test_name" --network "$net" "${cache[@]}" -w /src \
 	-e CGO_ENABLED=0 \

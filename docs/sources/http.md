@@ -96,6 +96,11 @@ networks without credentials, because integrity comes from the signature.
 
 ## Publishing
 
+If the server accepts HTTP `PUT` (WebDAV), `nfsync publish release/ --dest https://user:pass@host/path/`
+uploads the release in the right order; see [publishing.md](../publishing.md#nfsync-publish).
+Otherwise publish with whatever deploys the site (rsync, a CI artifact upload, `nfsync publish` to a
+`file://` directory that the server serves).
+
 Upload lists first, then `config.json.sig`, then `config.json` (see
 [publishing order](README.md#publishing-order)). Upload to a temporary name and rename it into place
 where the server allows it, so a half-uploaded file is never served. If the server can only overwrite

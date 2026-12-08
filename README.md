@@ -136,9 +136,12 @@ nfsync status                                               # what the running a
 | `nfsync validate <config.json>` | Offline validation; checks local list files and hashes too. |
 | `nfsync render <config.json>` | Print the nftables ruleset for a config (or `--baseline`). |
 | `nfsync keygen` / `sign` / `hash` | Signing keys, detached signatures, list hashes. |
+| `nfsync build <project-dir> --out DIR` | CI: normalize lists, write a content-addressed release with `config.json` (and `.sig` with `--sign-key`), with safety warnings. |
+| `nfsync diff <old> <new>` | CI: policy and per-list prefix changes between two releases or published locations (`--format markdown` for PR comments). |
+| `nfsync publish <release-dir> --dest URL` | CI: verify a release, then upload lists, signature and manifest in that order to `file://`, `s3://` or `https://` (PUT). |
 | `nfsync schema [--agent]` | JSON Schema for the manifest (or the agent config). |
 
-Planned (M3): `build`, `diff` and `publish` for CI pipelines.
+See [publishing.md](docs/publishing.md#building-a-release) for the project format and a CI example.
 
 ## Development
 

@@ -2,7 +2,9 @@
 # End-to-end test of the real binary, run inside the integration container
 # (CAP_NET_ADMIN) by run.sh after the Go tests. Exercises: keygen, sign,
 # validate, apply-baseline, run --once (file source), last-known-good reload,
-# rejection of a tampered manifest, and the /healthz semantics.
+# rejection of a tampered manifest, the rollback timer (a structural change
+# whose self-check fails is reverted and not persisted), and the /healthz
+# semantics.
 set -euo pipefail
 
 bin=/tmp/nfsync
@@ -23,11 +25,12 @@ cat >"$w/agent.json" <<JSON
   "signing": { "public_keys": [ { "key_id": "e2e", "public_key": "$pub" } ] },
   "safe_list": [ { "name": "ssh", "proto": "tcp", "ports": [22], "sources": ["10.0.0.0/8"] } ],
   "state_dir": "$w/state",
-  "listen": "127.0.0.1:19180"
+  "listen": "127.0.0.1:19180",
+  "rollback": { "window": "2s", "check_interval": "1s" }
 }
 JSON
 
-publish() { # version blocklist-content
+publish() { # version blocklist-content [web-ports, default "443"]
 	printf '%s\n' "$2" >"$w/block.txt"
 	sha=$("$bin" hash "$w/block.txt" | cut -d' ' -f1)
 	cp "$w/block.txt" "$src/lists/block.$sha.txt"
@@ -36,7 +39,7 @@ publish() { # version blocklist-content
 {
   "schema_version": 1, "version": $1, "environment": "e2e", "expires": "$expires",
   "filter": {
-    "policies": [ { "name": "web", "ports": { "tcp": [443] }, "mode": "deny_listed", "deny": ["block"] } ],
+    "policies": [ { "name": "web", "ports": { "tcp": [${3:-443}] }, "mode": "deny_listed", "deny": ["block"] } ],
     "lists": { "block": { "ref": "lists/block.$sha.txt", "sha256": "$sha" } }
   }
 }
@@ -75,6 +78,24 @@ publish 3 "198.51.100.0/24"
 "$bin" run --once --config "$w/agent.json"
 nftq '198.51.100.0/24' list set inet nfsync list_block_v4 || fail "update not applied"
 
+# 5b. Rollback timer: a structural change (extra port) whose self-check
+#     command fails is reverted to the previous ruleset and not persisted.
+statever() { grep -Eq "\"version\": *$1[,}[:space:]]" "$w/state/state.json"; }
+publish 4 "198.51.100.0/24" "443, 8443"
+if NFSYNC_ROLLBACK_COMMAND=/bin/false "$bin" run --once --config "$w/agent.json" 2>"$w/err"; then
+	fail "structural change with a failing self-check accepted"
+fi
+grep -q rollback "$w/err" || fail "unexpected error: $(cat "$w/err")"
+nftq '8443' list table inet nfsync && fail "rolled-back ruleset still in the kernel"
+nftq '198.51.100.0/24' list set inet nfsync list_block_v4 || fail "previous ruleset not restored"
+statever 3 || fail "state.json changed by a rolled-back config: $(cat "$w/state/state.json")"
+
+# 5c. The same structural change with a passing check is applied and persisted.
+publish 5 "198.51.100.0/24" "443, 8443"
+NFSYNC_ROLLBACK_COMMAND=/bin/true "$bin" run --once --config "$w/agent.json"
+nftq '8443' list table inet nfsync || fail "structural change not applied"
+statever 5 || fail "state.json not updated: $(cat "$w/state/state.json")"
+
 # 6. Daemon: healthz 200 with config, status shows version 3; source outage
 #    keeps enforcing and stays healthy.
 rm -rf "$src"
@@ -83,7 +104,7 @@ pid=$!
 trap 'kill $pid 2>/dev/null || true' EXIT
 for _ in $(seq 50); do curl -fsS http://127.0.0.1:19180/healthz >/dev/null 2>&1 && break; sleep 0.1; done
 curl -fsS http://127.0.0.1:19180/healthz >/dev/null || fail "healthz not 200 with last-known-good"
-status=$(curl -fsS http://127.0.0.1:19180/status); grep -q '"config_version": 3' <<<"$status" || fail "status: $(curl -s http://127.0.0.1:19180/status)"
+status=$(curl -fsS http://127.0.0.1:19180/status); grep -q '"config_version": 5' <<<"$status" || fail "status: $(curl -s http://127.0.0.1:19180/status)"
 grep -q '"last_error"' <<<"$status" || fail "source outage not reported"
 nftq '198.51.100.0/24' list set inet nfsync list_block_v4 || fail "outage changed enforcement"
 kill $pid

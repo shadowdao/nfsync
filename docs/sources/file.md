@@ -59,7 +59,8 @@ The agent may read the directory at any moment, so replace files atomically:
   atomic on one file system). `cp` straight over `config.json` can be read half-written; the agent then
   rejects it (bad signature or JSON) and retries on the next pass, but it is noisy.
 - Follow the [publishing order](README.md#publishing-order): lists first, then `config.json.sig`,
-  then `config.json`.
+  then `config.json`. `nfsync publish release/ --dest file:///srv/nfsync/prod` does both (temporary
+  file + rename, in that order).
 - Alternatively, publish each release into a new directory and switch a symlink
   (`ln -sfn release-142 current && mv -T`), with `source.url` pointing at `current`.
 

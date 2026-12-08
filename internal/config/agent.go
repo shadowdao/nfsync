@@ -3,6 +3,7 @@ package config
 import (
 	"crypto/ed25519"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/netip"
@@ -28,6 +29,9 @@ const (
 	DefaultDriftCheckInterval     = 30 * time.Second
 	DefaultAllowlistShrinkPercent = 50
 	DefaultSourceTimeout          = 30 * time.Second
+	DefaultRollbackWindow         = 30 * time.Second
+	DefaultRollbackCheckInterval  = 5 * time.Second
+	DefaultRollbackCommandTimeout = 10 * time.Second
 )
 
 // Source types.
@@ -121,6 +125,12 @@ type AgentFlags struct {
 //	NFSYNC_DRIFT_CHECK_INTERVAL      drift_check_interval (Go duration)
 //	NFSYNC_ALLOWLIST_SHRINK_PERCENT  allowlist_shrink_percent (integer)
 //	NFSYNC_FORCE_VERSION             force_version (true/false)
+//	NFSYNC_ROLLBACK_WINDOW           rollback.window (Go duration; "0s" disables)
+//	NFSYNC_ROLLBACK_CHECK_INTERVAL   rollback.check_interval (Go duration)
+//	NFSYNC_ROLLBACK_COMMAND          rollback.command: a JSON array of strings
+//	                                 ('["/usr/bin/curl","-fsS","http://..."]'),
+//	                                 or whitespace-separated words
+//	NFSYNC_ROLLBACK_COMMAND_TIMEOUT  rollback.command_timeout (Go duration)
 //
 // An empty variable counts as unset.
 func LoadAgentConfig(path string, env map[string]string, flags AgentFlags) (*AgentConfig, error) {
@@ -263,6 +273,17 @@ func applyEnv(c *AgentConfig, env map[string]string, errs *Errors) []safeOrigin 
 	dur("NFSYNC_DRIFT_CHECK_INTERVAL", &c.DriftCheckInterval)
 	integer("NFSYNC_ALLOWLIST_SHRINK_PERCENT", &c.AllowlistShrinkPercent)
 	boolean("NFSYNC_FORCE_VERSION", &c.ForceVersion)
+	dur("NFSYNC_ROLLBACK_WINDOW", &c.Rollback.Window)
+	dur("NFSYNC_ROLLBACK_CHECK_INTERVAL", &c.Rollback.CheckInterval)
+	dur("NFSYNC_ROLLBACK_COMMAND_TIMEOUT", &c.Rollback.CommandTimeout)
+	if v, ok := get("NFSYNC_ROLLBACK_COMMAND"); ok {
+		argv, err := parseCommandSpec(v)
+		if err != nil {
+			errs.add(loc("NFSYNC_ROLLBACK_COMMAND"), err.Error(), nil)
+		} else {
+			c.Rollback.Command = argv
+		}
+	}
 
 	if v, ok := get("NFSYNC_PUBLIC_KEYS"); ok {
 		keys, err := parsePublicKeySpecs(strings.Split(v, ","), loc("NFSYNC_PUBLIC_KEYS"))
@@ -539,6 +560,9 @@ func ApplyAgentDefaults(c *AgentConfig) {
 	def(&c.Listen, DefaultListen)
 	defDur(&c.DriftCheckInterval, DefaultDriftCheckInterval)
 	defInt(&c.AllowlistShrinkPercent, DefaultAllowlistShrinkPercent)
+	defDur(&c.Rollback.Window, DefaultRollbackWindow)
+	defDur(&c.Rollback.CheckInterval, DefaultRollbackCheckInterval)
+	defDur(&c.Rollback.CommandTimeout, DefaultRollbackCommandTimeout)
 
 	if c.Source.Type == "" && c.Source.URL != "" {
 		u := strings.ToLower(c.Source.URL)
@@ -668,7 +692,35 @@ func ValidateAgentConfig(c *AgentConfig) error {
 	if s := c.AllowlistShrinkPercent; s != nil && (*s < 0 || *s > 100) {
 		errs.addf("allowlist_shrink_percent", nil, "must be 0-100 (0 disables the check), got %d", *s)
 	}
+	if d := c.Rollback.CheckInterval; d != nil && d.Duration <= 0 {
+		errs.add("rollback.check_interval", "must be positive", nil)
+	}
+	if d := c.Rollback.CommandTimeout; d != nil && d.Duration <= 0 {
+		errs.add("rollback.command_timeout", "must be positive", nil)
+	}
+	if cmd := c.Rollback.Command; cmd != nil {
+		if len(cmd) == 0 || strings.TrimSpace(cmd[0]) == "" {
+			errs.add("rollback.command", "must be a non-empty argv list whose first element is the program", nil)
+		}
+	}
 	return errs.err()
+}
+
+// parseCommandSpec parses NFSYNC_ROLLBACK_COMMAND: a JSON array of strings,
+// or whitespace-separated words (no quoting; use the JSON form for
+// arguments containing spaces).
+func parseCommandSpec(v string) ([]string, error) {
+	if strings.HasPrefix(v, "[") {
+		var argv []string
+		if err := json.Unmarshal([]byte(v), &argv); err != nil {
+			return nil, fmt.Errorf("invalid JSON argv list: %v", err)
+		}
+		if len(argv) == 0 {
+			return nil, fmt.Errorf("empty command")
+		}
+		return argv, nil
+	}
+	return strings.Fields(v), nil
 }
 
 // DecodePublicKey decodes a trusted key's base64 (standard encoding) value

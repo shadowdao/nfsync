@@ -136,6 +136,11 @@ func (s *Source) Bucket() string { return s.bucket }
 // Prefix returns the key prefix ("" or ending in "/").
 func (s *Source) Prefix() string { return s.prefix }
 
+// Client returns the configured S3 client (same region, endpoint,
+// addressing style and credentials as Fetch uses). `nfsync publish` uses it
+// to upload with the agent's settings.
+func (s *Source) Client() *s3.Client { return s.client }
+
 // Fetch implements source.Source.
 func (s *Source) Fetch(ctx context.Context, p, lastETag string) ([]byte, string, bool, error) {
 	rel, err := file.CleanRel(p)

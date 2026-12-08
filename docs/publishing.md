@@ -8,8 +8,252 @@ config.json.sig                 detached ed25519 signature over the exact bytes 
 lists/<name>.<sha256>.txt       IP lists, immutable, named by content hash
 ```
 
-> M3 will add `nfsync build`, `diff` and `publish` to automate the steps below. Until then they are
-> done with `nfsync hash`, `validate` and `sign` plus your usual upload tool.
+The usual way to produce them is a small git repository (a *project*) and three commands in CI:
+
+```sh
+nfsync build   project/ --out release/ --sign-key prod.pem   # normalize lists, write config.json + .sig
+nfsync diff    s3://acme-nfsync/prod/ release/               # what changes, for review
+nfsync publish release/ --dest s3://acme-nfsync/prod/        # lists, then signature, then manifest
+```
+
+[Building a release](#building-a-release) describes the project format and the commands. Sections 1
+to 5 after it describe the published files themselves, and how to produce them by hand with
+`nfsync hash`, `validate` and `sign` if you prefer your own tooling.
+
+## Building a release
+
+### The project
+
+A project is a directory with `nfsync.project.json` and the list files:
+
+```
+project/
+  nfsync.project.json
+  lists/office-vpn.txt
+  lists/partners.txt
+  feeds/spamhaus-drop.txt       fetched and committed (or downloaded) by CI
+```
+
+```jsonc
+{
+  // Comments and trailing commas are allowed in the project file.
+  "environment": "prod",
+  "expires_in": "168h",
+  "policies": [
+    {
+      "name": "public-web",
+      "ports": { "tcp": [80, 443] },
+      "mode": "deny_listed",
+      "deny": ["spamhaus"],
+      "max_staleness": "24h"
+    },
+    {
+      "name": "admin",
+      "ports": { "tcp": [8443] },
+      "mode": "allow_listed",
+      "allow": ["office-vpn", "partners"]
+    }
+  ],
+  "lists": {
+    "office-vpn": { "file": "lists/office-vpn.txt" },
+    "partners":   { "file": "lists/partners.txt" },
+    "spamhaus":   { "file": "feeds/spamhaus-drop.txt", "source": "s3://shared-feeds/nfsync/" }
+  }
+}
+```
+
+| Field | Required | Description |
+|---|---|---|
+| `environment` | yes | Copied into the manifest; must equal the agents' `environment`. |
+| `expires_in` | no | Manifest lifetime from the build time, as a Go duration. Default `168h` (7 days). Rebuild and publish well before it runs out. |
+| `policies` | yes | Exactly the manifest's [policies](#policies), copied unchanged. |
+| `lists` | yes | List name → `file` (relative to the project directory) and an optional `source` (a [per-list source](sources/README.md#per-list-sources), copied into the manifest). |
+| `$schema` | no | Ignored; for editors. |
+
+Parsing is strict like the manifest's: unknown or duplicate keys and wrong types are errors with their
+path, for example `project/nfsync.project.json: policies[1].modee: unknown field (did you mean "mode"?)`.
+
+### `nfsync build`
+
+```sh
+nfsync build <project-dir> --out <release-dir> [flags]
+```
+
+It parses every list file strictly (a malformed line or an entry with host bits set is an error,
+reported as `file:line`), normalizes it (duplicates removed, overlapping and adjacent prefixes merged,
+IPv4 and IPv6 split and sorted), and writes the release directory:
+
+```
+release/
+  config.json                              canonical JSON
+  config.json.sig                          with --sign-key
+  lists/<name>.<sha256>.txt                normalized list, one prefix per line
+```
+
+`config.json` is plain JSON with a fixed key order and two-space indentation, so building the same
+inputs with the same `--version` and `--now` gives byte-identical output. It is checked with the same
+validation as `nfsync validate` (policy modes, ports claimed twice, unknown lists, empty allow lists,
+...); errors point at the project file. Building again into the same directory adds the new list files
+and replaces the manifest; an unsigned build removes a stale `config.json.sig`.
+
+| Flag | Default | Description |
+|---|---|---|
+| `--out DIR` | required | Release directory to write. |
+| `--version N` | build time (Unix seconds) | Manifest `version`. Unix time keeps it increasing without state. |
+| `--now RFC3339` | current time | Build time; `expires` = now + `expires_in`. |
+| `--sign-key FILE` | none | Sign `config.json` (writes `config.json.sig`). The key file must not be readable by group or others. |
+| `--agent-config FILE` | none | An agent config (`agent.json`): enables the safe-list overlap warning, warns when its `environment` differs, and warns when `--sign-key` isn't one of its `signing.public_keys`. |
+| `--previous LOC` | none | The release currently published: a directory, `file://`, `https://` or `s3://` location. Enables the version and size-change checks. A location with no `config.json` yet is skipped with a note. |
+| `--max-change-percent P` | `50` | Warn when a list's prefix count changes by more than P% versus `--previous`. `0` disables. |
+| `--strict=false` | strict | Mask entries with host bits set (with a warning) instead of rejecting them. |
+| `--fail-on-warning` | off | Exit with an error, writing nothing, if there is any warning. |
+| `--region`, `--endpoint`, `--path-style`, `--profile`, `--timeout` | | How to read an `s3://` (or `https://`) `--previous`; same meaning as the agent's [s3 settings](sources/s3.md#configuration). |
+
+Safety checks (warnings go to stderr, prefixed `warning:`):
+
+- a deny list contains `0.0.0.0/0` or `::/0` (it blocks every client of the policy's ports);
+- a deny-list entry overlaps a safe-list source of `--agent-config` (the safe list wins there, so the
+  entry is partly ineffective);
+- a list's size changed by more than `--max-change-percent` versus `--previous` (a truncated or
+  runaway feed);
+- a list not used by any policy, a policy requesting `on_failure: "open"`, a `deny_listed` policy
+  without deny lists.
+
+It is an **error** if the new `version` is not greater than the previous release's: agents would refuse
+it. `--previous` checks the previous lists' hashes but not its signature.
+
+### `nfsync diff`
+
+```sh
+nfsync diff <old> <new> [--format text|markdown|json] [--max-prefixes 50] [--exit-code]
+```
+
+`old` and `new` are release directories or published locations (`file://`, `https://`, `s3://`, with
+the same s3 flags as `build`). It prints the version, environment and expiry of both sides, policies
+added, removed or changed (field by field: `ports`, `mode`, `allow`, `deny`, `on_failure`,
+`max_staleness`, `revocation`), and per list whether it was added, removed or changed, with the added
+and removed prefixes (at most `--max-prefixes` of each per list in text and markdown; JSON has all).
+If `old` has no `config.json` yet, everything is shown as added.
+
+Prefixes are compared exactly: if `10.0.0.0/24` becomes `10.0.0.0/25`, the diff shows the /24 removed
+and the /25 added.
+
+`--format markdown` is meant for a pull request comment. `--exit-code` exits 1 when policies, lists or
+the environment differ (a new version or expiry alone does not count); otherwise `diff` exits 0 unless
+it fails.
+
+### `nfsync publish`
+
+```sh
+nfsync publish <release-dir> --dest <file:///path | s3://bucket/prefix/ | https://host/path/> [flags]
+```
+
+It first verifies the release: `config.json` is a valid, unexpired manifest in plain JSON,
+`config.json.sig` is present and well-formed, and every referenced list exists with the right sha256.
+With `--public-key key_id:base64` (repeatable) or `--agent-config agent.json` the signature must also
+verify against those keys (and, with `--agent-config`, the environment must match). Always pass one of
+them in CI, so a release signed with the wrong key is never published.
+
+It then uploads in the [safe order](sources/README.md#publishing-order): every list, then
+`config.json.sig`, then `config.json`. Objects that already exist with the same content are skipped, so
+publishing again is cheap and only the lists that changed are uploaded.
+
+| Destination | How |
+|---|---|
+| `file:///srv/nfsync/prod` (or a plain path) | Each file is written to a temporary file in the destination directory and renamed into place. |
+| `s3://bucket/prefix/` | `PutObject` with credentials from the AWS SDK chain. Lists get `Cache-Control: public, max-age=31536000, immutable`, the manifest and signature `no-cache`. Existing objects are compared by size and ETag (MD5). |
+| `https://host/path/` | HTTP `PUT` of each file, for a server that accepts uploads (WebDAV: nginx `dav_methods PUT`, Apache `mod_dav`, rclone serve webdav, an artifact repository). Credentials in the URL (`https://user:pass@host/...`) are sent as basic auth. A `409 Conflict` creates the parent collection (`lists/`) with `MKCOL` and retries. Existing files are compared by downloading them. |
+
+| Flag | Description |
+|---|---|
+| `--dest URL` | Required. Base location the agents read (`source.url`). |
+| `--public-key ID:B64`, `--agent-config FILE` | Verify the signature against these keys. |
+| `--environment E` | The manifest's environment must be `E`. |
+| `--dry-run` | Verify and print the plan (which objects would be uploaded, which are unchanged); upload nothing. |
+| `--skip-override-lists` | Don't upload lists that have a per-list `source`. By default they are uploaded to that location (for `s3://`, with the `--region`/`--endpoint`/`--path-style`/`--profile` settings when `--dest` is also `s3://`, like the agent). |
+| `--region`, `--endpoint`, `--path-style`, `--profile`, `--timeout` | S3 settings, as for the agent's [s3 source](sources/s3.md#configuration). |
+
+`publish` never deletes anything. Old list files stay, so agents still on the previous manifest can
+fetch them; prune them separately (see [s3](sources/s3.md#publishing)).
+
+### CI example
+
+Lists and policies live in git. Pull requests build an unsigned release and post the diff against what
+is published; merges to `main` build, sign and publish. Gitea Actions and GitHub Actions use the same
+syntax:
+
+```yaml
+# .gitea/workflows/nfsync.yml  (or .github/workflows/nfsync.yml)
+name: nfsync
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+env:
+  DEST: s3://acme-nfsync/prod/
+  AWS_REGION: eu-west-1
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install nfsync
+        run: |
+          curl -fsSLo /usr/local/bin/nfsync https://example.com/nfsync/nfsync-linux-amd64
+          chmod +x /usr/local/bin/nfsync
+      # Read-only credentials are enough for build --previous and diff.
+      - name: Build
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.NFSYNC_READ_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.NFSYNC_READ_SECRET }}
+        run: |
+          nfsync build project/ --out release/ --previous "$DEST" \
+            --agent-config project/agent.json --fail-on-warning
+      - name: Diff
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.NFSYNC_READ_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.NFSYNC_READ_SECRET }}
+        run: nfsync diff --format markdown "$DEST" release/ | tee diff.md
+      - name: Comment on the pull request
+        if: github.event_name == 'pull_request'
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}   # Gitea: a token with write:issue scope
+        run: |
+          jq -n --rawfile body diff.md '{body: $body}' |
+            curl -fsS -X POST -H "Authorization: token $TOKEN" -H 'Content-Type: application/json' \
+              --data @- "${{ github.server_url }}/api/v1/repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/comments"
+          # GitHub: use "${{ github.api_url }}/repos/${{ github.repository }}/issues/<n>/comments" instead
+          # of the /api/v1 path, or simply: gh pr comment "${{ github.event.pull_request.number }}" --body-file diff.md
+      - name: Sign and publish
+        if: github.event_name == 'push'
+        env:
+          SIGNING_KEY: ${{ secrets.NFSYNC_PROD_SIGNING_KEY }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.NFSYNC_PUBLISH_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.NFSYNC_PUBLISH_SECRET }}
+        run: |
+          umask 077
+          printf '%s\n' "$SIGNING_KEY" > "$RUNNER_TEMP/prod.pem"
+          nfsync build project/ --out release/ --previous "$DEST" \
+            --agent-config project/agent.json --sign-key "$RUNNER_TEMP/prod.pem"
+          rm -f "$RUNNER_TEMP/prod.pem"
+          nfsync publish release/ --dest "$DEST" --agent-config project/agent.json
+```
+
+Notes:
+
+- `project/agent.json` is a copy of the agents' config (or just its `environment`, `safe_list` and
+  `signing.public_keys`); it is only read. It enables the safe-list check, and `publish` refuses a
+  release not signed by a key the agents trust.
+- The publish step rebuilds instead of reusing the pull request's output so the version is the merge
+  time; pin `--version`/`--now` if you need a reproducible build.
+- Third-party feeds (Spamhaus DROP, cloud ranges) are best downloaded by a scheduled job and committed,
+  so every change goes through review and the size-change warning. Downloading them in the build step
+  works too; then `--max-change-percent` and `--fail-on-warning` are your guard against a truncated
+  feed.
+- Without S3, use `--dest file:///srv/nfsync/prod` on a host that serves that directory, or
+  `--dest https://ci:$DAV_PASSWORD@config.example.com/nfsync/prod/` for a WebDAV server.
 
 ## 1. List files
 
@@ -32,7 +276,8 @@ Plain text, one entry per line:
 - Lists of tens of thousands of entries are fine: 60,000 prefixes load into the kernel in under
   100 ms.
 
-Name each file after its content hash so it never changes once published:
+`nfsync build` writes normalized copies named by content hash. By hand, name each file after its
+content hash so it never changes once published:
 
 ```sh
 sha=$(nfsync hash lists/office-vpn.txt | cut -d' ' -f1)
@@ -154,8 +399,8 @@ Use a separate key per environment if different people may publish to each.
 
 ## 5. Publish
 
-Upload in this order: list files, then `config.json.sig`, then `config.json`. Details and examples
-for each source type: [file](sources/file.md#updating-files-safely),
+`nfsync publish` does this for you (see [above](#nfsync-publish)). By hand, upload in this order: list
+files, then `config.json.sig`, then `config.json`. Details and examples for each source type: [file](sources/file.md#updating-files-safely),
 [http](sources/http.md#publishing), [s3](sources/s3.md#publishing).
 
 ## Rolling back
@@ -169,7 +414,9 @@ In an emergency, a single host can be forced back to a lower version with
 
 Rolling back the rules does not restore connections that were dropped when an IP was blocked.
 
-## Example CI job (until `nfsync build` lands)
+## Doing it by hand
+
+Without `nfsync build` (for example with your own templating), the same steps are:
 
 ```sh
 set -euo pipefail
@@ -186,9 +433,8 @@ jq --argjson v "$(date +%s)" --arg e "$(date -u -d '+7 days' +%Y-%m-%dT%H:%M:%SZ
    '.version = $v | .expires = $e' <<<"$manifest" > release/config.json
 nfsync validate --strict --environment prod release/config.json
 nfsync sign --key "$SIGNING_KEY_FILE" release/config.json
-aws s3 cp release/lists/ s3://acme-nfsync/prod/lists/ --recursive
-aws s3 cp release/config.json.sig s3://acme-nfsync/prod/
-aws s3 cp release/config.json s3://acme-nfsync/prod/
+nfsync publish release/ --dest s3://acme-nfsync/prod/ --agent-config agent.json
 ```
 
-Using the Unix time as `version` keeps it increasing without tracking state.
+Unlike `build`, this publishes the list files as written (not normalized), and has none of the safety
+warnings.

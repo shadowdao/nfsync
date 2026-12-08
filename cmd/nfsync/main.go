@@ -49,6 +49,11 @@ Authoring:
   nfsync keygen --key-id ID --out FILE                    new ed25519 signing key
   nfsync sign --key FILE <config.json>                    write <config.json>.sig
   nfsync hash <list-file>...                              sha256 of list files
+
+CI:
+  nfsync build <project-dir> --out DIR [--sign-key FILE]   normalize lists, write config.json (+ .sig)
+  nfsync diff <old> <new> [--format text|markdown|json]   compare two releases (dirs or source URLs)
+  nfsync publish <release-dir> --dest URL [--dry-run]     verify, upload lists, sig, manifest
   nfsync schema [--agent]                                 print the JSON Schema
   nfsync version
 `
@@ -75,6 +80,12 @@ func main() {
 		err = cmdKeygen(args)
 	case "sign":
 		err = cmdSign(args)
+	case "build":
+		err = cmdBuild(args)
+	case "diff":
+		err = cmdDiff(args)
+	case "publish":
+		err = cmdPublish(args)
 	case "hash":
 		err = cmdHash(args)
 	case "schema":
@@ -167,7 +178,8 @@ func newLogger() *slog.Logger {
 }
 
 // buildAgent assembles the reconcile agent from the config.
-func buildAgent(cfg *config.AgentConfig, log *slog.Logger, withSource bool) (*reconcile.Agent, *report.Reporter, error) {
+// mods may adjust the dependencies before the agent is created.
+func buildAgent(cfg *config.AgentConfig, log *slog.Logger, withSource bool, mods ...func(*reconcile.Deps)) (*reconcile.Agent, *report.Reporter, error) {
 	var keys []sign.Key
 	for _, k := range cfg.Signing.PublicKeys {
 		key, err := sign.ParseKey(k.KeyID, k.PublicKey)
@@ -199,8 +211,12 @@ func buildAgent(cfg *config.AgentConfig, log *slog.Logger, withSource bool) (*re
 		listSource = cache.For
 	}
 	rep := report.New(version)
-	a := reconcile.New(reconcile.Deps{Config: cfg, Source: src, ListSource: listSource, Applier: app,
-		Store: store, Verifier: verifier, Reporter: rep, Log: log})
+	deps := reconcile.Deps{Config: cfg, Source: src, ListSource: listSource, Applier: app,
+		Store: store, Verifier: verifier, Reporter: rep, Log: log}
+	for _, m := range mods {
+		m(&deps)
+	}
+	a := reconcile.New(deps)
 	return a, rep, nil
 }
 
@@ -256,7 +272,13 @@ func cmdRun(args []string) error {
 		return err
 	}
 	log := newLogger()
-	a, rep, err := buildAgent(cfg, log, true)
+	// The rollback self-check (spec 9) includes our own /healthz, except
+	// with --once where nothing serves it.
+	a, rep, err := buildAgent(cfg, log, true, func(d *reconcile.Deps) {
+		if !*once {
+			d.HealthCheck = selfHealthCheck(cfg.Listen)
+		}
+	})
 	if err != nil {
 		return err
 	}
@@ -327,6 +349,39 @@ func cmdRun(args []string) error {
 	}
 	log.Info("shutting down; kernel rules stay in place")
 	return nil
+}
+
+// selfHealthCheck returns a check that GETs the agent's own /healthz. An
+// unspecified listen host (0.0.0.0, ::) is reached over loopback.
+func selfHealthCheck(listen string) func(context.Context) error {
+	host, port, err := net.SplitHostPort(listen)
+	if err == nil {
+		if ip := net.ParseIP(host); host == "" || (ip != nil && ip.IsUnspecified()) {
+			host = "127.0.0.1"
+			if ip != nil && ip.To4() == nil {
+				host = "::1"
+			}
+		}
+		listen = net.JoinHostPort(host, port)
+	}
+	url := "http://" + listen + "/healthz"
+	client := &http.Client{Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true}}
+	return func(ctx context.Context) error {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			return err
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("GET %s: %s", url, resp.Status)
+		}
+		return nil
+	}
 }
 
 func cmdStatus(args []string) error {

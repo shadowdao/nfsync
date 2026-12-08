@@ -45,6 +45,8 @@ func TestLoadAgentConfigDefaults(t *testing.T) {
 		Listen:                 "127.0.0.1:9180",
 		DriftCheckInterval:     &Duration{30 * time.Second},
 		AllowlistShrinkPercent: new(50),
+		Rollback: RollbackConfig{Window: &Duration{30 * time.Second}, CheckInterval: &Duration{5 * time.Second},
+			CommandTimeout: &Duration{10 * time.Second}},
 	}
 	if !reflect.DeepEqual(cfg, want) {
 		t.Errorf("got  %+v\nwant %+v", cfg, want)
@@ -275,6 +277,29 @@ func TestLoadAgentConfigErrors(t *testing.T) {
 		{name: "bad http url", env: with("NFSYNC_SOURCE_TYPE", "http", "NFSYNC_SOURCE_URL", "https:///x?y=1"), want: []string{`source.url: URL "https:///x?y=1" has no host`}},
 		{name: "negative flag duration", env: base, flags: AgentFlags{TriggerInterval: new(-time.Second)}, want: []string{"flag --interval: duration must not be negative"}},
 		{
+			name: "bad rollback settings",
+			file: `{"rollback": {"check_interval": "0s", "command_timeout": "0s", "command": [], "windw": "1s"}}`,
+			env:  base,
+			want: []string{`rollback.windw: unknown field (did you mean "window"?)`},
+		},
+		{
+			name: "bad rollback values",
+			file: `{"rollback": {"check_interval": "0s", "command_timeout": "0s", "command": [""]}}`,
+			env:  with("NFSYNC_ROLLBACK_WINDOW", "-1s"),
+			want: []string{`env NFSYNC_ROLLBACK_WINDOW: invalid duration "-1s"`},
+		},
+		{
+			name: "bad rollback values after merge",
+			file: `{"rollback": {"check_interval": "0s", "command_timeout": "0s", "command": [""]}}`,
+			env:  base,
+			want: []string{
+				"rollback.check_interval: must be positive",
+				"rollback.command_timeout: must be positive",
+				"rollback.command: must be a non-empty argv list",
+			},
+		},
+		{name: "bad rollback command env", env: with("NFSYNC_ROLLBACK_COMMAND", `["/bin/x", 1]`), want: []string{"env NFSYNC_ROLLBACK_COMMAND: invalid JSON argv list"}},
+		{
 			name: "file syntax error",
 			file: "{\n \"environment\": \"prod\",,\n}",
 			want: []string{"agent.json: line 2, column"},
@@ -378,6 +403,40 @@ func TestParseS3URL(t *testing.T) {
 		"s3://bucket/./x", "s3://bucket/x?y", "s3://bucket:9000/x", "s3://u@bucket/x", "s3:bucket"} {
 		if _, _, err := ParseS3URL(bad); err == nil {
 			t.Errorf("ParseS3URL(%q) accepted", bad)
+		}
+	}
+}
+
+func TestLoadAgentConfigRollback(t *testing.T) {
+	base := map[string]string{
+		"NFSYNC_ENVIRONMENT": "prod",
+		"NFSYNC_SOURCE_URL":  "/srv",
+		"NFSYNC_PUBLIC_KEYS": "k:" + testKey,
+	}
+	path := writeFile(t, `{"rollback": {"window": "0s", "check_interval": "1s", "command": ["/bin/true", "a b"]}}`)
+	cfg, err := LoadAgentConfig(path, base, AgentFlags{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := cfg.Rollback
+	if r.Window.Duration != 0 || r.CheckInterval.Duration != time.Second || r.CommandTimeout.Duration != 10*time.Second ||
+		!reflect.DeepEqual(r.Command, []string{"/bin/true", "a b"}) {
+		t.Fatalf("file rollback = %+v", r)
+	}
+	for spec, want := range map[string][]string{
+		`["/usr/bin/curl", "-fsS", "http://x/a b"]`: {"/usr/bin/curl", "-fsS", "http://x/a b"},
+		"  /bin/check --fast ":                      {"/bin/check", "--fast"},
+	} {
+		env := map[string]string{"NFSYNC_ROLLBACK_COMMAND": spec, "NFSYNC_ROLLBACK_WINDOW": "2s"}
+		for k, v := range base {
+			env[k] = v
+		}
+		cfg, err := LoadAgentConfig(path, env, AgentFlags{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(cfg.Rollback.Command, want) || cfg.Rollback.Window.Duration != 2*time.Second {
+			t.Errorf("env %q: rollback = %+v", spec, cfg.Rollback)
 		}
 	}
 }

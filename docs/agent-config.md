@@ -45,7 +45,12 @@ the baseline ruleset or the configuration errors. The JSON Schema is `nfsync sch
   "table_name": "nfsync",
   "listen": "127.0.0.1:9180",
   "drift_check_interval": "30s",
-  "allowlist_shrink_percent": 50
+  "allowlist_shrink_percent": 50,
+  "rollback": {
+    "window": "30s",
+    "check_interval": "5s",
+    "command": ["/usr/bin/curl", "-fsS", "--max-time", "3", "http://127.0.0.1:8080/health"]
+  }
 }
 ```
 
@@ -68,10 +73,48 @@ the baseline ruleset or the configuration errors. The JSON Schema is `nfsync sch
 | `drift_check_interval` | `NFSYNC_DRIFT_CHECK_INTERVAL` | `30s` | How often to check the kernel table is still intact, and re-apply if not. |
 | `allowlist_shrink_percent` | `NFSYNC_ALLOWLIST_SHRINK_PERCENT` | `50` | Reject a config whose allow list shrinks by more than this percent vs. the last applied one. `0` disables. |
 | `force_version` | `NFSYNC_FORCE_VERSION` | `false` | Allow applying a lower `version` than the last applied one (emergency rollback). |
+| `rollback.window` | `NFSYNC_ROLLBACK_WINDOW` | `30s` | How long to self-check after a structural change before keeping it; `0s` disables the rollback timer. See [Rollback timer](#rollback-timer). |
+| `rollback.check_interval` | `NFSYNC_ROLLBACK_CHECK_INTERVAL` | `5s` | Time between self-checks within the window. |
+| `rollback.command` | `NFSYNC_ROLLBACK_COMMAND` (JSON array, or space-separated words) | none | Extra check: argv list run without a shell; exit status `0` means healthy. |
+| `rollback.command_timeout` | `NFSYNC_ROLLBACK_COMMAND_TIMEOUT` | `10s` | Limit for each run of `rollback.command` (and of the `/healthz` self-request). |
 | `mode` | `NFSYNC_MODE` | `filter` | `proxy` is reserved for a later milestone. |
 | `backend` | `NFSYNC_BACKEND` | `nftables` | `iptables` is reserved for a later milestone. |
 
 Durations use Go syntax: `90s`, `5m`, `24h`.
+
+## Rollback timer
+
+A **structural** change is anything other than set contents: policies added or removed, ports, modes,
+the safe list, `default_inbound`. List updates (IPs added to or removed from a list) are not
+structural and apply immediately. The first config applied over the boot-time baseline is structural.
+The timer applies to newly fetched manifests only; loading last-known-good at start and a policy
+falling back to `on_failure` after `max_staleness` are not checked.
+
+After a structural change the agent checks itself every `check_interval` until `window` has passed
+(the last check runs at the end of the window):
+
+1. the kernel table still matches what was just applied (nothing flushed or replaced it);
+2. every safe-list rule (`safe:<name>`) is in place with its full set of sources;
+3. the agent's own `/healthz` answers `200` (daemon only; `run --once` serves no endpoint);
+4. `rollback.command`, if set, exits `0`. It runs without a shell (`argv[0]` is looked up in `PATH`
+   unless it contains a `/`), with `NFSYNC_CONFIG_VERSION` set to the version being checked. Use it to
+   check what the new rules could break, e.g. that your application's health endpoint is still
+   reachable through them.
+
+Reachability of the config source is deliberately **not** checked: a source outage must never revert
+a good config.
+
+If any check fails, the agent re-applies the ruleset that was in force before (last-known-good, or
+the baseline if the host had never been configured), keeps the previous config, does **not** persist
+the new one, and reports the failure in `/status` (`last_error`, `rollbacks`, `last_rollback` with
+the time, rejected version, manifest sha256 and reason). The rejected manifest is not applied again;
+publishing a new manifest (any change to its bytes, normally a new `version`) is tried normally. This
+memory is not persisted: after an agent restart the same manifest is tried once more.
+
+During the window the reconcile pass is blocked (drift checks and the next pull wait), and `run
+--once` takes at least `window` to return for a structural change. If the agent is stopped during the
+window, the unconfirmed change is reverted before exit and is retried on the next start. Killed
+connections (revocation) are not restored by a rollback.
 
 ## Safe list
 
@@ -128,5 +171,5 @@ source outage you don't want a load balancer or autoscaling group to replace eve
 
 `GET /status` (or `nfsync status`) returns JSON with `config_version`, `applied_at`,
 `source_last_success`, `stale_seconds`, `enforcement`, `last_error`, per-policy states, per-list
-counts and changes, warnings, and drift events. If a load balancer must reach it, set `listen` to a
+counts and changes, warnings, drift events, and rollbacks (`rollbacks`, `last_rollback`). If a load balancer must reach it, set `listen` to a
 reachable address **and** add the load balancer's source range to the safe list.

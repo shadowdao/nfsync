@@ -72,6 +72,8 @@ func newFixture(t *testing.T) *fixture {
 		StateDir: t.TempDir(),
 	}
 	config.ApplyAgentDefaults(f.cfg)
+	// The rollback timer is off unless a test enables it (rollback_test.go).
+	f.cfg.Rollback.Window = &config.Duration{}
 	f.newAgent()
 	return f
 }

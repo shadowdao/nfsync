@@ -179,6 +179,41 @@ type AgentConfig struct {
 	// ForceVersion, when set, permits applying a manifest whose version is
 	// lower than the last applied one (local anti-rollback override).
 	ForceVersion bool `json:"force_version,omitempty"`
+	// Rollback configures the self-check run after structural changes
+	// (spec section 9, D7).
+	Rollback RollbackConfig `json:"rollback,omitempty"`
+}
+
+// RollbackConfig configures the rollback timer (spec section 9, D7).
+//
+// After a structural change (anything other than set elements: policies
+// added or removed, ports, modes, the safe list, default_inbound, ...) the
+// agent runs a self-check every CheckInterval until Window has elapsed. If
+// any check fails, it re-applies the previous ruleset (last-known-good, or
+// the baseline if it was never configured), keeps the previous config, and
+// does not persist the new one. The rejected manifest (by sha256 of its
+// bytes) is not tried again until a different manifest is published; that
+// memory is not persisted, so an agent restart retries it once.
+//
+// Built-in checks: the kernel table still matches what was applied, the
+// safe-list rules are present, and the agent's own /healthz answers (daemon
+// only). Command adds an operator-supplied check. An unreachable config
+// source is never a failure (D7).
+type RollbackConfig struct {
+	// Window is how long the self-check runs after a structural change.
+	// Default 30s; "0s" disables the rollback timer.
+	Window *Duration `json:"window,omitempty"`
+	// CheckInterval is the time between self-checks within the window.
+	// Default 5s. The last check runs when the window ends.
+	CheckInterval *Duration `json:"check_interval,omitempty"`
+	// Command is an optional extra check, an argv list run without a shell
+	// (argv[0] is looked up in PATH unless it contains a "/"). Exit status 0
+	// means healthy. It runs with NFSYNC_CONFIG_VERSION set to the version
+	// being checked.
+	Command []string `json:"command,omitempty"`
+	// CommandTimeout bounds each run of Command (and of the /healthz
+	// request). Default 10s.
+	CommandTimeout *Duration `json:"command_timeout,omitempty"`
 }
 
 // SourceConfig says where to fetch the remote manifest from.

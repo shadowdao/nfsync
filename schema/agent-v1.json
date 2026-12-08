@@ -19,6 +19,30 @@
         "public_key"
       ]
     },
+    "RollbackConfig": {
+      "properties": {
+        "window": {
+          "type": "string",
+          "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$"
+        },
+        "check_interval": {
+          "type": "string",
+          "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$"
+        },
+        "command": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "command_timeout": {
+          "type": "string",
+          "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$"
+        }
+      },
+      "additionalProperties": false,
+      "type": "object"
+    },
     "SafeEntry": {
       "properties": {
         "name": {
@@ -202,6 +226,9 @@
     },
     "force_version": {
       "type": "boolean"
+    },
+    "rollback": {
+      "$ref": "#/$defs/RollbackConfig"
     }
   },
   "additionalProperties": false,
