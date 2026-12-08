@@ -450,3 +450,22 @@ func TestWarnDenyAll(t *testing.T) {
 		t.Errorf("got %q", w)
 	}
 }
+
+func TestValidateListSizesShrinkFloor(t *testing.T) {
+	m := &Manifest{Filter: &Filter{
+		Policies: []Policy{{Name: "admin", Mode: PolicyAllowListed, Allow: []string{"office"}}},
+		Lists:    map[string]ListRef{"office": {}},
+	}}
+	// 5 -> 1 is -80% but only 4 entries: allowed.
+	if err := ValidateListSizes(m, map[string]int{"office": 1}, map[string]int{"office": 5}, 50); err != nil {
+		t.Fatalf("small shrink rejected: %v", err)
+	}
+	// 100 -> 20 is -80% and 80 entries: rejected.
+	if err := ValidateListSizes(m, map[string]int{"office": 20}, map[string]int{"office": 100}, 50); err == nil {
+		t.Fatal("large shrink accepted")
+	}
+	// Emptying a small allow list is still rejected (lockout), floor or not.
+	if err := ValidateListSizes(m, map[string]int{"office": 0}, map[string]int{"office": 3}, 50); err == nil {
+		t.Fatal("empty allow list accepted")
+	}
+}

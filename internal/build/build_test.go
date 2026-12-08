@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -391,21 +392,15 @@ func TestBuildPrevious(t *testing.T) {
 		}
 	}
 
-	// abuse: 2 -> 5 entries (+150%), office-vpn: 3 -> 2 (-33%).
+	// abuse: 2 -> 5 entries (+150%), office-vpn: 3 -> 2 (-33%): large
+	// percentages, but below config.MinSizeChangeEntries, so no warning.
 	files := defaultFiles()
 	files["feeds/abuse.txt"] = "192.0.2.0/24\n10.0.0.0/8\n172.16.0.0/12\n198.18.0.0/15\n100.64.0.0/10\n"
 	files["lists/office-vpn.txt"] = "203.0.113.0/24\n2001:db8::/32\n"
 	dir = writeProject(t, testProject, files)
-	res = mustBuild(t, dir, Options{Version: 11, Previous: prev, MaxChangePercent: 50})
-	if len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], `list "abuse": size changed by 150% (2 -> 5 entries), more than the 50% threshold`) {
-		t.Fatalf("warnings %q", res.Warnings)
-	}
 	res = mustBuild(t, dir, Options{Version: 11, Previous: prev, MaxChangePercent: 30})
-	if len(res.Warnings) != 2 || !hasWarning(res.Warnings, `list "office-vpn": size changed by 33%`) {
-		t.Fatalf("warnings %q", res.Warnings)
-	}
-	if res := mustBuild(t, dir, Options{Version: 11, Previous: prev, MaxChangePercent: 0}); len(res.Warnings) != 0 {
-		t.Fatalf("disabled check warned: %q", res.Warnings)
+	if len(res.Warnings) != 0 {
+		t.Fatalf("small-list changes warned: %q", res.Warnings)
 	}
 
 	// A location without config.json is "no previous release".
@@ -420,14 +415,42 @@ func TestBuildPrevious(t *testing.T) {
 	}
 }
 
-func TestSizeChangesFromEmpty(t *testing.T) {
-	ws := SizeChanges(map[string]lists.List{"a": {}}, map[string]lists.List{"a": lists.Normalize(nil), "b": {}}, 50)
-	if len(ws) != 0 {
-		t.Fatalf("%q", ws)
+// hosts returns a list of n distinct, non-adjacent /32 prefixes.
+func hosts(n int) lists.List {
+	ps := make([]netip.Prefix, n)
+	for i := range n {
+		ps[i] = netip.PrefixFrom(netip.AddrFrom4([4]byte{10, byte(i >> 8), byte(i), 1}), 32)
 	}
-	one := lists.Normalize(mustPrefixes(t, "10.0.0.0/8"))
-	ws = SizeChanges(map[string]lists.List{"a": {}}, map[string]lists.List{"a": one}, 50)
-	if len(ws) != 1 || !strings.Contains(ws[0], "from 0 to 1") {
-		t.Fatalf("%q", ws)
+	return lists.Normalize(ps)
+}
+
+func TestSizeChanges(t *testing.T) {
+	cases := []struct {
+		old, cur, pct int
+		want          string // substring of the single warning, "" = none
+	}{
+		{0, 0, 50, ""},
+		{0, 1, 50, ""},                 // below the entry floor
+		{0, 20, 50, "from 0 to 20"},    // from empty, large enough
+		{2, 5, 50, ""},                 // +150% but only 3 entries
+		{20, 27, 30, ""},               // +35% but only 7 entries
+		{20, 35, 50, "changed by 75%"}, // both thresholds exceeded
+		{40, 55, 30, "changed by 37%"}, // shrink and growth alike
+		{55, 40, 30, ""},               // -27%: below 30%
+		{40, 55, 50, ""},               // +37% below 50%
+		{40, 10, 0, ""},                // 0 disables the check
+	}
+	for _, c := range cases {
+		ws := SizeChanges(map[string]lists.List{"a": hosts(c.old)}, map[string]lists.List{"a": hosts(c.cur)}, c.pct)
+		switch {
+		case c.want == "" && len(ws) != 0:
+			t.Errorf("%d -> %d at %d%%: unexpected %q", c.old, c.cur, c.pct, ws)
+		case c.want != "" && (len(ws) != 1 || !strings.Contains(ws[0], c.want)):
+			t.Errorf("%d -> %d at %d%%: got %q, want %q", c.old, c.cur, c.pct, ws, c.want)
+		}
+	}
+	// A list new in this release (absent before) is not a size change.
+	if ws := SizeChanges(map[string]lists.List{}, map[string]lists.List{"b": hosts(50)}, 50); len(ws) != 0 {
+		t.Fatalf("new list warned: %q", ws)
 	}
 }

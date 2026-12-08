@@ -108,26 +108,84 @@ func main() {
 // and render, and returns a function producing config.AgentFlags.
 func agentFlags(fs *flag.FlagSet) (cfgPath *string, get func() config.AgentFlags) {
 	cfgPath = fs.String("config", config.DefaultConfigPath, "agent config file")
-	env := fs.String("environment", "", "environment name (must match the manifest)")
-	srcURL := fs.String("source-url", "", "config source base URL or directory")
-	stateDir := fs.String("state-dir", "", "state directory")
-	table := fs.String("table-name", "", "nftables table to own")
-	listen := fs.String("listen", "", "status listen address")
-	inbound := fs.String("default-inbound", "", "drop|accept")
-	region := fs.String("source-region", "", "s3 source region")
-	endpoint := fs.String("source-endpoint", "", "s3 endpoint override (R2, MinIO)")
-	profile := fs.String("source-profile", "", "AWS shared-config profile for the s3 source")
-	var pathStyle optBool
+	var f config.AgentFlags
+	fs.StringVar(&f.Environment, "environment", "", "environment name (must match the manifest)")
+	fs.StringVar(&f.Mode, "mode", "", "agent mode (filter)")
+	fs.StringVar(&f.Backend, "backend", "", "firewall backend (nftables)")
+	fs.StringVar(&f.SourceType, "source-type", "", "file|http|s3 (default: inferred from --source-url)")
+	fs.StringVar(&f.SourceURL, "source-url", "", "config source base URL or directory")
+	fs.StringVar(&f.SourceManifest, "source-manifest", "", "manifest file name (default config.json)")
+	fs.StringVar(&f.SourceRegion, "source-region", "", "s3 source region")
+	fs.StringVar(&f.SourceEndpoint, "source-endpoint", "", "s3 endpoint override (R2, MinIO)")
+	fs.StringVar(&f.SourceProfile, "source-profile", "", "AWS shared-config profile for the s3 source")
+	fs.StringVar(&f.TriggerType, "trigger", "", "pull|static")
+	fs.StringVar(&f.DefaultInbound, "default-inbound", "", "drop|accept")
+	fs.StringVar(&f.StateDir, "state-dir", "", "state directory")
+	fs.StringVar(&f.TableName, "table-name", "", "nftables table to own")
+	fs.StringVar(&f.Listen, "listen", "", "status listen address")
+	fs.StringVar(&f.RollbackCommand, "rollback-command", "", "self-check command after structural changes (JSON array or words)")
+	var pathStyle, failOpen, force optBool
 	fs.Var(&pathStyle, "source-path-style", "s3 path-style addressing (true|false)")
+	fs.Var(&failOpen, "allow-fail-open", "honor on_failure: open from the manifest (true|false)")
+	fs.Var(&force, "force-version", "allow applying a lower manifest version (true|false)")
+	var srcTimeout, interval, drift, rbWindow, rbInterval, rbCmdTimeout optDuration
+	fs.Var(&srcTimeout, "source-timeout", "per-fetch timeout (e.g. 30s)")
+	fs.Var(&interval, "interval", "pull interval (e.g. 60s)")
+	fs.Var(&drift, "drift-check-interval", "kernel table drift check interval")
+	fs.Var(&rbWindow, "rollback-window", "self-check window after structural changes (0s disables)")
+	fs.Var(&rbInterval, "rollback-check-interval", "time between self-checks in the window")
+	fs.Var(&rbCmdTimeout, "rollback-command-timeout", "timeout for each --rollback-command run")
+	var jitter, shrink optInt
+	fs.Var(&jitter, "jitter-percent", "pull interval jitter in percent")
+	fs.Var(&shrink, "allowlist-shrink-percent", "reject allow lists shrinking by more than this percent (0 disables)")
 	var keys, safe multiFlag
 	fs.Var(&keys, "public-key", "trusted key as key_id:base64 (repeatable)")
 	fs.Var(&safe, "safe-list", "safe-list entry name:proto:ports:sources (repeatable)")
 	return cfgPath, func() config.AgentFlags {
-		return config.AgentFlags{Environment: *env, SourceURL: *srcURL, StateDir: *stateDir,
-			TableName: *table, Listen: *listen, DefaultInbound: *inbound,
-			PublicKeys: keys, SafeList: safe, SourceRegion: *region, SourceEndpoint: *endpoint,
-			SourceProfile: *profile, SourcePathStyle: pathStyle.p}
+		out := f
+		out.SourcePathStyle, out.AllowFailOpen, out.ForceVersion = pathStyle.p, failOpen.p, force.p
+		out.SourceTimeout, out.TriggerInterval, out.DriftCheckInterval = srcTimeout.p, interval.p, drift.p
+		out.RollbackWindow, out.RollbackCheckInterval, out.RollbackCommandTimeout = rbWindow.p, rbInterval.p, rbCmdTimeout.p
+		out.JitterPercent, out.AllowlistShrinkPercent = jitter.p, shrink.p
+		out.PublicKeys, out.SafeList = keys, safe
+		return out
 	}
+}
+
+// optDuration is a duration flag that records whether it was set.
+type optDuration struct{ p *time.Duration }
+
+func (o *optDuration) String() string {
+	if o.p == nil {
+		return ""
+	}
+	return o.p.String()
+}
+func (o *optDuration) Set(v string) error {
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		return err
+	}
+	o.p = &d
+	return nil
+}
+
+// optInt is an int flag that records whether it was set.
+type optInt struct{ p *int }
+
+func (o *optInt) String() string {
+	if o.p == nil {
+		return ""
+	}
+	return strconv.Itoa(*o.p)
+}
+func (o *optInt) Set(v string) error {
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return err
+	}
+	o.p = &n
+	return nil
 }
 
 // optBool is a bool flag that records whether it was set.

@@ -245,7 +245,7 @@ func TestRejectedManifestsKeepEnforcement(t *testing.T) {
 		}, "schema_version"},
 		{"empty allowlist", func(f *fixture) {
 			f.publish(map[string]string{"block": defaultLists["block"], "office": "# nothing\n"}, nil)
-		}, "office"},
+		}, "empty allow lists"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

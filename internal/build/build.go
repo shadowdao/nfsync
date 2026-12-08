@@ -345,7 +345,7 @@ func SizeChanges(prev, cur map[string]lists.List, maxPercent int) []string {
 		}
 		a, b := old.Len(), cur[name].Len()
 		switch {
-		case a == b:
+		case abs(b-a) < config.MinSizeChangeEntries:
 		case a == 0:
 			out = append(out, fmt.Sprintf("list %q: size changed from 0 to %d entries", name, b))
 		default:

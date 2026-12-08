@@ -71,7 +71,7 @@ the baseline ruleset or the configuration errors. The JSON Schema is `nfsync sch
 | `table_name` | `NFSYNC_TABLE_NAME` / `--table-name` | `nfsync` | The one nftables table (`inet` family) the agent owns. |
 | `listen` | `NFSYNC_LISTEN` / `--listen` | `127.0.0.1:9180` | Address for `/healthz` and `/status`. |
 | `drift_check_interval` | `NFSYNC_DRIFT_CHECK_INTERVAL` | `30s` | How often to check the kernel table is still intact, and re-apply if not. |
-| `allowlist_shrink_percent` | `NFSYNC_ALLOWLIST_SHRINK_PERCENT` | `50` | Reject a config whose allow list shrinks by more than this percent vs. the last applied one. `0` disables. |
+| `allowlist_shrink_percent` | `NFSYNC_ALLOWLIST_SHRINK_PERCENT` | `50` | Reject a config whose allow list shrinks by more than this percent vs. the last applied one **and** by at least 10 entries (small lists routinely change by large percentages). `0` disables. Emptying an allow list is always rejected. |
 | `force_version` | `NFSYNC_FORCE_VERSION` | `false` | Allow applying a lower `version` than the last applied one (emergency rollback). |
 | `rollback.window` | `NFSYNC_ROLLBACK_WINDOW` | `30s` | How long to self-check after a structural change before keeping it; `0s` disables the rollback timer. See [Rollback timer](#rollback-timer). |
 | `rollback.check_interval` | `NFSYNC_ROLLBACK_CHECK_INTERVAL` | `5s` | Time between self-checks within the window. |
@@ -81,6 +81,13 @@ the baseline ruleset or the configuration errors. The JSON Schema is `nfsync sch
 | `backend` | `NFSYNC_BACKEND` | `nftables` | `iptables` is reserved for a later milestone. |
 
 Durations use Go syntax: `90s`, `5m`, `24h`.
+
+Every setting above also has a command-line flag (`nfsync run --help` lists them): the setting name in
+kebab case, with `source.` settings prefixed `--source-` (`--source-url`, `--source-timeout`, ...) and
+`rollback.` settings prefixed `--rollback-` (`--rollback-window`, `--rollback-command`, ...). The
+exceptions are `--trigger` (`trigger.type`), `--interval` (`trigger.interval`) and `--jitter-percent`
+(`trigger.jitter_percent`). Boolean flags take an optional value (`--allow-fail-open`,
+`--force-version=false`).
 
 ## Rollback timer
 

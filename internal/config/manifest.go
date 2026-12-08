@@ -330,6 +330,12 @@ func checkRef(ref string) string {
 //
 // A list referenced by a policy but missing from sizes is an error. Callers
 // that want an explicit override simply do not call this function.
+// MinSizeChangeEntries is the smallest absolute change in a list's entry
+// count that the percentage-based size checks consider. Small lists change
+// by large percentages routinely (1 -> 2 entries is +100%), so a change must
+// exceed both the percentage threshold and this many entries.
+const MinSizeChangeEntries = 10
+
 func ValidateListSizes(m *Manifest, sizes map[string]int, last map[string]int, shrinkPercent int) error {
 	if m.Filter == nil {
 		return nil
@@ -357,7 +363,7 @@ func ValidateListSizes(m *Manifest, sizes map[string]int, last map[string]int, s
 		for _, ln := range sortedKeys(allowLists) {
 			prev, ok := last[ln]
 			cur, ok2 := sizes[ln]
-			if !ok || !ok2 || prev <= 0 || cur >= prev {
+			if !ok || !ok2 || prev <= 0 || cur >= prev || prev-cur < MinSizeChangeEntries {
 				continue
 			}
 			if pct := (prev - cur) * 100 / prev; pct > shrinkPercent {

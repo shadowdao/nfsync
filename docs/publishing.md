@@ -104,7 +104,7 @@ and replaces the manifest; an unsigned build removes a stale `config.json.sig`.
 | `--sign-key FILE` | none | Sign `config.json` (writes `config.json.sig`). The key file must not be readable by group or others. |
 | `--agent-config FILE` | none | An agent config (`agent.json`): enables the safe-list overlap warning, warns when its `environment` differs, and warns when `--sign-key` isn't one of its `signing.public_keys`. |
 | `--previous LOC` | none | The release currently published: a directory, `file://`, `https://` or `s3://` location. Enables the version and size-change checks. A location with no `config.json` yet is skipped with a note. |
-| `--max-change-percent P` | `50` | Warn when a list's prefix count changes by more than P% versus `--previous`. `0` disables. |
+| `--max-change-percent P` | `50` | Warn when a list's prefix count changes by more than P% versus `--previous` and by at least 10 entries. `0` disables. |
 | `--strict=false` | strict | Mask entries with host bits set (with a warning) instead of rejecting them. |
 | `--fail-on-warning` | off | Exit with an error, writing nothing, if there is any warning. |
 | `--region`, `--endpoint`, `--path-style`, `--profile`, `--timeout` | | How to read an `s3://` (or `https://`) `--previous`; same meaning as the agent's [s3 settings](sources/s3.md#configuration). |

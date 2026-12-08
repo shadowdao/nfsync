@@ -74,6 +74,11 @@ type AgentFlags struct {
 	AllowlistShrinkPercent *int           // --allowlist-shrink-percent
 	AllowFailOpen          *bool          // --allow-fail-open
 	ForceVersion           *bool          // --force-version
+	RollbackWindow         *time.Duration // --rollback-window
+	RollbackCheckInterval  *time.Duration // --rollback-check-interval
+	RollbackCommandTimeout *time.Duration // --rollback-command-timeout
+	// RollbackCommand: JSON array or space-separated words (--rollback-command).
+	RollbackCommand string
 	// PublicKeys: each "key_id:base64-public-key" (--public-key, repeatable).
 	PublicKeys []string
 	// SafeList: each in the safe-list spec format of ParseSafeListSpec
@@ -352,6 +357,17 @@ func applyFlags(c *AgentConfig, f AgentFlags, errs *Errors) []safeOrigin {
 	}
 	if f.ForceVersion != nil {
 		c.ForceVersion = *f.ForceVersion
+	}
+	dur(f.RollbackWindow, &c.Rollback.Window, "--rollback-window")
+	dur(f.RollbackCheckInterval, &c.Rollback.CheckInterval, "--rollback-check-interval")
+	dur(f.RollbackCommandTimeout, &c.Rollback.CommandTimeout, "--rollback-command-timeout")
+	if f.RollbackCommand != "" {
+		argv, err := parseCommandSpec(f.RollbackCommand)
+		if err != nil {
+			errs.add("flag --rollback-command", err.Error(), nil)
+		} else {
+			c.Rollback.Command = argv
+		}
 	}
 	if len(f.PublicKeys) > 0 {
 		keys, err := parsePublicKeySpecs(f.PublicKeys, "flag --public-key")
