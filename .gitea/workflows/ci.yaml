@@ -67,12 +67,11 @@ jobs:
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
           go-version-file: go.mod
-      - name: static binaries (amd64, arm64)
+      - name: release archives (amd64, arm64)
         run: |
-          make build-all
-          file dist/* || true
-          cd dist && sha256sum nfsync-* | tee SHA256SUMS
+          ./scripts/dist.sh "$(git describe --tags --always)"
+          ls -l dist
       - uses: actions/upload-artifact@v3
         with:
-          name: nfsync-binaries
+          name: nfsync-dist
           path: dist/

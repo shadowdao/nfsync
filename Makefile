@@ -3,7 +3,7 @@ VERSION   ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo de
 LDFLAGS   := -s -w -X main.version=$(VERSION)
 export CGO_ENABLED=0
 
-.PHONY: build build-all test vet integration s3-integration schema clean
+.PHONY: build build-all dist test vet integration s3-integration schema clean
 
 build:
 	$(GO) build -trimpath -ldflags '$(LDFLAGS)' -o bin/nfsync ./cmd/nfsync
@@ -11,6 +11,10 @@ build:
 build-all:
 	GOOS=linux GOARCH=amd64 $(GO) build -trimpath -ldflags '$(LDFLAGS)' -o dist/nfsync-linux-amd64 ./cmd/nfsync
 	GOOS=linux GOARCH=arm64 $(GO) build -trimpath -ldflags '$(LDFLAGS)' -o dist/nfsync-linux-arm64 ./cmd/nfsync
+
+# Release archives (Terraform style): dist/nfsync_<version>_linux_<arch>.zip + SHA256SUMS.
+dist:
+	./scripts/dist.sh $(VERSION)
 
 vet:
 	$(GO) vet ./...
