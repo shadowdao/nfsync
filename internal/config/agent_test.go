@@ -1,0 +1,326 @@
+package config
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+)
+
+const testKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" // 32 zero bytes
+
+func writeFile(t *testing.T, content string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "agent.json")
+	if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestLoadAgentConfigDefaults(t *testing.T) {
+	cfg, err := LoadAgentConfig("", map[string]string{
+		"NFSYNC_ENVIRONMENT": "prod",
+		"NFSYNC_SOURCE_URL":  "/srv/nfsync",
+		"NFSYNC_PUBLIC_KEYS": "k1:" + testKey,
+	}, AgentFlags{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := &AgentConfig{
+		Environment: "prod",
+		Mode:        ModeFilter,
+		Backend:     BackendNftables,
+		Source: SourceConfig{Type: SourceFile, URL: "/srv/nfsync", Manifest: "config.json",
+			Timeout: &Duration{30 * time.Second}},
+		Trigger: TriggerConfig{Type: TriggerPull, Interval: &Duration{60 * time.Second},
+			JitterPercent: new(20)},
+		Signing:                SigningConfig{PublicKeys: []PublicKey{{KeyID: "k1", PublicKey: testKey}}},
+		DefaultInbound:         InboundDrop,
+		StateDir:               "/var/lib/nfsync",
+		TableName:              "nfsync",
+		Listen:                 "127.0.0.1:9180",
+		DriftCheckInterval:     &Duration{30 * time.Second},
+		AllowlistShrinkPercent: new(50),
+	}
+	if !reflect.DeepEqual(cfg, want) {
+		t.Errorf("got  %+v\nwant %+v", cfg, want)
+	}
+}
+
+func TestLoadAgentConfigFile(t *testing.T) {
+	cfg, err := LoadAgentConfig("testdata/agent_valid.json", nil, AgentFlags{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Source.Type != SourceHTTP || cfg.Trigger.Interval.Duration != 2*time.Minute || *cfg.Trigger.JitterPercent != 10 {
+		t.Errorf("file values not used: %+v", cfg)
+	}
+	// Bare IP canonicalized to a /32.
+	if got := cfg.SafeList[1].Sources; !reflect.DeepEqual(got, []string{"192.0.2.10/32"}) {
+		t.Errorf("sources = %q", got)
+	}
+}
+
+func TestLoadAgentConfigPrecedence(t *testing.T) {
+	env := map[string]string{
+		"NFSYNC_ENVIRONMENT":            "staging",
+		"NFSYNC_SOURCE_URL":             "https://env.example.com",
+		"NFSYNC_TRIGGER_JITTER_PERCENT": "5",
+		"NFSYNC_LISTEN":                 "0.0.0.0:9180",
+		"NFSYNC_ALLOW_FAIL_OPEN":        "true",
+		"NFSYNC_TABLE_NAME":             "",
+	}
+	flags := AgentFlags{
+		SourceURL:       "https://flag.example.com",
+		TriggerInterval: new(5 * time.Minute),
+		AllowFailOpen:   new(false),
+	}
+	cfg, err := LoadAgentConfig("testdata/agent_valid.json", env, flags)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checks := []struct {
+		name      string
+		got, want any
+	}{
+		{"environment (env over file)", cfg.Environment, "staging"},
+		{"source.url (flag over env over file)", cfg.Source.URL, "https://flag.example.com"},
+		{"source.type (file)", cfg.Source.Type, SourceHTTP},
+		{"trigger.interval (flag over file)", cfg.Trigger.Interval.Duration, 5 * time.Minute},
+		{"trigger.jitter_percent (env over file)", *cfg.Trigger.JitterPercent, 5},
+		{"listen (env over default)", cfg.Listen, "0.0.0.0:9180"},
+		{"allow_fail_open (flag false over env true)", cfg.AllowFailOpen, false},
+		{"table_name (empty env is unset)", cfg.TableName, "nfsync"},
+	}
+	for _, c := range checks {
+		if !reflect.DeepEqual(c.got, c.want) {
+			t.Errorf("%s: got %v, want %v", c.name, c.got, c.want)
+		}
+	}
+}
+
+func TestLoadAgentConfigSafeListMerge(t *testing.T) {
+	path := writeFile(t, `{
+	  "environment": "prod",
+	  "source": {"url": "/srv"},
+	  "signing": {"public_keys": [{"key_id": "k", "public_key": "`+testKey+`"}]},
+	  "safe_list": [
+	    {"name": "ssh", "proto": "tcp", "ports": [22], "sources": ["10.0.0.0/8"]},
+	    {"name": "health", "proto": "tcp", "ports": ["8080-8081"], "sources": ["192.0.2.1"]}
+	  ]
+	}`)
+
+	t.Run("union across layers", func(t *testing.T) {
+		cfg, err := LoadAgentConfig(path,
+			map[string]string{"NFSYNC_SAFE_LIST": "vpn:udp:51820:198.51.100.0/24; ssh:tcp:22:10.0.0.0/8"},
+			AgentFlags{SafeList: []string{"mgmt:::2001:db8::1,203.0.113.0/24"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []SafeEntry{
+			{Name: "ssh", Proto: "tcp", Ports: []PortRange{{22, 22}}, Sources: []string{"10.0.0.0/8"}},
+			{Name: "health", Proto: "tcp", Ports: []PortRange{{8080, 8081}}, Sources: []string{"192.0.2.1/32"}},
+			{Name: "vpn", Proto: "udp", Ports: []PortRange{{51820, 51820}}, Sources: []string{"198.51.100.0/24"}},
+			{Name: "mgmt", Sources: []string{"2001:db8::1/128", "203.0.113.0/24"}},
+		}
+		if !reflect.DeepEqual(cfg.SafeList, want) {
+			t.Errorf("got  %+v\nwant %+v", cfg.SafeList, want)
+		}
+	})
+
+	t.Run("same name different content is an error", func(t *testing.T) {
+		_, err := LoadAgentConfig(path, map[string]string{"NFSYNC_SAFE_LIST": "ssh:tcp:22:0.0.0.0/0"}, AgentFlags{})
+		wantErrs(t, err, []string{`env NFSYNC_SAFE_LIST[0]: safe-list entry "ssh" conflicts with the entry of the same name at ` + path + `: safe_list[0]`})
+	})
+
+	t.Run("layers cannot remove entries", func(t *testing.T) {
+		cfg, err := LoadAgentConfig(path, nil, AgentFlags{SafeList: []string{""}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(cfg.SafeList) != 2 {
+			t.Errorf("safe list = %+v", cfg.SafeList)
+		}
+	})
+}
+
+func TestLoadAgentConfigErrors(t *testing.T) {
+	base := map[string]string{
+		"NFSYNC_ENVIRONMENT": "prod",
+		"NFSYNC_SOURCE_URL":  "/srv",
+		"NFSYNC_PUBLIC_KEYS": "k:" + testKey,
+	}
+	with := func(kv ...string) map[string]string {
+		m := map[string]string{}
+		for k, v := range base {
+			m[k] = v
+		}
+		for i := 0; i < len(kv); i += 2 {
+			m[kv[i]] = kv[i+1]
+		}
+		return m
+	}
+	tests := []struct {
+		name     string
+		file     string // file content; "" for no file
+		env      map[string]string
+		flags    AgentFlags
+		want     []string
+		sentinel error
+	}{
+		{
+			name: "unknown fields in file",
+			file: string(readTestdata(t, "agent_unknown.json")),
+			want: []string{
+				`source.timout: unknown field (did you mean "timeout"?)`,
+				`signing.public_keys[0].algo: unknown field`,
+				`safe_lists: unknown field (did you mean "safe_list"?)`,
+			},
+			sentinel: ErrUnknownField,
+		},
+		{
+			name: "nothing configured",
+			env:  map[string]string{},
+			want: []string{
+				"environment: must not be empty",
+				"source.type: must be set",
+				"source.url: must not be empty",
+				"signing.public_keys: at least one trusted ed25519 public key is required",
+			},
+		},
+		{
+			name: "bad keys",
+			env:  with("NFSYNC_PUBLIC_KEYS", "a:"+testKey+",a:AAAA,b:!!!,nocolon"),
+			want: []string{
+				"env NFSYNC_PUBLIC_KEYS[3]: public key must be \"key_id:base64\"",
+			},
+		},
+		{
+			name:  "bad key values",
+			env:   base,
+			flags: AgentFlags{PublicKeys: []string{"a:" + testKey, "a:AAAA", "b:!!!"}},
+			want: []string{
+				`signing.public_keys[1].key_id: duplicate key_id "a"`,
+				"signing.public_keys[1].public_key: ed25519 public key must be 32 bytes, got 3",
+				"signing.public_keys[2].public_key: not valid base64",
+			},
+		},
+		{
+			name: "safe list sources",
+			env:  with("NFSYNC_SAFE_LIST", "ssh:tcp:22:10.0.0.1/8,banana,fe80::1%eth0; Bad:sctp::1.2.3.4; empty:tcp:22:"),
+			want: []string{
+				`env NFSYNC_SAFE_LIST[0].sources[0]: CIDR "10.0.0.1/8" has host bits set; did you mean 10.0.0.0/8?`,
+				`env NFSYNC_SAFE_LIST[0].sources[1]: invalid IP or CIDR "banana"`,
+				`env NFSYNC_SAFE_LIST[0].sources[2]: invalid IP "fe80::1%eth0": zones are not allowed`,
+				`env NFSYNC_SAFE_LIST[1].name: invalid name "Bad"`,
+				`env NFSYNC_SAFE_LIST[1].proto: invalid proto "sctp"`,
+				`env NFSYNC_SAFE_LIST[2].sources: at least one source IP or CIDR is required`,
+			},
+		},
+		{
+			name: "safe list spec syntax",
+			env:  with("NFSYNC_SAFE_LIST", "ssh:tcp:22"),
+			want: []string{`env NFSYNC_SAFE_LIST: entry 0 "ssh:tcp:22": want name:proto:ports:sources`},
+		},
+		{
+			name: "bad env scalars",
+			env:  with("NFSYNC_TRIGGER_INTERVAL", "soon", "NFSYNC_ALLOW_FAIL_OPEN", "yes please", "NFSYNC_ALLOWLIST_SHRINK_PERCENT", "half"),
+			want: []string{
+				`env NFSYNC_TRIGGER_INTERVAL: invalid duration "soon"`,
+				`env NFSYNC_ALLOW_FAIL_OPEN: invalid boolean "yes please"`,
+				`env NFSYNC_ALLOWLIST_SHRINK_PERCENT: invalid integer "half"`,
+			},
+		},
+		{
+			name: "bad values",
+			env: with("NFSYNC_TABLE_NAME", "filter-Table", "NFSYNC_DEFAULT_INBOUND", "reject", "NFSYNC_STATE_DIR", "state",
+				"NFSYNC_LISTEN", "9180", "NFSYNC_TRIGGER_JITTER_PERCENT", "150", "NFSYNC_ALLOWLIST_SHRINK_PERCENT", "-1",
+				"NFSYNC_SOURCE_TYPE", "ftp", "NFSYNC_SOURCE_MANIFEST", "../x.json", "NFSYNC_MODE", "router"),
+			want: []string{
+				`table_name: invalid table name "filter-Table"`,
+				`default_inbound: invalid value "reject"`,
+				`state_dir: must be an absolute path`,
+				`listen: must be host:port`,
+				`trigger.jitter_percent: must be 0-100, got 150`,
+				`allowlist_shrink_percent: must be 0-100`,
+				`source.type: invalid source type "ftp"`,
+				`source.manifest: must be a plain file name`,
+				`mode: invalid mode "router"`,
+			},
+		},
+		{name: "proxy mode", env: with("NFSYNC_MODE", "proxy"), want: []string{`mode: "proxy" is not yet implemented`}, sentinel: ErrNotImplemented},
+		{name: "iptables backend", env: with("NFSYNC_BACKEND", "iptables"), want: []string{`backend: "iptables" is not yet implemented`}, sentinel: ErrNotImplemented},
+		{name: "watch trigger", flags: AgentFlags{TriggerType: "watch"}, env: base, want: []string{`trigger.type: "watch" is not yet implemented`}, sentinel: ErrNotImplemented},
+		{name: "s3 source inferred", env: with("NFSYNC_SOURCE_URL", "s3://bucket/prod"), want: []string{`source.type: "s3" is not yet implemented`}, sentinel: ErrNotImplemented},
+		{name: "negative flag duration", env: base, flags: AgentFlags{TriggerInterval: new(-time.Second)}, want: []string{"flag --interval: duration must not be negative"}},
+		{
+			name: "file syntax error",
+			file: "{\n \"environment\": \"prod\",,\n}",
+			want: []string{"agent.json: line 2, column"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			path := ""
+			if tc.file != "" {
+				path = writeFile(t, tc.file)
+			}
+			cfg, err := LoadAgentConfig(path, tc.env, tc.flags)
+			if cfg != nil {
+				t.Error("expected nil config on error")
+			}
+			wantErrs(t, err, tc.want)
+			if tc.sentinel != nil && !errors.Is(err, tc.sentinel) {
+				t.Errorf("errors.Is(err, %v) = false", tc.sentinel)
+			}
+		})
+	}
+}
+
+func TestLoadAgentConfigPartialFile(t *testing.T) {
+	// A file may omit environment, source.url and signing when other
+	// layers supply them.
+	cfg, err := LoadAgentConfig("testdata/agent_partial.json", map[string]string{
+		"NFSYNC_ENVIRONMENT": "prod",
+		"NFSYNC_SOURCE_URL":  "/srv",
+		"NFSYNC_PUBLIC_KEYS": "k:" + testKey,
+	}, AgentFlags{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Source.Type != SourceFile || len(cfg.SafeList) != 1 {
+		t.Errorf("unexpected: %+v", cfg)
+	}
+	// But a safe-list entry in the file must be complete.
+	path := writeFile(t, `{"safe_list":[{"name":"ssh"}]}`)
+	_, err = LoadAgentConfig(path, nil, AgentFlags{})
+	wantErrs(t, err, []string{path + ": safe_list[0].sources: required field missing"})
+}
+
+func TestLoadAgentConfigMissingFile(t *testing.T) {
+	_, err := LoadAgentConfig(filepath.Join(t.TempDir(), "nope.json"), nil, AgentFlags{})
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("err = %v", err)
+	}
+}
+
+func TestParseSafeListSpec(t *testing.T) {
+	got, err := ParseSafeListSpec(" ssh : tcp : 22,2222-2223 : 10.0.0.0/8 , 2001:db8::/32 ;; all:::0.0.0.0/0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []SafeEntry{
+		{Name: "ssh", Proto: "tcp", Ports: []PortRange{{22, 22}, {2222, 2223}}, Sources: []string{"10.0.0.0/8", "2001:db8::/32"}},
+		{Name: "all", Sources: []string{"0.0.0.0/0"}},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got  %+v\nwant %+v", got, want)
+	}
+	if _, err := ParseSafeListSpec("x:tcp:0:1.2.3.4"); err == nil || !strings.Contains(err.Error(), `invalid port "0"`) {
+		t.Errorf("err = %v", err)
+	}
+}

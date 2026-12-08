@@ -1,0 +1,199 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/shadowdao/nfsync/schema/agent-v1.json",
+  "$defs": {
+    "PublicKey": {
+      "properties": {
+        "key_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "public_key": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "key_id",
+        "public_key"
+      ]
+    },
+    "SafeEntry": {
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]{0,31}$"
+        },
+        "proto": {
+          "type": "string",
+          "enum": [
+            "",
+            "tcp",
+            "udp"
+          ]
+        },
+        "ports": {
+          "items": {
+            "oneOf": [
+              {
+                "type": "integer",
+                "maximum": 65535,
+                "minimum": 1
+              },
+              {
+                "type": "string",
+                "pattern": "^[0-9]{1,5}(-[0-9]{1,5})?$"
+              }
+            ],
+            "description": "Port (1-65535) or inclusive range \"from-to\"."
+          },
+          "type": "array"
+        },
+        "sources": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "minItems": 1
+        }
+      },
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "name",
+        "sources"
+      ]
+    },
+    "SigningConfig": {
+      "properties": {
+        "public_keys": {
+          "items": {
+            "$ref": "#/$defs/PublicKey"
+          },
+          "type": "array"
+        }
+      },
+      "additionalProperties": false,
+      "type": "object"
+    },
+    "SourceConfig": {
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "file",
+            "http",
+            "s3",
+            "consul"
+          ]
+        },
+        "url": {
+          "type": "string"
+        },
+        "manifest": {
+          "type": "string"
+        },
+        "timeout": {
+          "type": "string",
+          "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$"
+        }
+      },
+      "additionalProperties": false,
+      "type": "object"
+    },
+    "TriggerConfig": {
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "static",
+            "pull",
+            "watch"
+          ]
+        },
+        "interval": {
+          "type": "string",
+          "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$"
+        },
+        "jitter_percent": {
+          "type": "integer",
+          "maximum": 100,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "type": "object"
+    }
+  },
+  "properties": {
+    "environment": {
+      "type": "string"
+    },
+    "mode": {
+      "type": "string",
+      "enum": [
+        "filter",
+        "proxy"
+      ]
+    },
+    "backend": {
+      "type": "string",
+      "enum": [
+        "nftables",
+        "iptables"
+      ]
+    },
+    "source": {
+      "$ref": "#/$defs/SourceConfig"
+    },
+    "trigger": {
+      "$ref": "#/$defs/TriggerConfig"
+    },
+    "signing": {
+      "$ref": "#/$defs/SigningConfig"
+    },
+    "safe_list": {
+      "items": {
+        "$ref": "#/$defs/SafeEntry"
+      },
+      "type": "array"
+    },
+    "allow_fail_open": {
+      "type": "boolean"
+    },
+    "default_inbound": {
+      "type": "string",
+      "enum": [
+        "drop",
+        "accept"
+      ]
+    },
+    "state_dir": {
+      "type": "string"
+    },
+    "table_name": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]{0,31}$"
+    },
+    "listen": {
+      "type": "string"
+    },
+    "drift_check_interval": {
+      "type": "string",
+      "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$"
+    },
+    "allowlist_shrink_percent": {
+      "type": "integer",
+      "maximum": 100,
+      "minimum": 0
+    },
+    "force_version": {
+      "type": "boolean"
+    }
+  },
+  "additionalProperties": false,
+  "type": "object",
+  "title": "nfsync agent config",
+  "description": "Local, trusted nfsync agent configuration (/etc/nfsync/agent.json)."
+}

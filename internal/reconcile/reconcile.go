@@ -1,0 +1,523 @@
+// Package reconcile runs the agent's core loop (spec section 3):
+//
+//	fetch → verify signature → verify list hashes → validate → render →
+//	atomic apply → persist last-known-good → report
+//
+// Every trigger calls Agent.Reconcile. Nothing in this package loosens
+// enforcement on error: a rejected manifest leaves the running ruleset as is.
+package reconcile
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/shadowdao/nfsync/internal/apply"
+	"github.com/shadowdao/nfsync/internal/config"
+	"github.com/shadowdao/nfsync/internal/ir"
+	"github.com/shadowdao/nfsync/internal/lists"
+	"github.com/shadowdao/nfsync/internal/render"
+	"github.com/shadowdao/nfsync/internal/report"
+	"github.com/shadowdao/nfsync/internal/sign"
+	"github.com/shadowdao/nfsync/internal/source"
+	"github.com/shadowdao/nfsync/internal/state"
+)
+
+// SignatureSuffix is appended to the manifest name to find its signature.
+const SignatureSuffix = ".sig"
+
+// Deps are the agent's collaborators.
+type Deps struct {
+	Config   *config.AgentConfig
+	Source   source.Source // may be nil for apply-baseline
+	Applier  apply.Applier
+	Store    *state.Store
+	Verifier *sign.Verifier
+	Reporter *report.Reporter
+	Log      *slog.Logger
+	Now      func() time.Time
+}
+
+// Agent holds the in-memory view of what is applied.
+type Agent struct {
+	d Deps
+
+	mu           sync.Mutex
+	manifestETag string
+	current      *desired    // last successfully applied desired state (nil = baseline)
+	applied      *ir.Ruleset // last ruleset written to the kernel
+	generation   uint64
+	sourceOK     time.Time // last successful contact with the source
+	lastSizes    map[string]int
+}
+
+// desired is a verified, validated manifest with its list contents.
+type desired struct {
+	manifest    *config.Manifest
+	manifestRaw []byte
+	sigRaw      []byte
+	listsByName map[string]lists.List
+	listsBySHA  map[string][]byte
+	warnings    []string
+}
+
+// New returns an Agent. It does not touch the kernel.
+func New(d Deps) *Agent {
+	if d.Now == nil {
+		d.Now = time.Now
+	}
+	if d.Log == nil {
+		d.Log = slog.Default()
+	}
+	return &Agent{d: d}
+}
+
+func (a *Agent) manifestName() string {
+	if n := a.d.Config.Source.Manifest; n != "" {
+		return n
+	}
+	return "config.json"
+}
+
+// ApplyBaseline loads drop-all-inbound plus the safe list as one atomic
+// transaction (spec section 7, step 1).
+func (a *Agent) ApplyBaseline(ctx context.Context) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	rs, err := render.Baseline(a.d.Config.TableName, a.d.Config.SafeList)
+	if err != nil {
+		return fmt.Errorf("render baseline: %w", err)
+	}
+	if err := a.applyLocked(ctx, rs); err != nil {
+		return fmt.Errorf("apply baseline: %w", err)
+	}
+	a.current = nil
+	a.d.Reporter.Update(func(s *report.Status) {
+		s.Configured = false
+		s.Enforcement = report.EnforcementBaseline
+	})
+	return nil
+}
+
+// LoadLastKnownGood applies the persisted bundle, if any (decision D8).
+// The signature, list hashes and environment are re-verified; expiry is not
+// enforced (staleness is handled by max_staleness). The version is accepted
+// as is. It returns state.ErrNotFound when nothing is stored.
+func (a *Agent) LoadLastKnownGood(ctx context.Context) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	b, err := a.d.Store.Load()
+	if err != nil {
+		return err
+	}
+	des, err := a.verifyBundle(b)
+	if err != nil {
+		return fmt.Errorf("last-known-good: %w", err)
+	}
+	if err := a.enforceLocked(ctx, des); err != nil {
+		return fmt.Errorf("last-known-good: %w", err)
+	}
+	a.generation = b.Generation
+	a.d.Log.Info("applied last-known-good", "version", des.manifest.Version)
+	return nil
+}
+
+// Reconcile runs one pass. Errors are also recorded in the reporter.
+func (a *Agent) Reconcile(ctx context.Context) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	err := a.reconcileLocked(ctx)
+	if err != nil {
+		a.d.Log.Error("reconcile failed", "err", err)
+		a.d.Reporter.SetError(err)
+	}
+	// Staleness may have changed policy states even when nothing new arrived.
+	if a.current != nil {
+		if serr := a.enforceLocked(ctx, a.current); serr != nil {
+			a.d.Log.Error("re-enforce failed", "err", serr)
+			a.d.Reporter.SetError(serr)
+			if err == nil {
+				err = serr
+			}
+		}
+	}
+	return err
+}
+
+func (a *Agent) reconcileLocked(ctx context.Context) error {
+	if a.d.Source == nil {
+		return errors.New("no source configured")
+	}
+	name := a.manifestName()
+	data, etag, changed, err := a.d.Source.Fetch(ctx, name, a.manifestETag)
+	if err != nil {
+		return fmt.Errorf("fetch %s: %w", name, err)
+	}
+	if !changed && a.current != nil {
+		a.markSourceOK()
+		return nil
+	}
+	if !changed {
+		// Conditional fetch said unchanged but we have nothing applied:
+		// fetch unconditionally.
+		if data, etag, _, err = a.d.Source.Fetch(ctx, name, ""); err != nil {
+			return fmt.Errorf("fetch %s: %w", name, err)
+		}
+	}
+	sig, _, _, err := a.d.Source.Fetch(ctx, name+SignatureSuffix, "")
+	if err != nil {
+		return fmt.Errorf("fetch %s%s: %w", name, SignatureSuffix, err)
+	}
+	if a.current != nil && bytes.Equal(data, a.current.manifestRaw) && bytes.Equal(sig, a.current.sigRaw) {
+		a.manifestETag = etag
+		a.markSourceOK()
+		return nil
+	}
+
+	des, err := a.verifyNew(ctx, data, sig)
+	if err != nil {
+		return err
+	}
+	a.markSourceOK()
+	if err := a.enforceLocked(ctx, des); err != nil {
+		return err
+	}
+	a.generation++
+	if err := a.d.Store.Save(state.Bundle{
+		Manifest:    des.manifestRaw,
+		Signature:   des.sigRaw,
+		Lists:       des.listsBySHA,
+		Version:     des.manifest.Version,
+		Environment: des.manifest.Environment,
+		Generation:  a.generation,
+		AppliedAt:   a.d.Now(),
+	}); err != nil {
+		// Enforcement is already correct; only persistence failed.
+		return fmt.Errorf("persist last-known-good: %w", err)
+	}
+	keep := make([]string, 0, len(des.listsBySHA))
+	for h := range des.listsBySHA {
+		keep = append(keep, h)
+	}
+	if err := a.d.Store.PruneLists(keep); err != nil {
+		a.d.Log.Warn("prune list cache", "err", err)
+	}
+	a.manifestETag = etag
+	a.d.Reporter.Update(func(s *report.Status) { s.LastError = ""; s.LastErrorAt = nil })
+	a.d.Log.Info("applied config", "version", des.manifest.Version, "warnings", len(des.warnings))
+	return nil
+}
+
+func (a *Agent) markSourceOK() {
+	t := a.d.Now()
+	a.sourceOK = t
+	a.d.Reporter.Update(func(s *report.Status) { s.SourceLastSuccess = &t })
+}
+
+// verifyNew verifies a freshly fetched manifest: signature first (before any
+// parsing), then strict parse, semantic validation, anti-rollback, list
+// download and hash verification, and list-size checks.
+func (a *Agent) verifyNew(ctx context.Context, data, sig []byte) (*desired, error) {
+	if _, err := a.d.Verifier.Verify(data, sig); err != nil {
+		return nil, fmt.Errorf("signature: %w", err)
+	}
+	m, err := config.ParseManifest(data)
+	if err != nil {
+		return nil, fmt.Errorf("manifest: %w", err)
+	}
+	warnings, err := config.ValidateManifest(m, config.ValidateOptions{
+		Environment:   a.d.Config.Environment,
+		Now:           a.d.Now(),
+		AllowFailOpen: a.d.Config.AllowFailOpen,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("manifest: %w", err)
+	}
+	last, haveLast, err := a.d.Store.LastVersion()
+	if err != nil {
+		return nil, fmt.Errorf("state: %w", err)
+	}
+	if err := state.CheckVersion(last, haveLast, m.Version, a.d.Config.ForceVersion); err != nil {
+		return nil, err
+	}
+	des := &desired{manifest: m, manifestRaw: data, sigRaw: sig, warnings: warnings,
+		listsByName: map[string]lists.List{}, listsBySHA: map[string][]byte{}}
+	if m.Filter != nil {
+		for _, name := range sortedKeys(m.Filter.Lists) {
+			ref := m.Filter.Lists[name]
+			raw, err := a.listBytes(ctx, name, ref)
+			if err != nil {
+				return nil, err
+			}
+			if err := des.addList(name, ref.SHA256, raw); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if err := a.checkLists(des); err != nil {
+		return nil, err
+	}
+	return des, nil
+}
+
+// verifyBundle re-verifies a persisted bundle (D8): signature, strict parse,
+// environment, list hashes. Expiry and anti-rollback are not applied.
+func (a *Agent) verifyBundle(b *state.Bundle) (*desired, error) {
+	if _, err := a.d.Verifier.Verify(b.Manifest, b.Signature); err != nil {
+		return nil, fmt.Errorf("signature: %w", err)
+	}
+	m, err := config.ParseManifest(b.Manifest)
+	if err != nil {
+		return nil, fmt.Errorf("manifest: %w", err)
+	}
+	warnings, err := config.ValidateManifest(m, config.ValidateOptions{
+		Environment:   a.d.Config.Environment,
+		AllowFailOpen: a.d.Config.AllowFailOpen,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("manifest: %w", err)
+	}
+	des := &desired{manifest: m, manifestRaw: b.Manifest, sigRaw: b.Signature, warnings: warnings,
+		listsByName: map[string]lists.List{}, listsBySHA: map[string][]byte{}}
+	if m.Filter != nil {
+		for _, name := range sortedKeys(m.Filter.Lists) {
+			ref := m.Filter.Lists[name]
+			raw, ok := b.Lists[ref.SHA256]
+			if !ok {
+				return nil, fmt.Errorf("list %q (%s) missing from stored bundle", name, ref.SHA256)
+			}
+			if err := des.addList(name, ref.SHA256, raw); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return des, nil
+}
+
+func (d *desired) addList(name, sha string, raw []byte) error {
+	if got := lists.SHA256Hex(raw); got != sha {
+		return fmt.Errorf("list %q: sha256 %s does not match manifest %s", name, got, sha)
+	}
+	l, warns, err := lists.Parse(name, bytes.NewReader(raw))
+	if err != nil {
+		return fmt.Errorf("list %q: %w", name, err)
+	}
+	for _, w := range warns {
+		d.warnings = append(d.warnings, w.String())
+	}
+	d.listsByName[name] = l
+	d.listsBySHA[sha] = raw
+	return nil
+}
+
+// listBytes returns a list's content from the local cache or the source,
+// verifying its hash before caching (spec 4.4).
+func (a *Agent) listBytes(ctx context.Context, name string, ref config.ListRef) ([]byte, error) {
+	if ref.Source != "" {
+		return nil, fmt.Errorf("list %q: per-list source override is not supported yet", name)
+	}
+	if b, err := a.d.Store.GetList(ref.SHA256); err == nil {
+		return b, nil
+	} else if !errors.Is(err, state.ErrNotFound) && !errors.Is(err, state.ErrCorrupt) {
+		return nil, fmt.Errorf("list %q cache: %w", name, err)
+	}
+	b, _, _, err := a.d.Source.Fetch(ctx, ref.Ref, "")
+	if err != nil {
+		return nil, fmt.Errorf("fetch list %q: %w", name, err)
+	}
+	if got := lists.SHA256Hex(b); got != ref.SHA256 {
+		return nil, fmt.Errorf("list %q: downloaded sha256 %s does not match manifest %s", name, got, ref.SHA256)
+	}
+	if err := a.d.Store.PutList(ref.SHA256, b); err != nil {
+		a.d.Log.Warn("cache list", "list", name, "err", err)
+	}
+	return b, nil
+}
+
+// checkLists runs the content-dependent validators (spec 5): empty or
+// shrunken allow lists are rejected, deny-all entries warned about.
+func (a *Agent) checkLists(des *desired) error {
+	m := des.manifest
+	if m.Filter == nil {
+		return nil
+	}
+	sizes := make(map[string]int, len(des.listsByName))
+	for name, l := range des.listsByName {
+		sizes[name] = l.Len()
+		des.warnings = append(des.warnings, config.WarnDenyAll(m, name, lists.ContainsDefaultRoute(l))...)
+	}
+	shrink := 50
+	if p := a.d.Config.AllowlistShrinkPercent; p != nil {
+		shrink = *p
+	}
+	if err := config.ValidateListSizes(m, sizes, a.lastSizes, shrink); err != nil {
+		return err
+	}
+	return nil
+}
+
+// enforceLocked renders des with the current policy states (staleness) and
+// applies it if it differs from what the kernel has.
+func (a *Agent) enforceLocked(ctx context.Context, des *desired) error {
+	in, statuses, enforcement := a.renderInput(des)
+	rs, err := render.Render(in)
+	if err != nil {
+		return fmt.Errorf("render: %w", err)
+	}
+	if err := a.d.Applier.Validate(ctx, rs); err != nil {
+		return fmt.Errorf("validate ruleset: %w", err)
+	}
+	if !sameRuleset(a.applied, rs) {
+		if err := a.applyLocked(ctx, rs); err != nil {
+			return fmt.Errorf("apply: %w", err)
+		}
+	}
+	a.current = des
+	sizes := make(map[string]int, len(des.listsByName))
+	for n, l := range des.listsByName {
+		sizes[n] = l.Len()
+	}
+	a.lastSizes = sizes
+	now := a.d.Now()
+	a.d.Reporter.Update(func(s *report.Status) {
+		if !s.Configured || s.ConfigVersion != des.manifest.Version || s.AppliedAt == nil {
+			s.AppliedAt = &now
+		}
+		s.Configured = true
+		s.ConfigVersion = des.manifest.Version
+		s.ManifestSHA256 = lists.SHA256Hex(des.manifestRaw)
+		s.SectionHashes = sectionHashes(des.manifestRaw)
+		s.Enforcement = enforcement
+		s.Policies = statuses
+		s.Warnings = des.warnings
+	})
+	return nil
+}
+
+func (a *Agent) applyLocked(ctx context.Context, rs *ir.Ruleset) error {
+	if err := a.d.Applier.Apply(ctx, rs); err != nil {
+		return err
+	}
+	a.applied = rs
+	return nil
+}
+
+// renderInput builds render.Input, applying max_staleness / on_failure
+// (spec section 6). Fail-open is only possible when the manifest passed
+// validation with AllowFailOpen, i.e. the local config permits it.
+func (a *Agent) renderInput(des *desired) (render.Input, []report.PolicyStatus, string) {
+	in := render.Input{
+		Table:          a.d.Config.TableName,
+		DefaultInbound: a.d.Config.DefaultInbound,
+		SafeList:       a.d.Config.SafeList,
+		Lists:          des.listsByName,
+	}
+	enforcement := report.EnforcementClosed
+	var statuses []report.PolicyStatus
+	if des.manifest.Filter == nil {
+		return in, statuses, enforcement
+	}
+	now := a.d.Now()
+	for _, p := range des.manifest.Filter.Policies {
+		st := render.Enforcing
+		label := "enforcing"
+		if p.MaxStaleness != nil && p.MaxStaleness.Duration > 0 && !a.sourceOK.IsZero() &&
+			now.Sub(a.sourceOK) > p.MaxStaleness.Duration {
+			if p.OnFailure == config.FailOpen && a.d.Config.AllowFailOpen {
+				st, label = render.FailedOpen, "failed_open"
+				enforcement = report.EnforcementOpen
+				a.d.Log.Warn("POLICY FAILED OPEN: max_staleness exceeded", "policy", p.Name)
+			} else {
+				st, label = render.FailedClosed, "failed_closed"
+			}
+		}
+		in.Policies = append(in.Policies, render.PolicyInput{Policy: p, State: st})
+		statuses = append(statuses, report.PolicyStatus{Name: p.Name, State: label})
+	}
+	return in, statuses, enforcement
+}
+
+// CheckDrift verifies the kernel still has our table (decision D9) and
+// re-applies the last ruleset if it was removed or changed. It reports
+// whether drift was found.
+func (a *Agent) CheckDrift(ctx context.Context) (bool, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.applied == nil {
+		return false, nil
+	}
+	cur, err := a.d.Applier.Current(ctx)
+	if err != nil {
+		return false, fmt.Errorf("read current ruleset: %w", err)
+	}
+	if cur != nil && fingerprint(cur) == fingerprint(a.applied) {
+		return false, nil
+	}
+	a.d.Log.Warn("ruleset drift detected; re-applying", "table_present", cur != nil)
+	a.d.Reporter.Update(func(s *report.Status) { s.DriftEvents++ })
+	if err := a.d.Applier.Apply(ctx, a.applied); err != nil {
+		return true, fmt.Errorf("re-apply after drift: %w", err)
+	}
+	return true, nil
+}
+
+// fingerprint summarizes what drift detection compares: set names and
+// element counts, chain names and rule counts. Cheap and robust to
+// formatting differences in read-back rules.
+func fingerprint(rs *ir.Ruleset) string {
+	var b bytes.Buffer
+	sets := append([]ir.Set(nil), rs.Sets...)
+	sort.Slice(sets, func(i, j int) bool { return sets[i].Name < sets[j].Name })
+	for _, s := range sets {
+		fmt.Fprintf(&b, "s:%s:%d;", s.Name, len(s.Elements))
+	}
+	chains := append([]ir.Chain(nil), rs.Chains...)
+	sort.Slice(chains, func(i, j int) bool { return chains[i].Name < chains[j].Name })
+	for _, c := range chains {
+		fmt.Fprintf(&b, "c:%s:%d;", c.Name, len(c.Rules))
+	}
+	return b.String()
+}
+
+func sameRuleset(a, b *ir.Ruleset) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return render.Text(a) == render.Text(b)
+}
+
+// sectionHashes hashes each top-level stanza separately (spec 4.2).
+func sectionHashes(manifest []byte) map[string]string {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(manifest, &top); err != nil {
+		return nil
+	}
+	out := map[string]string{}
+	for _, k := range []string{"filter", "proxy"} {
+		v, ok := top[k]
+		if !ok {
+			continue
+		}
+		var buf bytes.Buffer
+		if err := json.Compact(&buf, v); err != nil {
+			return nil
+		}
+		out[k] = lists.SHA256Hex(buf.Bytes())
+	}
+	return out
+}
+
+func sortedKeys[V any](m map[string]V) []string {
+	ks := make([]string, 0, len(m))
+	for k := range m {
+		ks = append(ks, k)
+	}
+	sort.Strings(ks)
+	return ks
+}

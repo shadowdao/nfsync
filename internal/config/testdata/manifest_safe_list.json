@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "version": 4,
+  "environment": "prod",
+  "expires": "2030-01-01T00:00:00Z",
+  "safe_list": [],
+  "allow_fail_open": true,
+  "filter": {
+    "policies": [
+      { "name": "web", "ports": { "tcp": [443] }, "mode": "deny_listed", "deny": ["bad"], "default_inbound": "accept" }
+    ],
+    "lists": { "bad": { "ref": "lists/bad.ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb.txt", "sha256": "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb" } },
+    "extra": { "safe_list": [{ "name": "x", "sources": ["0.0.0.0/0"] }] }
+  }
+}

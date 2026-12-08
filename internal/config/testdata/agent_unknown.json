@@ -1,0 +1,6 @@
+{
+  "environment": "prod",
+  "source": { "type": "http", "url": "https://x", "timout": "5s" },
+  "signing": { "public_keys": [ { "key_id": "a", "public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "algo": "ed25519" } ] },
+  "safe_lists": []
+}

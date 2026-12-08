@@ -1,0 +1,664 @@
+package config
+
+import (
+	"crypto/ed25519"
+	"encoding/base64"
+	"fmt"
+	"net"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Agent config defaults (spec 4.1 and D7).
+const (
+	DefaultConfigPath             = "/etc/nfsync/agent.json"
+	DefaultBackend                = "nftables"
+	DefaultStateDir               = "/var/lib/nfsync"
+	DefaultTableName              = "nfsync"
+	DefaultListen                 = "127.0.0.1:9180"
+	DefaultManifestName           = "config.json"
+	DefaultPullInterval           = 60 * time.Second
+	DefaultJitterPercent          = 20
+	DefaultDriftCheckInterval     = 30 * time.Second
+	DefaultAllowlistShrinkPercent = 50
+	DefaultSourceTimeout          = 30 * time.Second
+)
+
+// Source types.
+const (
+	SourceFile   = "file"
+	SourceHTTP   = "http"
+	SourceS3     = "s3"     // M2, not yet implemented
+	SourceConsul = "consul" // later, not yet implemented
+)
+
+// Backends.
+const (
+	BackendNftables = "nftables"
+	BackendIptables = "iptables" // reserved (D2), not yet implemented
+)
+
+// AgentFlags carries agent settings given on the command line. Zero values
+// (empty string, nil pointer, nil slice) mean "not set". Error locations use
+// the conventional flag names shown in the field comments.
+type AgentFlags struct {
+	Environment            string         // --environment
+	Mode                   string         // --mode
+	Backend                string         // --backend
+	SourceType             string         // --source-type
+	SourceURL              string         // --source-url
+	SourceManifest         string         // --source-manifest
+	SourceTimeout          *time.Duration // --source-timeout
+	TriggerType            string         // --trigger
+	TriggerInterval        *time.Duration // --interval
+	JitterPercent          *int           // --jitter-percent
+	DefaultInbound         string         // --default-inbound
+	StateDir               string         // --state-dir
+	TableName              string         // --table-name
+	Listen                 string         // --listen
+	DriftCheckInterval     *time.Duration // --drift-check-interval
+	AllowlistShrinkPercent *int           // --allowlist-shrink-percent
+	AllowFailOpen          *bool          // --allow-fail-open
+	ForceVersion           *bool          // --force-version
+	// PublicKeys: each "key_id:base64-public-key" (--public-key, repeatable).
+	PublicKeys []string
+	// SafeList: each in the safe-list spec format of ParseSafeListSpec
+	// (--safe-list, repeatable; one value may also hold several entries
+	// separated by ";").
+	SafeList []string
+}
+
+// LoadAgentConfig resolves the local agent configuration from, in increasing
+// precedence, the JSON file at path (skipped when path is ""), environment
+// variables (env; pass nil for none) and command-line flags. Defaults are
+// then applied and the result validated.
+//
+// Scalars and the public key list are overridden by higher layers (a layer
+// that sets public keys replaces the whole list). The safe list is merged,
+// never overridden (spec 4.1): the result is the union of the entries of all
+// layers. An entry that appears identically in several layers is kept once;
+// two different entries with the same name are an error naming both
+// locations, so a layer can never silently replace another layer's
+// guardrail.
+//
+// The file is parsed strictly (unknown or duplicate keys are rejected with
+// their JSON path). Since the file is only one layer, it need not contain
+// environment, source or signing; those are required after merging.
+//
+// Environment variables (all optional):
+//
+//	NFSYNC_ENVIRONMENT               environment
+//	NFSYNC_MODE                      mode ("filter")
+//	NFSYNC_BACKEND                   backend ("nftables")
+//	NFSYNC_SOURCE_TYPE               source.type ("file" | "http")
+//	NFSYNC_SOURCE_URL                source.url
+//	NFSYNC_SOURCE_MANIFEST           source.manifest
+//	NFSYNC_SOURCE_TIMEOUT            source.timeout (Go duration, "30s")
+//	NFSYNC_TRIGGER_TYPE              trigger.type ("static" | "pull")
+//	NFSYNC_TRIGGER_INTERVAL          trigger.interval (Go duration)
+//	NFSYNC_TRIGGER_JITTER_PERCENT    trigger.jitter_percent (integer)
+//	NFSYNC_PUBLIC_KEYS               signing.public_keys, "id:base64[,id:base64...]"
+//	NFSYNC_SAFE_LIST                 safe_list entries, see ParseSafeListSpec
+//	NFSYNC_ALLOW_FAIL_OPEN           allow_fail_open (true/false)
+//	NFSYNC_DEFAULT_INBOUND           default_inbound ("drop" | "accept")
+//	NFSYNC_STATE_DIR                 state_dir
+//	NFSYNC_TABLE_NAME                table_name
+//	NFSYNC_LISTEN                    listen ("host:port")
+//	NFSYNC_DRIFT_CHECK_INTERVAL      drift_check_interval (Go duration)
+//	NFSYNC_ALLOWLIST_SHRINK_PERCENT  allowlist_shrink_percent (integer)
+//	NFSYNC_FORCE_VERSION             force_version (true/false)
+//
+// An empty variable counts as unset.
+func LoadAgentConfig(path string, env map[string]string, flags AgentFlags) (*AgentConfig, error) {
+	cfg := &AgentConfig{}
+	var safe []safeOrigin
+
+	if path != "" {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
+		fc, err := ParseAgentConfig(data)
+		if err != nil {
+			return nil, prefixErr(path, err)
+		}
+		for i, e := range fc.SafeList {
+			safe = append(safe, safeOrigin{e, path + ": " + joinIndex("safe_list", i)})
+		}
+		fc.SafeList = nil
+		*cfg = *fc
+	}
+
+	var errs Errors
+	envSafe := applyEnv(cfg, env, &errs)
+	flagSafe := applyFlags(cfg, flags, &errs)
+	if len(errs) > 0 {
+		return nil, errs
+	}
+	safe = append(safe, envSafe...)
+	safe = append(safe, flagSafe...)
+
+	merged, err := mergeSafeList(safe)
+	if err != nil {
+		return nil, err
+	}
+	cfg.SafeList = merged
+
+	ApplyAgentDefaults(cfg)
+	if err := ValidateAgentConfig(cfg); err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
+// ParseAgentConfig strictly decodes an agent config file (one layer; no
+// defaults applied, no cross-field validation).
+func ParseAgentConfig(data []byte) (*AgentConfig, error) {
+	var c AgentConfig
+	w := &walker{partial: map[reflect.Type]bool{
+		reflectTypeOfAgent:               true,
+		reflect.TypeFor[SourceConfig]():  true,
+		reflect.TypeFor[SigningConfig](): true,
+	}}
+	if err := decodeStrict(data, &c, w); err != nil {
+		return nil, err
+	}
+	return &c, nil
+}
+
+func prefixErr(prefix string, err error) error {
+	switch e := err.(type) {
+	case Errors:
+		out := make(Errors, len(e))
+		for i, fe := range e {
+			out[i] = &FieldError{Path: prefix + ": " + fe.Path, Msg: fe.Msg, Err: fe.Err}
+		}
+		return out
+	case *FieldError:
+		return &FieldError{Path: prefix + ": " + e.Path, Msg: e.Msg, Err: e.Err}
+	}
+	return fmt.Errorf("%s: %w", prefix, err)
+}
+
+type safeOrigin struct {
+	e   SafeEntry
+	loc string
+}
+
+func applyEnv(c *AgentConfig, env map[string]string, errs *Errors) []safeOrigin {
+	get := func(k string) (string, bool) {
+		v := strings.TrimSpace(env[k])
+		return v, v != ""
+	}
+	loc := func(k string) string { return "env " + k }
+	str := func(k string, dst *string) {
+		if v, ok := get(k); ok {
+			*dst = v
+		}
+	}
+	dur := func(k string, dst **Duration) {
+		if v, ok := get(k); ok {
+			d, err := time.ParseDuration(v)
+			if err != nil || d < 0 {
+				errs.addf(loc(k), nil, "invalid duration %q", v)
+				return
+			}
+			*dst = &Duration{d}
+		}
+	}
+	integer := func(k string, dst **int) {
+		if v, ok := get(k); ok {
+			n, err := strconv.Atoi(v)
+			if err != nil {
+				errs.addf(loc(k), nil, "invalid integer %q", v)
+				return
+			}
+			*dst = &n
+		}
+	}
+	boolean := func(k string, dst *bool) {
+		if v, ok := get(k); ok {
+			b, err := strconv.ParseBool(v)
+			if err != nil {
+				errs.addf(loc(k), nil, "invalid boolean %q (use true or false)", v)
+				return
+			}
+			*dst = b
+		}
+	}
+
+	str("NFSYNC_ENVIRONMENT", &c.Environment)
+	str("NFSYNC_MODE", &c.Mode)
+	str("NFSYNC_BACKEND", &c.Backend)
+	str("NFSYNC_SOURCE_TYPE", &c.Source.Type)
+	str("NFSYNC_SOURCE_URL", &c.Source.URL)
+	str("NFSYNC_SOURCE_MANIFEST", &c.Source.Manifest)
+	dur("NFSYNC_SOURCE_TIMEOUT", &c.Source.Timeout)
+	str("NFSYNC_TRIGGER_TYPE", &c.Trigger.Type)
+	dur("NFSYNC_TRIGGER_INTERVAL", &c.Trigger.Interval)
+	integer("NFSYNC_TRIGGER_JITTER_PERCENT", &c.Trigger.JitterPercent)
+	boolean("NFSYNC_ALLOW_FAIL_OPEN", &c.AllowFailOpen)
+	str("NFSYNC_DEFAULT_INBOUND", &c.DefaultInbound)
+	str("NFSYNC_STATE_DIR", &c.StateDir)
+	str("NFSYNC_TABLE_NAME", &c.TableName)
+	str("NFSYNC_LISTEN", &c.Listen)
+	dur("NFSYNC_DRIFT_CHECK_INTERVAL", &c.DriftCheckInterval)
+	integer("NFSYNC_ALLOWLIST_SHRINK_PERCENT", &c.AllowlistShrinkPercent)
+	boolean("NFSYNC_FORCE_VERSION", &c.ForceVersion)
+
+	if v, ok := get("NFSYNC_PUBLIC_KEYS"); ok {
+		keys, err := parsePublicKeySpecs(strings.Split(v, ","), loc("NFSYNC_PUBLIC_KEYS"))
+		if err != nil {
+			*errs = append(*errs, err...)
+		} else {
+			c.Signing.PublicKeys = keys
+		}
+	}
+	var out []safeOrigin
+	if v, ok := get("NFSYNC_SAFE_LIST"); ok {
+		entries, err := ParseSafeListSpec(v)
+		if err != nil {
+			errs.add(loc("NFSYNC_SAFE_LIST"), err.Error(), nil)
+		}
+		for i, e := range entries {
+			out = append(out, safeOrigin{e, joinIndex(loc("NFSYNC_SAFE_LIST"), i)})
+		}
+	}
+	return out
+}
+
+func applyFlags(c *AgentConfig, f AgentFlags, errs *Errors) []safeOrigin {
+	str := func(v string, dst *string) {
+		if v != "" {
+			*dst = v
+		}
+	}
+	dur := func(v *time.Duration, dst **Duration, name string) {
+		if v != nil {
+			if *v < 0 {
+				errs.add("flag "+name, "duration must not be negative", nil)
+				return
+			}
+			*dst = &Duration{*v}
+		}
+	}
+	str(f.Environment, &c.Environment)
+	str(f.Mode, &c.Mode)
+	str(f.Backend, &c.Backend)
+	str(f.SourceType, &c.Source.Type)
+	str(f.SourceURL, &c.Source.URL)
+	str(f.SourceManifest, &c.Source.Manifest)
+	dur(f.SourceTimeout, &c.Source.Timeout, "--source-timeout")
+	str(f.TriggerType, &c.Trigger.Type)
+	dur(f.TriggerInterval, &c.Trigger.Interval, "--interval")
+	if f.JitterPercent != nil {
+		c.Trigger.JitterPercent = new(*f.JitterPercent)
+	}
+	str(f.DefaultInbound, &c.DefaultInbound)
+	str(f.StateDir, &c.StateDir)
+	str(f.TableName, &c.TableName)
+	str(f.Listen, &c.Listen)
+	dur(f.DriftCheckInterval, &c.DriftCheckInterval, "--drift-check-interval")
+	if f.AllowlistShrinkPercent != nil {
+		c.AllowlistShrinkPercent = new(*f.AllowlistShrinkPercent)
+	}
+	if f.AllowFailOpen != nil {
+		c.AllowFailOpen = *f.AllowFailOpen
+	}
+	if f.ForceVersion != nil {
+		c.ForceVersion = *f.ForceVersion
+	}
+	if len(f.PublicKeys) > 0 {
+		keys, err := parsePublicKeySpecs(f.PublicKeys, "flag --public-key")
+		if err != nil {
+			*errs = append(*errs, err...)
+		} else {
+			c.Signing.PublicKeys = keys
+		}
+	}
+	var out []safeOrigin
+	n := 0
+	for _, spec := range f.SafeList {
+		entries, err := ParseSafeListSpec(spec)
+		if err != nil {
+			errs.add("flag --safe-list", err.Error(), nil)
+			continue
+		}
+		for _, e := range entries {
+			out = append(out, safeOrigin{e, joinIndex("flag --safe-list", n)})
+			n++
+		}
+	}
+	return out
+}
+
+func parsePublicKeySpecs(specs []string, loc string) ([]PublicKey, Errors) {
+	var keys []PublicKey
+	var errs Errors
+	for i, s := range specs {
+		id, key, ok := strings.Cut(strings.TrimSpace(s), ":")
+		if !ok || id == "" || key == "" {
+			errs.addf(joinIndex(loc, i), nil, "public key must be \"key_id:base64\", got %q", s)
+			continue
+		}
+		keys = append(keys, PublicKey{KeyID: id, PublicKey: key})
+	}
+	return keys, errs
+}
+
+// ParseSafeListSpec parses safe-list entries in the compact form used by
+// NFSYNC_SAFE_LIST and --safe-list:
+//
+//	name:proto:ports:sources[;name:proto:ports:sources...]
+//
+// proto is "tcp", "udp" or empty (both). ports is a comma-separated list of
+// ports or "from-to" ranges, or empty (all ports). sources is a
+// comma-separated list of IPs or CIDRs; since it is the last field it may
+// contain colons (IPv6). Whitespace around fields is ignored. Examples:
+//
+//	ssh:tcp:22:10.0.0.0/8,2001:db8::/32
+//	health:tcp:80,443:192.0.2.0/24;mgmt:::198.51.100.7
+//
+// Entries are returned as parsed; validation and canonicalization happen
+// in ValidateAgentConfig.
+func ParseSafeListSpec(spec string) ([]SafeEntry, error) {
+	var out []SafeEntry
+	for i, part := range strings.Split(spec, ";") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		f := strings.SplitN(part, ":", 4)
+		if len(f) != 4 {
+			return nil, fmt.Errorf("entry %d %q: want name:proto:ports:sources", i, part)
+		}
+		e := SafeEntry{Name: strings.TrimSpace(f[0]), Proto: strings.TrimSpace(f[1])}
+		if p := strings.TrimSpace(f[2]); p != "" {
+			for _, ps := range strings.Split(p, ",") {
+				r, err := ParsePortRange(ps)
+				if err != nil {
+					return nil, fmt.Errorf("entry %d %q: %v", i, part, err)
+				}
+				e.Ports = append(e.Ports, r)
+			}
+		}
+		for _, s := range strings.Split(f[3], ",") {
+			if s = strings.TrimSpace(s); s != "" {
+				e.Sources = append(e.Sources, s)
+			}
+		}
+		out = append(out, e)
+	}
+	return out, nil
+}
+
+// mergeSafeList validates and canonicalizes each entry at its origin and
+// merges them (see LoadAgentConfig for the rules).
+func mergeSafeList(in []safeOrigin) ([]SafeEntry, error) {
+	var errs Errors
+	var out []SafeEntry
+	where := map[string]int{} // name -> index into out
+	locs := map[string]string{}
+	for _, so := range in {
+		e := so.e
+		if !validateSafeEntry(&e, so.loc, &errs) {
+			continue
+		}
+		if j, dup := where[e.Name]; dup {
+			if safeEntryEqual(out[j], e) {
+				continue
+			}
+			errs.addf(so.loc, nil, "safe-list entry %q conflicts with the entry of the same name at %s; use distinct names", e.Name, locs[e.Name])
+			continue
+		}
+		where[e.Name] = len(out)
+		locs[e.Name] = so.loc
+		out = append(out, e)
+	}
+	return out, errs.err()
+}
+
+func safeEntryEqual(a, b SafeEntry) bool {
+	return a.Name == b.Name && a.Proto == b.Proto && slices.Equal(a.Ports, b.Ports) && slices.Equal(a.Sources, b.Sources)
+}
+
+// validateSafeEntry checks e and canonicalizes its sources in place: a bare
+// IP becomes a /32 or /128 prefix. A prefix with host bits set (e.g.
+// "10.0.0.1/8") is rejected rather than silently widened or narrowed,
+// because the intent of a guardrail typo is ambiguous.
+func validateSafeEntry(e *SafeEntry, loc string, errs *Errors) bool {
+	n := len(*errs)
+	if !nameRE.MatchString(e.Name) {
+		errs.addf(loc+".name", nil, "invalid name %q: must match %s", e.Name, NamePattern)
+	}
+	switch e.Proto {
+	case "", "tcp", "udp":
+	default:
+		errs.addf(loc+".proto", nil, "invalid proto %q: must be \"tcp\", \"udp\" or empty (both)", e.Proto)
+	}
+	for i, r := range e.Ports {
+		if r.From == 0 || r.To < r.From {
+			errs.addf(joinIndex(loc+".ports", i), nil, "invalid port range %s", r)
+		}
+	}
+	if len(e.Sources) == 0 {
+		errs.add(loc+".sources", "at least one source IP or CIDR is required", nil)
+	}
+	srcs := make([]string, 0, len(e.Sources))
+	for i, s := range e.Sources {
+		p, err := canonicalPrefix(s)
+		if err != nil {
+			errs.add(joinIndex(loc+".sources", i), err.Error(), nil)
+			continue
+		}
+		srcs = append(srcs, p.String())
+	}
+	if len(*errs) > n {
+		return false
+	}
+	e.Sources = srcs
+	return true
+}
+
+// canonicalPrefix parses an IP or CIDR. IPs become single-address prefixes;
+// prefixes must be masked (no host bits set).
+func canonicalPrefix(s string) (netip.Prefix, error) {
+	s = strings.TrimSpace(s)
+	if strings.Contains(s, "/") {
+		p, err := netip.ParsePrefix(s)
+		if err != nil {
+			return netip.Prefix{}, fmt.Errorf("invalid CIDR %q", s)
+		}
+		if p.Addr().Zone() != "" {
+			return netip.Prefix{}, fmt.Errorf("invalid CIDR %q: zones are not allowed", s)
+		}
+		if p.Masked() != p {
+			return netip.Prefix{}, fmt.Errorf("CIDR %q has host bits set; did you mean %s?", s, p.Masked())
+		}
+		return p, nil
+	}
+	a, err := netip.ParseAddr(s)
+	if err != nil {
+		return netip.Prefix{}, fmt.Errorf("invalid IP or CIDR %q", s)
+	}
+	if a.Zone() != "" {
+		return netip.Prefix{}, fmt.Errorf("invalid IP %q: zones are not allowed", s)
+	}
+	return netip.PrefixFrom(a, a.BitLen()), nil
+}
+
+// ApplyAgentDefaults fills unset fields with the defaults of spec 4.1/D7.
+// An empty source.type is inferred from source.url: "http://" or "https://"
+// gives "http", "s3://" gives "s3", anything else (a path or "file://")
+// gives "file".
+func ApplyAgentDefaults(c *AgentConfig) {
+	def := func(dst *string, v string) {
+		if *dst == "" {
+			*dst = v
+		}
+	}
+	defDur := func(dst **Duration, v time.Duration) {
+		if *dst == nil {
+			*dst = &Duration{v}
+		}
+	}
+	defInt := func(dst **int, v int) {
+		if *dst == nil {
+			*dst = new(v)
+		}
+	}
+	def(&c.Mode, ModeFilter)
+	def(&c.Backend, DefaultBackend)
+	def(&c.DefaultInbound, InboundDrop)
+	def(&c.StateDir, DefaultStateDir)
+	def(&c.TableName, DefaultTableName)
+	def(&c.Listen, DefaultListen)
+	defDur(&c.DriftCheckInterval, DefaultDriftCheckInterval)
+	defInt(&c.AllowlistShrinkPercent, DefaultAllowlistShrinkPercent)
+
+	if c.Source.Type == "" && c.Source.URL != "" {
+		u := strings.ToLower(c.Source.URL)
+		switch {
+		case strings.HasPrefix(u, "http://"), strings.HasPrefix(u, "https://"):
+			c.Source.Type = SourceHTTP
+		case strings.HasPrefix(u, "s3://"):
+			c.Source.Type = SourceS3
+		default:
+			c.Source.Type = SourceFile
+		}
+	}
+	def(&c.Source.Manifest, DefaultManifestName)
+	defDur(&c.Source.Timeout, DefaultSourceTimeout)
+
+	def(&c.Trigger.Type, TriggerPull)
+	defDur(&c.Trigger.Interval, DefaultPullInterval)
+	defInt(&c.Trigger.JitterPercent, DefaultJitterPercent)
+}
+
+// ValidateAgentConfig checks a fully resolved agent config (defaults
+// applied). It canonicalizes safe-list sources in place. All problems are
+// returned together, each located by JSON path.
+func ValidateAgentConfig(c *AgentConfig) error {
+	var errs Errors
+	if strings.TrimSpace(c.Environment) == "" {
+		errs.add("environment", "must not be empty (manifests are bound to an environment)", nil)
+	}
+	switch c.Mode {
+	case ModeFilter:
+	case ModeProxy:
+		errs.add("mode", `"proxy" is `+ErrNotImplemented.Error(), ErrNotImplemented)
+	default:
+		errs.addf("mode", nil, "invalid mode %q: must be %q", c.Mode, ModeFilter)
+	}
+	switch c.Backend {
+	case BackendNftables:
+	case BackendIptables:
+		errs.add("backend", `"iptables" is `+ErrNotImplemented.Error(), ErrNotImplemented)
+	default:
+		errs.addf("backend", nil, "invalid backend %q: must be %q", c.Backend, BackendNftables)
+	}
+
+	switch c.Source.Type {
+	case SourceFile, SourceHTTP:
+	case SourceS3, SourceConsul:
+		errs.addf("source.type", ErrNotImplemented, "%q is %v", c.Source.Type, ErrNotImplemented)
+	case "":
+		errs.add("source.type", "must be set (or inferable from source.url)", nil)
+	default:
+		errs.addf("source.type", nil, "invalid source type %q: must be %q or %q", c.Source.Type, SourceFile, SourceHTTP)
+	}
+	if strings.TrimSpace(c.Source.URL) == "" {
+		errs.add("source.url", "must not be empty", nil)
+	}
+	if m := c.Source.Manifest; m == "" || strings.ContainsAny(m, `/\`) || m == "." || m == ".." {
+		errs.addf("source.manifest", nil, "must be a plain file name, got %q", m)
+	}
+	if c.Source.Timeout != nil && c.Source.Timeout.Duration <= 0 {
+		errs.add("source.timeout", "must be positive", nil)
+	}
+
+	switch c.Trigger.Type {
+	case TriggerStatic, TriggerPull:
+	case TriggerWatch:
+		errs.add("trigger.type", `"watch" is `+ErrNotImplemented.Error(), ErrNotImplemented)
+	default:
+		errs.addf("trigger.type", nil, "invalid trigger %q: must be %q or %q", c.Trigger.Type, TriggerStatic, TriggerPull)
+	}
+	if c.Trigger.Type == TriggerPull && (c.Trigger.Interval == nil || c.Trigger.Interval.Duration <= 0) {
+		errs.add("trigger.interval", "must be positive for the pull trigger", nil)
+	}
+	if j := c.Trigger.JitterPercent; j != nil && (*j < 0 || *j > 100) {
+		errs.addf("trigger.jitter_percent", nil, "must be 0-100, got %d", *j)
+	}
+
+	if len(c.Signing.PublicKeys) == 0 {
+		errs.add("signing.public_keys", "at least one trusted ed25519 public key is required", nil)
+	}
+	ids := map[string]bool{}
+	for i, k := range c.Signing.PublicKeys {
+		kp := joinIndex("signing.public_keys", i)
+		if strings.TrimSpace(k.KeyID) == "" {
+			errs.add(kp+".key_id", "must not be empty", nil)
+		} else if ids[k.KeyID] {
+			errs.addf(kp+".key_id", nil, "duplicate key_id %q", k.KeyID)
+		}
+		ids[k.KeyID] = true
+		if _, err := DecodePublicKey(k); err != nil {
+			errs.add(kp+".public_key", err.Error(), nil)
+		}
+	}
+
+	names := map[string]bool{}
+	for i := range c.SafeList {
+		e := &c.SafeList[i]
+		loc := joinIndex("safe_list", i)
+		validateSafeEntry(e, loc, &errs)
+		if names[e.Name] {
+			errs.addf(loc+".name", nil, "duplicate safe-list name %q", e.Name)
+		}
+		names[e.Name] = true
+	}
+
+	switch c.DefaultInbound {
+	case InboundDrop, InboundAccept:
+	default:
+		errs.addf("default_inbound", nil, "invalid value %q: must be %q or %q", c.DefaultInbound, InboundDrop, InboundAccept)
+	}
+	if !filepath.IsAbs(c.StateDir) {
+		errs.addf("state_dir", nil, "must be an absolute path, got %q", c.StateDir)
+	}
+	if !nameRE.MatchString(c.TableName) {
+		errs.addf("table_name", nil, "invalid table name %q: must match %s", c.TableName, NamePattern)
+	}
+	if _, port, err := net.SplitHostPort(c.Listen); err != nil {
+		errs.addf("listen", nil, "must be host:port, got %q", c.Listen)
+	} else if p, err := strconv.ParseUint(port, 10, 16); err != nil || p == 0 {
+		errs.addf("listen", nil, "invalid port in %q", c.Listen)
+	}
+	if d := c.DriftCheckInterval; d != nil && d.Duration <= 0 {
+		errs.add("drift_check_interval", "must be positive", nil)
+	}
+	if s := c.AllowlistShrinkPercent; s != nil && (*s < 0 || *s > 100) {
+		errs.addf("allowlist_shrink_percent", nil, "must be 0-100 (0 disables the check), got %d", *s)
+	}
+	return errs.err()
+}
+
+// DecodePublicKey decodes a trusted key's base64 (standard encoding) value
+// into an ed25519 public key.
+func DecodePublicKey(k PublicKey) (ed25519.PublicKey, error) {
+	b, err := base64.StdEncoding.DecodeString(strings.TrimSpace(k.PublicKey))
+	if err != nil {
+		return nil, fmt.Errorf("not valid base64 (standard encoding)")
+	}
+	if len(b) != ed25519.PublicKeySize {
+		return nil, fmt.Errorf("ed25519 public key must be %d bytes, got %d", ed25519.PublicKeySize, len(b))
+	}
+	return ed25519.PublicKey(b), nil
+}

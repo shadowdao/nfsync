@@ -1,0 +1,8 @@
+{
+  "schema_version": 2,
+  "version": 5,
+  "environment": "prod",
+  "expires": "2030-01-01T00:00:00Z",
+  "filter": { "policies": [], "lists": {} },
+  "proxy": { "listeners": [] }
+}

@@ -1,0 +1,207 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/shadowdao/nfsync/schema/v1.json",
+  "$defs": {
+    "Filter": {
+      "properties": {
+        "policies": {
+          "items": {
+            "$ref": "#/$defs/Policy"
+          },
+          "type": "array"
+        },
+        "lists": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ListRef"
+          },
+          "propertyNames": {
+            "pattern": "^[a-z][a-z0-9_-]{0,31}$"
+          },
+          "type": "object"
+        }
+      },
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "policies",
+        "lists"
+      ]
+    },
+    "ListRef": {
+      "properties": {
+        "ref": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "source": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "ref",
+        "sha256"
+      ]
+    },
+    "Policy": {
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]{0,31}$"
+        },
+        "ports": {
+          "$ref": "#/$defs/Ports"
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "allow_listed",
+            "deny_listed"
+          ]
+        },
+        "allow": {
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]{0,31}$"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
+        "deny": {
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]{0,31}$"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
+        "on_failure": {
+          "type": "string",
+          "enum": [
+            "closed",
+            "open"
+          ]
+        },
+        "max_staleness": {
+          "type": "string",
+          "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$"
+        },
+        "revocation": {
+          "$ref": "#/$defs/Revocation"
+        }
+      },
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "name",
+        "ports",
+        "mode"
+      ]
+    },
+    "Ports": {
+      "properties": {
+        "tcp": {
+          "items": {
+            "oneOf": [
+              {
+                "type": "integer",
+                "maximum": 65535,
+                "minimum": 1
+              },
+              {
+                "type": "string",
+                "pattern": "^[0-9]{1,5}(-[0-9]{1,5})?$"
+              }
+            ],
+            "description": "Port (1-65535) or inclusive range \"from-to\"."
+          },
+          "type": "array"
+        },
+        "udp": {
+          "items": {
+            "oneOf": [
+              {
+                "type": "integer",
+                "maximum": 65535,
+                "minimum": 1
+              },
+              {
+                "type": "string",
+                "pattern": "^[0-9]{1,5}(-[0-9]{1,5})?$"
+              }
+            ],
+            "description": "Port (1-65535) or inclusive range \"from-to\"."
+          },
+          "type": "array"
+        }
+      },
+      "additionalProperties": false,
+      "type": "object"
+    },
+    "Revocation": {
+      "properties": {
+        "drop_established": {
+          "type": "boolean"
+        },
+        "methods": {
+          "items": {
+            "type": "string",
+            "enum": [
+              "rules",
+              "conntrack",
+              "sockets"
+            ]
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
+        "max_kills": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "type": "object"
+    }
+  },
+  "properties": {
+    "$schema": {
+      "type": "string"
+    },
+    "schema_version": {
+      "type": "integer",
+      "maximum": 1,
+      "minimum": 1
+    },
+    "version": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "environment": {
+      "type": "string",
+      "minLength": 1
+    },
+    "expires": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "filter": {
+      "$ref": "#/$defs/Filter"
+    }
+  },
+  "additionalProperties": false,
+  "type": "object",
+  "required": [
+    "schema_version",
+    "version",
+    "environment",
+    "expires"
+  ],
+  "title": "nfsync manifest",
+  "description": "Remote, signed nfsync configuration (config.json)."
+}

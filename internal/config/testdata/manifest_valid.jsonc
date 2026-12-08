@@ -1,0 +1,41 @@
+// Authoring copy of manifest_valid.json with JSONC conveniences.
+{
+  "$schema": "https://github.com/shadowdao/nfsync/schema/v1.json", // URL with // inside a string
+  "schema_version": 1,
+  "version": 142,
+  "environment": "prod",
+  "expires": "2030-01-01T00:00:00Z",
+  /* block comment
+     spanning lines, with a "quote" and a trailing comma, */
+  "filter": {
+    "policies": [
+      {
+        "name": "public-web",
+        "ports": { "tcp": [80, 443,], },
+        "mode": "deny_listed",
+        "deny": ["blocklist-abuse", "blocklist-manual",],
+        "on_failure": "closed",
+        "max_staleness": "24h",
+        "revocation": {
+          "drop_established": true,
+          "methods": ["rules", "conntrack", "sockets"], // all three
+          "max_kills": 5000,
+        },
+      },
+      {
+        "name": "admin",
+        "ports": { "tcp": [8443, "9000-9010"], "udp": [51820] },
+        "mode": "allow_listed",
+        "allow": ["office-vpn", "partners"],
+        "deny": ["blocklist-manual"],
+        "on_failure": "closed" /* inline */ ,
+      },
+    ],
+    "lists": {
+      "blocklist-abuse":  { "ref": "lists/blocklist-abuse.ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb.txt",  "sha256": "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb" },
+      "blocklist-manual": { "ref": "lists/blocklist-manual.3e23e8160039594a33894f6564e1b1348bbd7a0088d42c4acb73eeaed59c009d.txt", "sha256": "3e23e8160039594a33894f6564e1b1348bbd7a0088d42c4acb73eeaed59c009d" },
+      "office-vpn":       { "ref": "lists/office-vpn.2e7d2c03a9507ae265ecf5b5356885a53393a2029d241394997265a1a25aefc6.txt",       "sha256": "2e7d2c03a9507ae265ecf5b5356885a53393a2029d241394997265a1a25aefc6" },
+      "partners":         { "ref": "lists/partners.18ac3e7343f016890c510e93f935261169d9e3f565436429830faf0934f4f8e4.txt",         "sha256": "18ac3e7343f016890c510e93f935261169d9e3f565436429830faf0934f4f8e4", "source": "https://lists.example.com/nfsync" }, // trailing
+    },
+  },
+}
