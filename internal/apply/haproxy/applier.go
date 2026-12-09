@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/shadowdao/nfsync/internal/securedir"
 	"io/fs"
 	"log/slog"
 	"net"
@@ -198,9 +199,9 @@ func (a *Applier) Apply(ctx context.Context, c *Config) (Result, error) {
 
 // stage writes c into a new staging directory inside the config directory.
 // The directory is created if needed and must be writable only by root
-// (ensureSecureDir).
+// (securedir.Ensure).
 func (a *Applier) stage(c *Config) (string, error) {
-	if err := ensureSecureDir(a.o.Dir); err != nil {
+	if err := securedir.Ensure(a.o.Dir, 0o755, "proxy config dir"); err != nil {
 		return "", err
 	}
 	dir, err := os.MkdirTemp(a.o.Dir, ".staging-")
