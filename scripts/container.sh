@@ -52,6 +52,13 @@ SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct 2>/dev/null || 
 export SOURCE_DATE_EPOCH
 common=(-f "$dockerfile" --build-arg "VERSION=$version" --build-arg "REVISION=$revision"
 	--provenance=false --sbom=false)
+# GHCR links a multi-arch package to its repository (and shows the
+# description and licence) only from annotations on the image index; the
+# Dockerfile LABELs end up in the per-platform configs, which it ignores.
+src_url="https://github.com/${GITHUB_REPO:-shadowdao/nfsync}"
+index_ann=(--annotation "index:org.opencontainers.image.source=$src_url"
+	--annotation "index:org.opencontainers.image.description=Keeps nftables IP allow/deny lists in sync from a signed source"
+	--annotation "index:org.opencontainers.image.licenses=Apache-2.0")
 
 builder=""
 cleanup() {
@@ -73,7 +80,7 @@ load)
 	;;
 build)
 	new_builder
-	docker buildx build --builder "$builder" "${common[@]}" --platform linux/amd64,linux/arm64 \
+	docker buildx build --builder "$builder" "${common[@]}" --platform linux/amd64,linux/arm64 "${index_ann[@]}" \
 		--output type=image,push=false,rewrite-timestamp=true dist/
 	;;
 push)
@@ -116,7 +123,7 @@ push)
 	new_builder
 	meta=$DOCKER_CONFIG_TMP/meta.json
 	names=$(IFS=,; echo "${images[*]}")
-	docker buildx build --builder "$builder" "${common[@]}" --platform linux/amd64,linux/arm64 \
+	docker buildx build --builder "$builder" "${common[@]}" --platform linux/amd64,linux/arm64 "${index_ann[@]}" \
 		--output "type=image,\"name=$names\",push-by-digest=true,name-canonical=true,push=true,rewrite-timestamp=true" \
 		--metadata-file "$meta" dist/
 	digest=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["containerimage.digest"])' "$meta")
