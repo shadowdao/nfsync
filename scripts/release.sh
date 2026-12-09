@@ -18,6 +18,20 @@ case "$version" in *-*) prerelease=true ;; *) prerelease=false ;; esac
 ./scripts/dist.sh "$version"
 sums="dist/nfsync_${version}_SHA256SUMS"
 
+# The CI runner image may lack gpg.
+if ! command -v gpg >/dev/null; then
+	sudo=""
+	[ "$(id -u)" = 0 ] || sudo=sudo
+	if command -v apt-get >/dev/null; then
+		$sudo apt-get update -qq && $sudo apt-get install -y -qq --no-install-recommends gnupg >/dev/null
+	elif command -v dnf >/dev/null; then
+		$sudo dnf install -y -q gnupg2
+	elif command -v apk >/dev/null; then
+		$sudo apk add -q gnupg
+	fi
+	command -v gpg >/dev/null || { echo "::error::gpg is not available and could not be installed"; exit 1; }
+fi
+
 # Sign with a throwaway keyring.
 export GNUPGHOME=$(mktemp -d)
 trap 'gpgconf --kill gpg-agent 2>/dev/null || true; rm -rf "$GNUPGHOME"' EXIT
