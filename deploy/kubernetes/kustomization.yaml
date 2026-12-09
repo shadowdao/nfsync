@@ -1,0 +1,24 @@
+# kubectl apply -k deploy/kubernetes/   (after editing agent.json)
+#
+# Overlays: set the image tag (or digest), replace agent.json, restrict the
+# DaemonSet to a canary node pool first. See README.md.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: nfsync
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: nfsync
+resources:
+  - namespace.yaml
+  - serviceaccount.yaml
+  - daemonset.yaml
+# The name gets a content hash, so editing agent.json rolls the DaemonSet
+# (one node at a time). agent.json holds no secret by itself; if source.url
+# carries credentials, use a secretGenerator and a secret volume instead.
+configMapGenerator:
+  - name: nfsync-agent
+    files:
+      - agent.json
+images:
+  - name: repo.anhonesthost.net/cloud-hosting-platform/nfsync
+    newTag: latest

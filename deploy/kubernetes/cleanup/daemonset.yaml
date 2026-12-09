@@ -1,0 +1,73 @@
+# Uninstall: removes `table inet nfsync` (and only that table) and the state
+# directory on every node. Delete the agent DaemonSet first and wait for its
+# pods to go, otherwise a running agent re-creates the table. See
+# docs/kubernetes.md#removing-nfsync.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: nfsync-cleanup
+  labels:
+    app.kubernetes.io/name: nfsync
+    app.kubernetes.io/component: cleanup
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: nfsync
+      app.kubernetes.io/component: cleanup
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: nfsync
+        app.kubernetes.io/component: cleanup
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      hostNetwork: true
+      priorityClassName: system-node-critical
+      tolerations:
+        - operator: Exists
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: delete-table
+          image: repo.anhonesthost.net/cloud-hosting-platform/nfsync:latest
+          args: ["delete-table", "--table-name", "nfsync"]
+          securityContext:
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+              add: ["NET_ADMIN"]
+        - name: remove-state
+          image: docker.io/library/busybox:1.37
+          command: ["sh", "-c", "find /host/var/lib/nfsync -mindepth 1 -delete && echo removed /var/lib/nfsync contents"]
+          securityContext:
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: state
+              mountPath: /host/var/lib/nfsync
+      containers:
+        # Keeps the pod Running so `kubectl rollout status` reports when
+        # every node is done.
+        - name: done
+          image: registry.k8s.io/pause:3.10
+          securityContext:
+            runAsUser: 65535
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests: { cpu: 1m, memory: 8Mi }
+            limits: { memory: 16Mi }
+      volumes:
+        - name: state
+          hostPath:
+            path: /var/lib/nfsync
+            type: DirectoryOrCreate

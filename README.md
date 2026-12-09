@@ -122,6 +122,21 @@ systemctl enable --now nfsync-baseline.service nfsync.service
 Proxy mode also needs the drop-ins in `packaging/systemd/*.service.d/`; see
 [docs/proxy-mode.md](docs/proxy-mode.md#setting-up-a-proxy-host).
 
+### Container image (Kubernetes nodes)
+
+Each release is also a multi-arch (`amd64`, `arm64`) image holding exactly the released binary on
+distroless, for filter mode on Kubernetes nodes (a DaemonSet with host networking) or any container
+host (`--network host --cap-add NET_ADMIN`):
+
+```sh
+docker pull repo.anhonesthost.net/cloud-hosting-platform/nfsync:0.1.0   # or ghcr.io/shadowdao/nfsync:0.1.0
+kubectl apply -k deploy/kubernetes/       # after editing deploy/kubernetes/agent.json, see below
+```
+
+Read [docs/kubernetes.md](docs/kubernetes.md) before deploying: what a node firewall can break, the
+safe list a node needs, rollout and removal, and how to check the image's binary against the signed
+`SHA256SUMS`. Manifests: [`deploy/kubernetes/`](deploy/kubernetes/README.md).
+
 Build from source with Go 1.27+: `make build` (host) or `make dist` (release zips for both
 architectures plus `SHA256SUMS`, reproducible).
 
@@ -168,6 +183,8 @@ nfsync status                                               # what the running a
 - [Proxy mode](docs/proxy-mode.md): nfsync + HAProxy in front of services that can't run the agent
   (topology, PROXY protocol, the `proxy` stanza, failure behaviour, UDP).
   - [On AWS: NLB → proxy hosts → service](docs/aws-nlb-proxy.md): client IP, health checks, Terraform, sizing, costs, WAF
+- [Kubernetes nodes](docs/kubernetes.md): the container image, DaemonSet, what is and isn't
+  filtered on a node, safe list per CNI, rollout, removal.
 - [Design specification](nfsync-spec.md)
 
 ## Commands
@@ -177,6 +194,8 @@ nfsync status                                               # what the running a
 | `nfsync run [--once]` | The agent: reconcile on a timer (or once), serve `/healthz` and `/status`, repair drift. |
 | `nfsync apply-baseline` | Early-boot oneshot: last-known-good if valid, otherwise drop-all plus the safe list. |
 | `nfsync status` | Print the local agent's `/status`. |
+| `nfsync healthcheck [--live]` | Container probes: exit 0 iff `/healthz` is 200 (`--live`: the agent answers at all). |
+| `nfsync delete-table` | Uninstall: delete the agent's table (`--table-name`, default `nfsync`) and nothing else. Stop the agent first. |
 | `nfsync validate <config.json>` | Offline validation; checks local list files and hashes too. |
 | `nfsync render <config.json>` | Print the nftables ruleset for a config (or `--baseline`; `--proxy` prints the HAProxy config). |
 | `nfsync keygen` / `sign` / `hash` | Signing keys, detached signatures, list hashes. |

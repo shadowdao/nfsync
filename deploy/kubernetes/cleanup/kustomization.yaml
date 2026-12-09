@@ -1,0 +1,13 @@
+# Runs in the nfsync namespace, after the agent DaemonSet is gone:
+#   kubectl delete daemonset -n nfsync nfsync --wait
+#   kubectl apply -k deploy/kubernetes/cleanup/
+#   kubectl rollout status -n nfsync ds/nfsync-cleanup
+#   kubectl delete -k deploy/kubernetes/   (namespace, service account, config)
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: nfsync
+resources:
+  - daemonset.yaml
+images:
+  - name: repo.anhonesthost.net/cloud-hosting-platform/nfsync
+    newTag: latest

@@ -3,11 +3,15 @@
 # .gitea/workflows/ci.yaml): builds the archives, signs SHA256SUMS with the
 # release GPG key, creates the Gitea release and, if GH_RELEASE_TOKEN is set,
 # the same release on GitHub (the code and tag reach GitHub through the Gitea
-# push mirror).
+# push mirror). Before any release is created, the multi-arch container
+# image is pushed (scripts/container.sh push) and its digests go into the
+# release notes; a failed push publishes nothing.
 #
 # Env: TAG (e.g. v0.1.0), GPG_PRIVATE_KEY, GPG_PASSPHRASE, GITEA_API
 # (https://host/api/v1/repos/owner/repo), GITEA_TOKEN, GITHUB_REPO
-# (owner/repo), GH_RELEASE_TOKEN (optional).
+# (owner/repo), GH_RELEASE_TOKEN (optional); for the image REGISTRY_USER and
+# REGISTRY_TOKEN (Gitea registry; default: GITHUB_ACTOR and GITEA_TOKEN),
+# GHCR_TOKEN (optional; GHCR skipped without it). See scripts/container.sh.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -42,6 +46,10 @@ gpg --batch --pinentry-mode loopback --passphrase-file "$GNUPGHOME/pass" \
 gpg --batch --verify "$sums.sig" "$sums"
 fpr=$(gpg --batch --with-colons --list-keys | awk -F: '/^fpr/{print $10; exit}')
 
+# Container image, from the zips just built and checked against SHA256SUMS.
+container_notes=$GNUPGHOME/container-notes.md
+./scripts/container.sh push "$version" "$container_notes"
+
 notes=$(cat <<NOTES
 nfsync ${version}: static binaries for Linux amd64 and arm64.
 
@@ -56,6 +64,8 @@ sha256sum --ignore-missing -c nfsync_${version}_SHA256SUMS
 \`\`\`
 $(cat "$sums")
 \`\`\`
+
+$(cat "$container_notes")
 NOTES
 )
 assets=(dist/*.zip "$sums" "$sums.sig")

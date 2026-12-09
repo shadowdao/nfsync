@@ -1,0 +1,20 @@
+{
+  "environment": "prod",
+  "source": { "url": "https://config.example.com/nfsync/prod/" },
+  "trigger": { "type": "pull", "interval": "60s", "jitter_percent": 20 },
+  "signing": {
+    "public_keys": [
+      { "key_id": "prod-2026", "public_key": "REPLACE_WITH_BASE64_ED25519_PUBLIC_KEY" }
+    ]
+  },
+  "default_inbound": "accept",
+  "safe_list": [
+    { "name": "nodes", "sources": ["10.0.0.0/16"] },
+    { "name": "pods", "sources": ["10.244.0.0/16"] },
+    { "name": "admin-api", "proto": "tcp", "ports": [22, 6443], "sources": ["192.0.2.0/24"] },
+    { "name": "lb-health", "proto": "tcp", "ports": ["30000-32767", 10256], "sources": ["198.51.100.0/24"] }
+  ],
+  "table_name": "nfsync",
+  "state_dir": "/var/lib/nfsync",
+  "listen": "127.0.0.1:9180"
+}

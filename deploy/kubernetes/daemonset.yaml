@@ -1,0 +1,119 @@
+# nfsync in filter mode on every node: it owns `table inet nfsync` in the
+# node's network namespace and filters traffic addressed to the node itself
+# (host services, hostNetwork pods, NodePorts, hostPorts). Pod-IP traffic is
+# not filtered. Read docs/kubernetes.md before rolling this out.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: nfsync
+  labels:
+    app.kubernetes.io/name: nfsync
+    app.kubernetes.io/component: agent
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: nfsync
+      app.kubernetes.io/component: agent
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      # One node at a time; the next node starts only once this one is Ready
+      # (its /healthz is 200: a config is enforced).
+      maxUnavailable: 1
+      maxSurge: 0
+  # Pause between nodes: time for kubelet heartbeats, probes and your
+  # monitoring to notice a node that the new pod (image or agent.json) cut
+  # off before the next node is touched. Ready alone is quick: a restarted
+  # agent loads last-known-good from the hostPath at once.
+  minReadySeconds: 45
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: nfsync
+        app.kubernetes.io/component: agent
+    spec:
+      serviceAccountName: nfsync
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      # The node's network namespace: the rules must be in the host netns.
+      hostNetwork: true
+      # Resolve cluster DNS names (an in-cluster source) as well as external ones.
+      dnsPolicy: ClusterFirstWithHostNet
+      priorityClassName: system-node-critical
+      # Every node, including control-plane and tainted nodes. Restrict with a
+      # nodeSelector/affinity patch to roll out to a canary pool first.
+      tolerations:
+        - operator: Exists
+      # SIGTERM during a rollback window reverts the unconfirmed change before
+      # exit (up to 30s); the kernel rules stay in place after the pod stops.
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: nfsync
+          image: repo.anhonesthost.net/cloud-hosting-platform/nfsync:latest
+          imagePullPolicy: IfNotPresent
+          args: ["run", "--config", "/etc/nfsync/agent.json"]
+          securityContext:
+            runAsUser: 0
+            runAsGroup: 0
+            runAsNonRoot: false
+            privileged: false
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+              # nftables, conntrack deletion and SOCK_DESTROY (revocation)
+              # all need only CAP_NET_ADMIN in the host network namespace.
+              add: ["NET_ADMIN"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              # Lists of tens of thousands of prefixes fit comfortably.
+              memory: 256Mi
+          # Exec probes: the agent's listener is 127.0.0.1:9180 in the node's
+          # network namespace, which the kubelet's HTTP probes (to the node
+          # IP) would not reach. NFSYNC_LISTEN below sets the address for
+          # both the agent (it overrides "listen" in agent.json) and
+          # `nfsync healthcheck`.
+          readinessProbe:
+            # Ready = a config (fresh or last-known-good) is enforced.
+            exec:
+              command: ["/usr/bin/nfsync", "healthcheck"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            # Alive = the agent answers at all; an agent waiting in baseline
+            # for an unreachable source is not restarted (it would not help).
+            exec:
+              command: ["/usr/bin/nfsync", "healthcheck", "--live"]
+            initialDelaySeconds: 10
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
+          env:
+            - name: NFSYNC_LISTEN
+              value: "127.0.0.1:9180"
+          volumeMounts:
+            - name: config
+              mountPath: /etc/nfsync
+              readOnly: true
+            - name: state
+              mountPath: /var/lib/nfsync
+      volumes:
+        - name: config
+          configMap:
+            name: nfsync-agent
+            defaultMode: 0400
+        # Last-known-good bundle and list cache on the node: a restarted or
+        # updated pod enforces the last config at once, without the
+        # drop-all baseline and without the source.
+        - name: state
+          hostPath:
+            path: /var/lib/nfsync
+            type: DirectoryOrCreate

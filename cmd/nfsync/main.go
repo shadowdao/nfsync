@@ -44,6 +44,8 @@ Agent:
   nfsync run [--once] [--config /etc/nfsync/agent.json]   daemon (or one reconcile)
   nfsync apply-baseline [--config ...]                    last-known-good, else baseline + safe list
   nfsync status [--listen 127.0.0.1:9180]                 query the local agent
+  nfsync healthcheck [--live] [--listen 127.0.0.1:9180]   exit 0 iff /healthz is 200 (--live: agent answers)
+  nfsync delete-table [--table-name nfsync]               remove the agent's table (uninstall; stop the agent first)
 
 Authoring:
   nfsync validate [--strict] <config.json>                offline manifest validation
@@ -74,6 +76,10 @@ func main() {
 		err = cmdApplyBaseline(args)
 	case "status":
 		err = cmdStatus(args)
+	case "healthcheck":
+		err = cmdHealthcheck(args)
+	case "delete-table":
+		err = cmdDeleteTable(args)
 	case "validate":
 		err = cmdValidate(args)
 	case "render":
@@ -491,10 +497,44 @@ func selfHealthCheck(listen string) func(context.Context) error {
 		defer resp.Body.Close()
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		if resp.StatusCode != http.StatusOK {
-			return fmt.Errorf("GET %s: %s", url, resp.Status)
+			return &statusError{url: url, status: resp.Status}
 		}
 		return nil
 	}
+}
+
+// statusError is a /healthz answer other than 200.
+type statusError struct{ url, status string }
+
+func (e *statusError) Error() string { return "GET " + e.url + ": " + e.status }
+
+// cmdHealthcheck is for container probes (the image has no curl or shell):
+// it exits 0 iff the local agent's /healthz answers 200, i.e. a config
+// (fresh or last-known-good) is enforced. With --live any HTTP answer counts
+// (the agent is up and serving, even while still in baseline), for a
+// liveness probe that must not restart an agent waiting for its source.
+func cmdHealthcheck(args []string) error {
+	fs := flag.NewFlagSet("healthcheck", flag.ExitOnError)
+	def := config.DefaultListen
+	if v := os.Getenv("NFSYNC_LISTEN"); v != "" {
+		def = v
+	}
+	listen := fs.String("listen", def, "agent listen address (default: $NFSYNC_LISTEN, else "+config.DefaultListen+")")
+	live := fs.Bool("live", false, "succeed on any HTTP answer, not only 200")
+	timeout := fs.Duration("timeout", 3*time.Second, "time limit")
+	fs.Parse(args)
+	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
+	defer cancel()
+	return healthcheck(ctx, *listen, *live)
+}
+
+func healthcheck(ctx context.Context, listen string, live bool) error {
+	err := selfHealthCheck(listen)(ctx)
+	var se *statusError
+	if live && errors.As(err, &se) {
+		return nil
+	}
+	return err
 }
 
 func cmdStatus(args []string) error {

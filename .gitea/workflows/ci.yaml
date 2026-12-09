@@ -76,8 +76,9 @@ jobs:
           name: nfsync-dist
           path: dist/
 
-  # Tagged releases (v*): both architectures' tests must pass. Publishes to
-  # Gitea, then to GitHub (code and tags arrive there via the push mirror).
+  # Tagged releases (v*): both architectures' tests must pass. Pushes the
+  # multi-arch container image, then publishes to Gitea, then to GitHub (code
+  # and tags arrive there via the push mirror).
   release:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [test, test-arm64]
@@ -85,6 +86,7 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: write
+      packages: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -102,4 +104,10 @@ jobs:
           GITEA_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPO: shadowdao/nfsync
           GH_RELEASE_TOKEN: ${{ secrets.GH_RELEASE_TOKEN }}
+          # Container image (scripts/container.sh): Gitea registry with the
+          # org's CI account (the job token is the fallback), GHCR only when
+          # GHCR_TOKEN (classic PAT, write:packages) is set.
+          REGISTRY_USER: ${{ secrets.CI_USER }}
+          REGISTRY_TOKEN: ${{ secrets.CI_TOKEN }}
+          GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
         run: ./scripts/release.sh

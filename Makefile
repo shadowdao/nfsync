@@ -16,6 +16,12 @@ build-all:
 dist:
 	./scripts/dist.sh $(VERSION)
 
+# Container image for the host's architecture from the dist zips, loaded as
+# nfsync:<version> (scripts/container.sh; the release job pushes both arches).
+.PHONY: container
+container: dist
+	./scripts/container.sh load $(VERSION)
+
 vet:
 	$(GO) vet ./...
 

@@ -1,0 +1,10 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: nfsync
+  labels:
+    app.kubernetes.io/name: nfsync
+    # hostNetwork and CAP_NET_ADMIN are outside the "baseline" Pod Security
+    # Standard; keep everything else in this namespace minimal.
+    pod-security.kubernetes.io/enforce: privileged
+    pod-security.kubernetes.io/warn: privileged
