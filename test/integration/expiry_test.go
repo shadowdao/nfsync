@@ -80,6 +80,14 @@ func TestElementTimeoutExpiresInKernel(t *testing.T) {
 	t.Logf("element gone %v after the apply", time.Since(start).Round(10*time.Millisecond))
 	expectReach(t, tp, clientB, serverV4, policyPort, true)
 
+	// The kernel can drop the element a few ms (one jiffy) before its
+	// wall-clock expiry; until that passes, the next pass still sees it as
+	// unexpired and is a no-op (harmless: the kernel already enforces the
+	// expiry). Wait for it, so the pass below drops it from the ruleset.
+	if d := time.Until(start.Add(3 * time.Second)); d > 0 {
+		time.Sleep(d + 50*time.Millisecond)
+	}
+
 	// The agent's next pass applies the same input: the expired element is
 	// dropped (not re-added), only the marker changes.
 	if err := a.Apply(ctx, rs); err != nil {
