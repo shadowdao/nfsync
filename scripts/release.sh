@@ -57,6 +57,14 @@ fpr=$(gpg --batch --with-colons --list-keys | awk -F: '/^fpr/{print $10; exit}')
 container_notes=$GNUPGHOME/container-notes.md
 ./scripts/container.sh push "$version" "$container_notes"
 
+# This version's CHANGELOG.md section ("## [x.y.z] - date" up to the next
+# "## [" heading) goes into the notes.
+changes=$(python3 -c 'import sys,re
+t=open("CHANGELOG.md").read()
+m=re.search(r"^## \[" + re.escape(sys.argv[1]) + r"\][^\n]*\n(.*?)(?=^## \[|^\[[^\]]+\]: |\Z)", t, re.S | re.M)
+print(m.group(1).strip() if m else "")' "$version")
+[ -n "$changes" ] || echo "::warning::no CHANGELOG.md section for $version"
+
 notes=$(cat <<NOTES
 nfsync ${version}: static binaries for Linux amd64 and arm64.
 
@@ -73,6 +81,10 @@ $(cat "$sums")
 \`\`\`
 
 $(cat "$container_notes")
+${changes:+
+## Changes
+
+$changes}
 NOTES
 )
 assets=(dist/*.zip "$sums" "$sums.sig")

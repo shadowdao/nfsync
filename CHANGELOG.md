@@ -6,7 +6,7 @@ All notable changes to nfsync are recorded here. The format follows
 manifest format, agent settings or command-line interface; such changes are listed under
 **Changed** with migration notes.
 
-## [Unreleased]
+## [0.1.1] - 2026-12-09
 
 ### Fixed
 
@@ -17,6 +17,12 @@ manifest format, agent settings or command-line interface; such changes are list
 - Proxy mode docs: stop a distribution-started HAProxy (Debian/Ubuntu) before nfsync takes over.
 - Container image: the index carries `org.opencontainers.image.source`, so GHCR links the package
   to the repository.
+- Integration test `TestElementTimeoutExpiresInKernel` no longer flakes when the kernel expires an
+  element one tick before its wall-clock time (seen on arm64).
+
+### Changed
+
+- Release notes include this changelog's section for the version.
 
 ## [0.1.0] - 2026-12-09
 
@@ -92,4 +98,5 @@ Tested on Ubuntu 22.04/24.04, Debian 12/13, Amazon Linux 2023, AlmaLinux and Roc
 on amd64 and arm64 (kernels 4.18, 5.14, 6.1, 6.8, 6.12, 6.18, 7.0). See the README for per-kernel
 differences.
 
+[0.1.1]: https://github.com/shadowdao/nfsync/releases/tag/v0.1.1
 [0.1.0]: https://github.com/shadowdao/nfsync/releases/tag/v0.1.0
