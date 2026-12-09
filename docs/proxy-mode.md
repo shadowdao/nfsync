@@ -69,22 +69,38 @@ or safe-list rule on that port.
 1. Install HAProxy **2.4 or newer** (the rendered config uses `default-path config`). Debian 12+,
    Ubuntu 22.04+, AlmaLinux/Rocky 9 and Amazon Linux 2023 ship a recent enough version.
 2. Point HAProxy at the file nfsync maintains, `<config_dir>/current/haproxy.cfg`
-   (`/etc/haproxy/nfsync/current/haproxy.cfg` by default). With the distribution's systemd unit, a
-   drop-in is enough:
+   (`/etc/haproxy/nfsync/current/haproxy.cfg` by default). With the distribution's systemd unit, the
+   shipped drop-in is enough:
 
-   ```ini
-   # /etc/systemd/system/haproxy.service.d/nfsync.conf
-   [Service]
-   Environment=CONFIG=/etc/haproxy/nfsync/current/haproxy.cfg
+   ```sh
+   install -D -m 0644 packaging/systemd/haproxy.service.d/nfsync.conf \
+       /etc/systemd/system/haproxy.service.d/nfsync.conf
    ```
 
-   (The Debian/Ubuntu and RHEL-family units read `CONFIG`; with other units, override
-   `ExecStart`.)
+   It sets `CONFIG=/etc/haproxy/nfsync/current/haproxy.cfg`, which the Debian/Ubuntu,
+   RHEL-family and Amazon Linux 2023 units read; with other units, override `ExecStart`. The
+   Amazon Linux 2023 unit also loads `/etc/haproxy/conf.d` (`-f $CFGDIR`): keep that directory
+   empty, or files there are merged into nfsync's config.
    Enable HAProxy; until nfsync has written a config it fails to start, which is fine: the reload
    command (`systemctl reload-or-restart haproxy`) starts it on the first apply.
 3. Configure the agent with `mode: "proxy"` (below), the load balancer health-check safe-list entry,
-   and run `nfsync-baseline.service` + `nfsync.service` as in filter mode. The agent needs write
-   access to `proxy.config_dir` and permission to run the reload command (root, or a sudo rule).
+   and run `nfsync-baseline.service` + `nfsync.service` as in filter mode, plus the proxy drop-in:
+
+   ```sh
+   install -D -m 0644 packaging/systemd/nfsync.service.d/proxy.conf \
+       /etc/systemd/system/nfsync.service.d/proxy.conf
+   systemctl daemon-reload
+   ```
+
+   `nfsync.service` is sandboxed for filter mode (`ProtectSystem=strict`); the drop-in creates
+   `/etc/haproxy/nfsync` and makes it writable. If you change `proxy.config_dir`, change the
+   drop-in's two paths too. Nothing else is needed for the default reload command: `systemctl`
+   from the sandboxed service (root, only `CAP_NET_ADMIN`) can reload HAProxy. Tested on Amazon
+   Linux 2023, Ubuntu 24.04, Debian 12 and Rocky Linux 9.
+4. **SELinux** (enforcing by default on the RHEL family): the `haproxy_t` policy only lets HAProxy
+   connect to a few known ports, so backends on other ports fail with "General socket error
+   (Permission denied)" in HAProxy's health checks. Allow it with
+   `setsebool -P haproxy_connect_any 1`.
 
 ### Local settings
 

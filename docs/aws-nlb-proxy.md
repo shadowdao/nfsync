@@ -491,14 +491,16 @@ Environment=CONFIG=/etc/haproxy/nfsync/current/haproxy.cfg
 LimitNOFILE=1048576
 EOF
 
-# The shipped nfsync.service is hardened for filter mode; proxy mode writes config_dir and
-# reloads HAProxy through systemd. See "Limitations".
+# Proxy mode writes config_dir and reloads HAProxy from the sandboxed nfsync.service: this is
+# the drop-in shipped as packaging/systemd/nfsync.service.d/proxy.conf.
 install -d /etc/systemd/system/nfsync.service.d
 cat > /etc/systemd/system/nfsync.service.d/proxy.conf <<'EOF'
 [Service]
-ReadWritePaths=/etc/haproxy/nfsync
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_ADMIN
+ExecStartPre=+/usr/bin/install -d -m 0755 /etc/haproxy/nfsync
+ReadWritePaths=-/etc/haproxy/nfsync
 EOF
+# SELinux enforcing (not the AL2023 default): let HAProxy reach backends on any port.
+if [ "$(getenforce 2>/dev/null)" = Enforcing ]; then setsebool -P haproxy_connect_any 1; fi
 
 # Connection tracking table for the proxied connections (see Sizing).
 echo nf_conntrack > /etc/modules-load.d/nfsync-proxy.conf
@@ -977,11 +979,6 @@ the metrics, and as stalled scale-outs or refreshes.
 
 What this setup needs that nfsync doesn't provide (as of M6):
 
-- **systemd unit for proxy mode.** The shipped `nfsync.service` is hardened for filter mode
-  (`ProtectSystem=strict`, only `CAP_NET_ADMIN`), which blocks writing `proxy.config_dir` and may
-  block `systemctl reload-or-restart haproxy`. The drop-in in the user data above is one way to
-  relax it; verify on your image that a config change reloads HAProxy (`proxy.last_reload_result` in
-  `/status`). The project does not ship a proxy-mode drop-in.
 - **No HAProxy tuning in the manifest or agent config:** no `maxconn`, `nbthread`, `hard-stop-after`,
   buffer sizes or stats socket. Use HAProxy command-line options and the unit's limits.
 - **No HAProxy logging** is rendered, so there are no connection logs from the proxy tier.

@@ -108,6 +108,9 @@ install -m 0644 packaging/systemd/*.service /etc/systemd/system/
 systemctl enable --now nfsync-baseline.service nfsync.service
 ```
 
+Proxy mode also needs the drop-ins in `packaging/systemd/*.service.d/`; see
+[docs/proxy-mode.md](docs/proxy-mode.md#setting-up-a-proxy-host).
+
 Build from source with Go 1.27+: `make build` (host) or `make dist` (release zips for both
 architectures plus `SHA256SUMS`, reproducible).
 
