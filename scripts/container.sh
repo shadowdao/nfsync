@@ -139,10 +139,12 @@ for m in json.load(sys.stdin)["manifests"]:
     p = m["platform"]
     print("  %s/%s %s" % (p["os"], p["architecture"], m["digest"]))')
 	{
-		echo "Container image (linux/amd64, linux/arm64), same digest in every registry:"
+		# Only the first (public) registry goes into the notes; any other
+		# registry holds the same digest.
+		echo "Container image (linux/amd64, linux/arm64):"
 		echo
 		echo '```'
-		for img in "${images[@]}"; do echo "$img:$version"; done
+		echo "${images[0]}:$version"
 		echo
 		echo "index $digest"
 		echo "$platforms"
