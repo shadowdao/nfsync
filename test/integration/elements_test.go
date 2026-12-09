@@ -17,13 +17,17 @@ import (
 	"testing"
 	"time"
 
+	nft "github.com/google/nftables"
+
 	"github.com/shadowdao/nfsync/internal/apply/nftables"
 	"github.com/shadowdao/nfsync/internal/ir"
 	"github.com/shadowdao/nfsync/internal/render"
 )
 
-// Element sync (spec decision D6): rulesets that differ from the kernel only
-// in set elements are applied as flush set + add element batches.
+// Element sync (spec decisions D6, D17): rulesets that differ from the
+// kernel only in set elements are applied as element batches: per changed
+// set a delta (delete + add the intervals that changed) or flush set + add
+// element.
 
 // nftRule is one rule of `nft -j list table inet nfsync`.
 type nftRule struct {
@@ -134,7 +138,8 @@ func TestElementSyncKeepsCounters(t *testing.T) {
 	rs2 := buildRuleset(safe, policySpec{name: "web", port: policyPort, deny: pfx("198.51.100.0/24", "203.0.113.0/24", "2001:db8:bad::/48")})
 	mustApply(t, a, rs2)
 	st := expectMode(t, a, nftables.ModeElements)
-	if !reflect.DeepEqual(st.ChangedSets, []string{"list_web_deny_v4"}) || st.ElementsWritten != 2 {
+	// A delta: one interval added (decision D17).
+	if !reflect.DeepEqual(st.ChangedSets, []string{"list_web_deny_v4"}) || st.ElementsWritten != 1 || st.RefilledSets != nil {
 		t.Fatalf("stats %+v", st)
 	}
 	t.Logf("element update: %+v", st)
@@ -212,13 +217,27 @@ func bigRuleset(deny []netip.Prefix) *ir.Ruleset {
 var prefixRE = regexp.MustCompile(`\b\d+\.\d+\.\d+\.\d+/\d+\b`)
 
 // (c) Atomicity for readers during element updates of a 50k-element set:
-// the set alternates between two lists without common elements, and every
-// read (Current, and nft list set) sees exactly one of them in full.
+// the set alternates between two lists, and every read (Current, and nft
+// list set) sees exactly one of them in full. Two cases: lists without
+// common elements (every element replaced: flush and refill), and lists
+// that differ in one prefix (a delta of two intervals, decision D17), which
+// also shows how much faster a small change is while readers keep dumping
+// the set.
 func TestElementSyncAtomicForReaders(t *testing.T) {
+	const n = 50000
+	even := largeV4(n, false)
+	oneChanged := append([]netip.Prefix{largeV4(1, true)[0]}, even[1:]...)
+	t.Run("every element replaced", func(t *testing.T) { atomicForReaders(t, even, largeV4(n, true), n, true) })
+	t.Run("one prefix replaced", func(t *testing.T) { atomicForReaders(t, even, oneChanged, 2, false) })
+}
+
+// atomicForReaders alternates the big set between l1 and l2 while two
+// readers dump it; each update must write `written` intervals, by refill or
+// by delta.
+func atomicForReaders(t *testing.T, l1, l2 []netip.Prefix, written int, refill bool) {
 	ns := nsOnly(t)
 	ctx := context.Background()
-	const n = 50000
-	l1, l2 := largeV4(n, false), largeV4(n, true)
+	n := len(l1)
 	rs1, rs2 := bigRuleset(l1), bigRuleset(l2)
 	// Replacing every element takes the element path by default (the
 	// "most elements changed" fallback is off).
@@ -317,8 +336,8 @@ func TestElementSyncAtomicForReaders(t *testing.T) {
 			t.Fatal(err)
 		}
 		st := expectMode(t, a, nftables.ModeElements)
-		if st.SetsChanged != 1 || st.ElementsWritten != n {
-			t.Fatalf("stats %+v", st)
+		if st.SetsChanged != 1 || st.ElementsWritten != written || (len(st.RefilledSets) == 1) != refill {
+			t.Fatalf("stats %+v, want %d intervals written, refill %v", st, written, refill)
 		}
 		total += st.Duration
 		read += st.ReadDuration
@@ -340,8 +359,8 @@ func TestElementSyncAtomicForReaders(t *testing.T) {
 	// With readers dumping the set continuously, the kernel's per-element
 	// inserts contend with the dumps for the set's lock, so these updates
 	// are much slower than without readers (see TestElementSyncTiming).
-	t.Logf("%d element updates replacing all %d elements of one set, with 2 concurrent readers: %v on average (%v of it reading the table)",
-		rounds, n, (total / time.Duration(rounds)).Round(time.Millisecond), (read / time.Duration(rounds)).Round(time.Millisecond))
+	t.Logf("%d element updates writing %d intervals of a %d-element set (refill %v), with 2 concurrent readers: %v on average (%v of it reading the table)",
+		rounds, written, n, refill, (total / time.Duration(rounds)).Round(100*time.Microsecond), (read / time.Duration(rounds)).Round(100*time.Microsecond))
 	// Current is what nfsync itself relies on (drift detection, element-path
 	// planning): it must never see a partial set. `nft list set` reads a large
 	// set over several netlink messages and, on some kernels, can print a mix
@@ -465,10 +484,25 @@ func TestStructureChangeTakesFullPath(t *testing.T) {
 	})
 }
 
+// cutOut returns the prefixes covering p without addr (p must contain it):
+// for each longer prefix length, the half not holding addr.
+func cutOut(p netip.Prefix, addr netip.Addr) []netip.Prefix {
+	var out []netip.Prefix
+	for bits := p.Bits() + 1; bits <= addr.BitLen(); bits++ {
+		b := netip.PrefixFrom(addr, bits).Masked().Addr().AsSlice()
+		b[(bits-1)/8] ^= 1 << (7 - (bits-1)%8) // the sibling half
+		a, _ := netip.AddrFromSlice(b)
+		out = append(out, netip.PrefixFrom(a, bits))
+	}
+	slices.SortFunc(out, func(a, b netip.Prefix) int { return a.Addr().Compare(b.Addr()) })
+	return out
+}
+
 // (e) Timing: element-only update vs full replace with 50k IPv4 + 10k IPv6
 // prefixes, and how the path is chosen: planned from memory (marker read
-// only) or from the kernel (table read back), and the fallback to a full
-// replace when the sets to rewrite hold most of the elements.
+// only) or from the kernel (table read back), delta vs flush and refill
+// per set (decision D17), and the fallback to a full replace when the sets
+// to rewrite hold most of the elements.
 func TestElementSyncTiming(t *testing.T) {
 	ns := nsOnly(t)
 	ctx := context.Background()
@@ -486,21 +520,46 @@ func TestElementSyncTiming(t *testing.T) {
 		mode    string
 		planned string
 		reason  string
+		refill  bool // the changed set is flushed and refilled, not delta-updated
 	}
 	const mem, kern = nftables.PlannedMemory, nftables.PlannedKernel
+	// A /16 in the list, then one address cut out of its middle: one
+	// interval deleted, 16 added.
+	merged := netip.MustParsePrefix("30.0.0.0/16")
+	withMerged := append(slices.Clone(v4), merged)
+	cut := append(slices.Clone(v4), cutOut(merged, netip.MustParseAddr("30.0.128.5"))...)
+	// k prefixes of the even list replaced by their odd neighbours.
+	replaced := func(k int) []netip.Prefix { return append(slices.Clone(v4b[:k]), v4[k:]...) }
 	steps := []step{
-		{"initial load", a, bigRuleset(join(v4, v6)), nftables.ModeFull, kern, "table does not exist"},
-		{"one v4 prefix removed (default)", a, bigRuleset(join(v4[1:], v6)), nftables.ModeElements, mem, ""},
-		{"one v4 prefix removed (fallback off)", e100, bigRuleset(join(v4[2:], v6)), nftables.ModeElements, kern, ""},
-		{"one v4 prefix removed (fallback off)", e100, bigRuleset(join(v4[3:], v6)), nftables.ModeElements, mem, ""},
-		{"one v4 and one v6 prefix removed (fallback off)", e100, bigRuleset(join(v4[4:], v6[1:])), nftables.ModeElements, mem, ""},
-		{"one v6 prefix removed (default)", a, bigRuleset(join(v4[4:], v6[2:])), nftables.ModeElements, kern, ""},
-		{"one v6 prefix removed (default)", a, bigRuleset(join(v4[4:], v6[3:])), nftables.ModeElements, mem, ""},
-		{"every prefix replaced (default)", a, bigRuleset(join(v4b, v6b)), nftables.ModeElements, mem, ""},
-		{"every prefix replaced (fallback off)", e100, bigRuleset(join(v4, v6)), nftables.ModeElements, kern, ""},
-		{"unchanged", e100, bigRuleset(join(v4, v6)), nftables.ModeNoop, mem, ""},
-		{"full replace: one v4 prefix removed", full, bigRuleset(join(v4[1:], v6)), nftables.ModeFull, "", ""},
-		{"full replace: one v4 and one v6 prefix removed", full, bigRuleset(join(v4[1:], v6[1:])), nftables.ModeFull, "", ""},
+		{"initial load", a, bigRuleset(join(v4, v6)), nftables.ModeFull, kern, "table does not exist", false},
+		{"one v4 prefix removed (default)", a, bigRuleset(join(v4[1:], v6)), nftables.ModeElements, mem, "", false},
+		{"one v4 prefix removed (fallback off)", e100, bigRuleset(join(v4[2:], v6)), nftables.ModeElements, kern, "", false},
+		{"one v4 prefix removed (fallback off)", e100, bigRuleset(join(v4[3:], v6)), nftables.ModeElements, mem, "", false},
+		{"one v4 and one v6 prefix removed (fallback off)", e100, bigRuleset(join(v4[4:], v6[1:])), nftables.ModeElements, mem, "", false},
+		{"one v6 prefix removed (default)", a, bigRuleset(join(v4[4:], v6[2:])), nftables.ModeElements, kern, "", false},
+		{"one v6 prefix removed (default)", a, bigRuleset(join(v4[4:], v6[3:])), nftables.ModeElements, mem, "", false},
+		{"every prefix replaced (default)", a, bigRuleset(join(v4b, v6b)), nftables.ModeElements, mem, "", true},
+		{"every prefix replaced (fallback off)", e100, bigRuleset(join(v4, v6)), nftables.ModeElements, kern, "", true},
+		{"unchanged", e100, bigRuleset(join(v4, v6)), nftables.ModeNoop, mem, "", false},
+		{"one v4 prefix removed", e100, bigRuleset(join(v4[1:], v6)), nftables.ModeElements, mem, "", false},
+		{"one v4 prefix added", e100, bigRuleset(join(v4, v6)), nftables.ModeElements, mem, "", false},
+		{"one v4 prefix replaced", e100, bigRuleset(join(replaced(1), v6)), nftables.ModeElements, mem, "", false},
+		{"one v4 /16 added", e100, bigRuleset(join(withMerged, v6)), nftables.ModeElements, mem, "", false},
+		{"one /32 cut out of the /16", e100, bigRuleset(join(cut, v6)), nftables.ModeElements, mem, "", false},
+		{"the /16 restored", e100, bigRuleset(join(withMerged, v6)), nftables.ModeElements, mem, "", false},
+		{"one v4 prefix removed (kernel plan)", a, bigRuleset(join(v4[1:], v6)), nftables.ModeElements, kern, "", false},
+		{"500 v4 prefixes replaced", e100, bigRuleset(join(replaced(500), v6)), nftables.ModeElements, kern, "", false},
+		{"back to the even list", e100, bigRuleset(join(v4, v6)), nftables.ModeElements, mem, "", false},
+		{"5000 v4 prefixes replaced", e100, bigRuleset(join(replaced(5000), v6)), nftables.ModeElements, mem, "", false},
+		{"back to the even list", e100, bigRuleset(join(v4, v6)), nftables.ModeElements, mem, "", false},
+		{"20000 v4 prefixes replaced", e100, bigRuleset(join(replaced(20000), v6)), nftables.ModeElements, mem, "", false},
+		{"back to the even list", e100, bigRuleset(join(v4, v6)), nftables.ModeElements, mem, "", false},
+		{"25000 v4 prefixes replaced (delta limit)", e100, bigRuleset(join(replaced(25000), v6)), nftables.ModeElements, mem, "", false},
+		{"back to the even list", e100, bigRuleset(join(v4, v6)), nftables.ModeElements, mem, "", false},
+		{"25001 v4 prefixes replaced (refill)", e100, bigRuleset(join(replaced(25001), v6)), nftables.ModeElements, mem, "", true},
+		{"back to the even list (refill)", e100, bigRuleset(join(v4, v6)), nftables.ModeElements, mem, "", true},
+		{"full replace: one v4 prefix removed", full, bigRuleset(join(v4[1:], v6)), nftables.ModeFull, "", "", false},
+		{"full replace: one v4 and one v6 prefix removed", full, bigRuleset(join(v4[1:], v6[1:])), nftables.ModeFull, "", "", false},
 	}
 	var lines []string
 	for _, s := range steps {
@@ -513,8 +572,12 @@ func TestElementSyncTiming(t *testing.T) {
 		if st.Planned != s.planned || !strings.HasPrefix(st.Reason, s.reason) {
 			t.Fatalf("%s: planned %q reason %q, want %q %q", s.name, st.Planned, st.Reason, s.planned, s.reason)
 		}
-		lines = append(lines, fmt.Sprintf("%-48s %-8s %-6s %8v (read %v) sets=%d prefixes=%d",
-			s.name, st.Mode, st.Planned, d.Round(100*time.Microsecond), st.ReadDuration.Round(100*time.Microsecond), st.SetsChanged, st.ElementsWritten))
+		if s.mode == nftables.ModeElements && (len(st.RefilledSets) > 0) != s.refill {
+			t.Fatalf("%s: refilled sets %v, want refill %v (stats %+v)", s.name, st.RefilledSets, s.refill, st)
+		}
+		lines = append(lines, fmt.Sprintf("%-48s %-8s %-6s %8v (read %v) sets=%d refilled=%d written=%d deleted=%d",
+			s.name, st.Mode, st.Planned, d.Round(100*time.Microsecond), st.ReadDuration.Round(100*time.Microsecond), st.SetsChanged,
+			len(st.RefilledSets), st.ElementsWritten, st.ElementsDeleted))
 		expectInEffect(t, a, s.rs)
 	}
 	t.Logf("apply timings, 50000 v4 + 10000 v6 prefixes:\n%s", strings.Join(lines, "\n"))
@@ -556,4 +619,223 @@ func TestElementSyncPlansFromMemory(t *testing.T) {
 		t.Fatalf("after re-marking: stats %+v", st)
 	}
 	expectInEffect(t, a, rs("203.0.113.0/24", "198.51.100.0/24"))
+}
+
+// kernelElems returns set's elements as the kernel holds them, as sorted
+// "<key hex>/<end>" strings (timeouts not included).
+func kernelElems(t *testing.T, ns *netns, set string) []string {
+	t.Helper()
+	c, err := nftables.DialNetlink(ns.fd, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.CloseLasting() }()
+	tbl := &nft.Table{Name: nftables.DefaultTable, Family: nft.TableFamilyINet}
+	sets, err := c.GetSets(tbl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range sets {
+		if s.Name != set {
+			continue
+		}
+		s.Table = tbl
+		es, err := c.GetSetElements(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := make([]string, len(es))
+		for i, e := range es {
+			out[i] = fmt.Sprintf("%x/%v", e.Key, e.IntervalEnd)
+		}
+		slices.Sort(out)
+		return out
+	}
+	t.Fatalf("no set %q", set)
+	return nil
+}
+
+// kernelTimeLeft returns the time the kernel reports as left for the
+// interval of set starting at addr.
+func kernelTimeLeft(t *testing.T, ns *netns, set string, addr netip.Addr) time.Duration {
+	t.Helper()
+	c, err := nftables.DialNetlink(ns.fd, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.CloseLasting() }()
+	tbl := &nft.Table{Name: nftables.DefaultTable, Family: nft.TableFamilyINet}
+	es, err := c.GetSetElements(&nft.Set{Table: tbl, Name: set, KeyType: nft.TypeIPAddr, Interval: true, HasTimeout: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range es {
+		if !e.IntervalEnd && slices.Equal(e.Key, addr.AsSlice()) {
+			return e.Expires
+		}
+	}
+	t.Fatalf("no element %v in %s", addr, set)
+	return 0
+}
+
+// encodedElems is what nfsync writes for ps (one interval per prefix, nft's
+// leading end element at the zero key), in kernelElems' form.
+func encodedElems(ps []netip.Prefix) []string {
+	var out []string
+	sorted := slices.Clone(ps)
+	slices.SortFunc(sorted, func(a, b netip.Prefix) int { return a.Addr().Compare(b.Addr()) })
+	if len(sorted) > 0 && !sorted[0].Addr().IsUnspecified() {
+		out = append(out, fmt.Sprintf("%x/true", make([]byte, sorted[0].Addr().BitLen()/8)))
+	}
+	for _, p := range sorted {
+		out = append(out, fmt.Sprintf("%x/false", p.Addr().AsSlice()))
+		// End element: first address after the prefix, unless it overflows.
+		b := p.Masked().Addr().AsSlice()
+		host := p.Addr().BitLen() - p.Bits()
+		for i := len(b) - 1; i >= 0 && host > 0; i-- {
+			n := min(host, 8)
+			b[i] |= byte(1<<n - 1)
+			host -= n
+		}
+		carry := true
+		for i := len(b) - 1; i >= 0 && carry; i-- {
+			b[i]++
+			carry = b[i] == 0
+		}
+		if !carry {
+			out = append(out, fmt.Sprintf("%x/true", b))
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// Deltas against the real kernel (decision D17): the interval around C =
+// 10.99.0.3 changes shape in every step (split, merged with neighbours,
+// adjacent intervals sharing a boundary key, the zero key and the top of
+// the key space, expiry changes of the same interval), in a set padded so
+// each step stays a delta. The kernel must accept every batch and end up
+// holding exactly what nfsync encodes for the desired prefixes, planned
+// from memory and from the kernel read-back.
+func TestElementDeltaKernelShapes(t *testing.T) {
+	ns := nsOnly(t)
+	ctx := context.Background()
+	pad4 := largeV4(50, false)
+	pad6 := largeV6(20, false)
+	exp1, exp2 := time.Now().Add(3*time.Hour).Truncate(time.Second), time.Now().Add(5*time.Hour).Truncate(time.Second)
+	type state struct {
+		v4, v6 []string
+		exp    map[string]time.Time // per-prefix expiry (v4 and v6)
+	}
+	states := []state{
+		{v4: []string{"10.99.0.3/32", "10.99.0.5/32"}, v6: []string{"fd00:99::3/128"}},
+		{v4: []string{"10.99.0.2/31", "10.99.0.4/32"}, v6: []string{"fd00:99::2/127"}},
+		{v4: []string{"10.99.0.3/32", "10.99.0.4/32"}, v6: []string{"fd00:99::3/128", "fd00:99::4/128"}},
+		{v4: []string{"10.99.0.0/30", "10.99.0.4/32"}, v6: []string{"fd00:99::/126"}},
+		{v4: []string{"10.99.0.3/32", "10.99.0.4/31"}},
+		{v4: []string{"10.99.0.0/29"}},
+		{v4: []string{"0.0.0.0/8", "10.99.0.3/32"}, v6: []string{"::/8"}},
+		{v4: []string{"0.0.0.1/32", "10.99.0.3/32"}, v6: []string{"::1/128"}},
+		{v4: []string{"10.99.0.3/32", "255.255.255.255/32"}, v6: []string{"ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128"}},
+		{v4: []string{"10.99.0.3/32", "255.255.255.254/31"}},
+		{v4: []string{"10.99.0.3/32", "128.0.0.0/1"}},
+		// Expiring elements (the sets get the timeout flag: one full
+		// replace into this run of states, and one out of it).
+		{v4: []string{"10.99.0.3/32", "10.99.0.4/32"}, exp: map[string]time.Time{"10.99.0.3/32": exp1}},
+		{v4: []string{"10.99.0.3/32", "10.99.0.4/32"}, exp: map[string]time.Time{"10.99.0.3/32": exp2}}, // same interval, new expiry
+		{v4: []string{"10.99.0.2/31", "10.99.0.4/32"}, exp: map[string]time.Time{"10.99.0.2/31": exp2, "10.99.0.4/32": exp1}},
+		{v4: []string{"10.99.0.3/32", "10.99.0.4/31"}, exp: map[string]time.Time{"10.99.0.3/32": exp1, "10.99.0.4/31": exp1}},
+	}
+	build := func(st state) *ir.Ruleset {
+		deny := slices.Concat(pfx(st.v4...), pfx(st.v6...), pad4, pad6)
+		rs := buildRuleset(pfx("192.0.2.0/24"), policySpec{name: "web", port: policyPort, deny: deny})
+		for i := range rs.Sets {
+			s := &rs.Sets[i]
+			for p, e := range st.exp {
+				if pp := netip.MustParsePrefix(p); slices.Contains(s.Elements, pp) {
+					if s.Expires == nil {
+						s.Expires = map[netip.Prefix]time.Time{}
+					}
+					s.Expires[pp] = e
+				}
+			}
+		}
+		return rs
+	}
+	for _, forget := range []bool{false, true} {
+		a := newApplier(t, nftables.Options{NetNSFd: ns.fd})
+		mustApply(t, a, build(states[len(states)-1]))
+		prevTimeout := true
+		for i, st := range states {
+			rs := build(st)
+			if forget {
+				a.ForgetState()
+			}
+			if err := a.Apply(ctx, rs); err != nil {
+				t.Fatalf("forget=%v state %d: %v", forget, i, err)
+			}
+			got := a.LastApplyStats()
+			timeout := st.exp != nil
+			if timeout == prevTimeout && (got.Mode != nftables.ModeElements || got.RefilledSets != nil) {
+				t.Fatalf("forget=%v state %d: stats %+v, want a delta", forget, i, got)
+			}
+			prevTimeout = timeout
+			expectInEffect(t, a, rs)
+			for _, s := range rs.Sets {
+				if g, w := kernelElems(t, ns, s.Name), encodedElems(s.Elements); !slices.Equal(g, w) {
+					t.Fatalf("forget=%v state %d: set %s holds\n%q\nwant\n%q", forget, i, s.Name, g, w)
+				}
+			}
+			if i == 12 {
+				// The same interval with a new expiry: deleted and re-added.
+				if got.ElementsDeleted != 1 || got.ElementsWritten != 2 {
+					t.Fatalf("forget=%v expiry change: stats %+v", forget, got)
+				}
+				left := kernelTimeLeft(t, ns, "list_web_deny_v4", netip.MustParseAddr("10.99.0.3"))
+				if d := time.Until(exp2) - left; d > 5*time.Second || d < -5*time.Second {
+					t.Fatalf("forget=%v: 10.99.0.3 expires in %v, want %v", forget, left, time.Until(exp2))
+				}
+			}
+		}
+	}
+}
+
+// A delta needs the kernel to hold what the plan expects: an element
+// removed by hand (marker untouched, so the plan comes from memory) makes
+// the kernel reject the delta (ENOENT), and the update is sent again as
+// flush + refill. Planned from the kernel, a range added by hand (not a
+// shape nfsync writes) is deleted exactly as the kernel holds it.
+func TestElementDeltaKernelMismatch(t *testing.T) {
+	ns := nsOnly(t)
+	a := newApplier(t, nftables.Options{NetNSFd: ns.fd})
+	pad := largeV4(50, false)
+	rs := func(extra ...string) *ir.Ruleset {
+		return buildRuleset(pfx("192.0.2.0/24"), policySpec{name: "web", port: policyPort, deny: append(pfx(extra...), pad...)})
+	}
+	mustApply(t, a, rs("10.0.0.1/32"))
+	nftCLI(t, ns, "delete", "element", "inet", "nfsync", "list_web_deny_v4", "{ 10.0.0.1 }")
+	mustApply(t, a, rs("10.0.0.3/32"))
+	st := expectMode(t, a, nftables.ModeElements)
+	if st.Planned != nftables.PlannedMemory || !reflect.DeepEqual(st.RefilledSets, []string{"list_web_deny_v4"}) ||
+		!strings.HasPrefix(st.Reason, "element delta rejected by the kernel") {
+		t.Fatalf("stats %+v", st)
+	}
+	t.Logf("reason: %s", st.Reason)
+	expectInEffect(t, a, rs("10.0.0.3/32"))
+
+	// A merged range by hand: the prefixes read back are unchanged
+	// (10.0.0.0/31 + 10.0.0.2/32), the kernel holds one interval.
+	mustApply(t, a, rs())
+	nftCLI(t, ns, "add", "element", "inet", "nfsync", "list_web_deny_v4", "{ 10.0.0.0-10.0.0.2 }")
+	a.ForgetState()
+	mustApply(t, a, rs("10.0.0.0/31", "10.0.0.2/32", "10.0.0.8/32"))
+	st = expectMode(t, a, nftables.ModeElements)
+	if st.Planned != nftables.PlannedKernel || st.RefilledSets != nil || st.ElementsDeleted != 1 || st.ElementsWritten != 4 {
+		t.Fatalf("stats %+v", st)
+	}
+	want := rs("10.0.0.0/31", "10.0.0.2/32", "10.0.0.8/32")
+	expectInEffect(t, a, want)
+	if g, w := kernelElems(t, ns, "list_web_deny_v4"), encodedElems(want.Sets[slices.IndexFunc(want.Sets, func(s ir.Set) bool { return s.Name == "list_web_deny_v4" })].Elements); !slices.Equal(g, w) {
+		t.Fatalf("set holds\n%q\nwant\n%q", g, w)
+	}
 }

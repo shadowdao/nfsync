@@ -16,7 +16,10 @@ import (
 	"testing"
 	"time"
 
+	nft "github.com/google/nftables"
+
 	"github.com/shadowdao/nfsync/internal/apply/nftables"
+	"github.com/shadowdao/nfsync/internal/ir"
 )
 
 // TestDiagLeak is a diagnostic, not a regression test: it runs only when
@@ -107,32 +110,46 @@ func TestDiagLeak(t *testing.T) {
 		h, _ := strconv.Atoi(m[1])
 		return h
 	}
+	// For the delta shapes: nfsync's applier writing element deltas next
+	// to C (decision D17), C's covering interval changing shape.
+	da := tp.applier(t, nftables.Options{})
+	base := l1[3:] // without C, .5 and .98
+	deltaStates := []*ir.Ruleset{
+		dpRuleset(slices.Concat(pfx("10.99.0.3/32", "10.99.0.4/32", "10.99.0.98/32"), base)),
+		dpRuleset(slices.Concat(pfx("10.99.0.2/31", "10.99.0.4/31", "10.99.0.102/32"), base)),
+		dpRuleset(slices.Concat(pfx("10.99.0.3/32", "10.99.0.4/30", "10.99.0.98/32"), base)),
+		dpRuleset(slices.Concat(pfx("10.99.0.0/30", "10.99.0.5/32", "10.99.0.102/32"), base)),
+	}
+	var jconn nftables.Conn // shape J's netlink connection
 	shapes := []struct {
 		name string
 		step func(i int, el string) string
+		// apply, if set, replaces step: it makes the update itself and
+		// returns how long it took.
+		apply func(i int) time.Duration
 	}{
 		{"A elements only (flush set + add)", func(i int, el string) string {
 			return fmt.Sprintf("flush set %s list_dp_deny_v4\nadd element %s list_dp_deny_v4 { %s }\n", T, T, el)
-		}},
+		}, nil},
 		{"B rules re-added, same set, elements swapped", func(i int, el string) string {
 			return fmt.Sprintf("flush chain %s pol_dp\nflush set %s list_dp_deny_v4\nadd element %s list_dp_deny_v4 { %s }\n", T, T, T, el) + rules("list_dp_deny_v4")
-		}},
+		}, nil},
 		{"C rules re-added, same set, same elements", func(i int, el string) string {
 			return fmt.Sprintf("flush chain %s pol_dp\n", T) + rules("list_dp_deny_v4")
-		}},
+		}, nil},
 		{"D set deleted + re-created same name", func(i int, el string) string {
 			return fmt.Sprintf("flush chain %s pol_dp\ndelete set %s list_dp_deny_v4\n", T, T) + newSet("list_dp_deny_v4", el) + rules("list_dp_deny_v4")
-		}},
+		}, nil},
 		{"E new set under a new name, old deleted", func(i int, el string) string {
 			next := fmt.Sprintf("diag_%d", i%2)
 			s := newSet(next, el) + fmt.Sprintf("flush chain %s pol_dp\n", T) + rules(next) + fmt.Sprintf("delete set %s %s\n", T, prev)
 			prev = next
 			return s
-		}},
+		}, nil},
 		{"F new set under a new name, old kept", func(i int, el string) string {
 			next := fmt.Sprintf("diagk_%d", i)
 			return newSet(next, el) + fmt.Sprintf("flush chain %s pol_dp\n", T) + rules(next)
-		}},
+		}, nil},
 		{"G set created in its own tx, then rules switch + old deleted", func(i int, el string) string {
 			next := fmt.Sprintf("diagg_%d", i)
 			nftF(newSet(next, el)) // committed on its own first
@@ -142,14 +159,58 @@ func TestDiagLeak(t *testing.T) {
 			}
 			prev = next
 			return s
-		}},
+		}, nil},
 		{"H jump rule replaced, anonymous port set", func(i int, el string) string {
 			return fmt.Sprintf("replace rule %s inbound handle %d ct direction original udp dport { %d, %d } jump pol_dp comment \"diagjump\"\n",
 				T, jumpHandle(), dpPort, dpPort+1)
-		}},
+		}, nil},
 		{"I jump rule replaced, single port", func(i int, el string) string {
 			return fmt.Sprintf("replace rule %s inbound handle %d ct direction original udp dport %d jump pol_dp comment \"diagjump\"\n",
 				T, jumpHandle(), dpPort)
+		}, nil},
+		// (`nft -f` is no good for this shape: with a 50k-element interval
+		// set, nft takes seconds per update in userspace.)
+		{"J delta: delete+add a few intervals next to C (netlink)", nil, func(i int) time.Duration {
+			// Between {.3, .5} and {.2/31, .4/31}: C's interval and its
+			// neighbour change shape, sharing boundary keys.
+			iv := func(first, end byte) []nft.SetElement {
+				return []nft.SetElement{{Key: []byte{10, 99, 0, first}}, {Key: []byte{10, 99, 0, end}, IntervalEnd: true}}
+			}
+			a := slices.Concat(iv(3, 4), iv(5, 6))
+			b := slices.Concat(iv(2, 4), iv(4, 6))
+			if i%2 == 1 {
+				a, b = b, a
+			}
+			if jconn == nil {
+				c, err := nftables.DialNetlink(tp.server.fd, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				jconn = c
+				t.Cleanup(func() { _ = c.CloseLasting() })
+			}
+			c := jconn
+			set := &nft.Set{Table: &nft.Table{Name: "nfsync", Family: nft.TableFamilyINet}, Name: "list_dp_deny_v4", KeyType: nft.TypeIPAddr, Interval: true}
+			start := time.Now()
+			if err := c.SetDeleteElements(set, a); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.SetAddElements(set, b); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.Flush(); err != nil {
+				t.Fatalf("delta batch: %v", err)
+			}
+			return time.Since(start)
+		}},
+		{"K delta: nfsync element deltas next to C (netlink)", nil, func(i int) time.Duration {
+			if err := da.Apply(ctx, deltaStates[i%len(deltaStates)]); err != nil {
+				t.Fatalf("delta apply: %v", err)
+			}
+			if st := da.LastApplyStats(); st.Mode != nftables.ModeElements || st.RefilledSets != nil {
+				t.Fatalf("delta apply: stats %+v", st)
+			}
+			return da.LastApplyStats().Duration
 		}},
 	}
 	p := startProbers(t, tp, cEst, d, e)
@@ -159,9 +220,17 @@ func TestDiagLeak(t *testing.T) {
 		if sh.name[0] == 'G' {
 			prev = "" // G deletes only the sets it created
 		}
-		if strings.IndexByte("ABCDHI", sh.name[0]) >= 0 {
+		if strings.IndexByte("ABCDHIJK", sh.name[0]) >= 0 {
 			// D leaves list_dp_deny_v4 in place; E/F switch to diag_* sets.
 			reset()
+		}
+		if sh.name[0] == 'K' {
+			// reset() rewrote the table behind the applier's back, and
+			// the first update moves it to the delta states (refill).
+			da.ForgetState()
+			if err := da.Apply(ctx, deltaStates[len(deltaStates)-1]); err != nil {
+				t.Fatal(err)
+			}
 		}
 		time.Sleep(300 * time.Millisecond)
 		before := lis.snapshot()
@@ -171,6 +240,10 @@ func TestDiagLeak(t *testing.T) {
 			el := e2
 			if i%2 == 1 {
 				el = e1
+			}
+			if sh.apply != nil {
+				durs = append(durs, sh.apply(i))
+				continue
 			}
 			durs = append(durs, nftF(sh.step(i, el)))
 		}

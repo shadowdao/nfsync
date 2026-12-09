@@ -135,15 +135,16 @@ func TestElementSyncFallsBackWhenMostElementsChange(t *testing.T) {
 		reason string
 	}{
 		// list_bad_v4 holds 3000 of 5001 elements: rewriting it is 59.99%.
-		{name: "60% threshold 50", pct: 50, next: big(a2, b), mode: ModeFull, reason: "most elements changed (59%: the changed sets hold 3000 of 5001 elements; threshold 50%)"},
+		{name: "60% threshold 50", pct: 50, next: big(a2, b), mode: ModeFull, reason: "most elements changed (59%: the update writes 3000 of 5001 elements; threshold 50%)"},
 		{name: "60% threshold 70", pct: 70, next: big(a2, b), mode: ModeElements},
 		{name: "60% threshold 100", pct: 100, next: big(a2, b), mode: ModeElements},
 		// safe_ssh_v4 holds 2000 of 5001: 39.99%.
 		{name: "60% default (off)", next: big(a2, b), mode: ModeElements},
 		{name: "40% threshold 50", pct: 50, next: big(a1, manyV4([4]byte{12, 0, 0, 0}, 2000)), mode: ModeElements},
 		{name: "40% threshold 39", pct: 39, next: big(a1, manyV4([4]byte{12, 0, 0, 0}, 2000)), mode: ModeFull, reason: "most elements changed (39%"},
-		// One element changed in the big set: still the whole set (60%).
-		{name: "one element", pct: 50, next: big(append(slices.Clone(a1[1:]), netip.MustParsePrefix("100.66.0.1/32")), b), mode: ModeFull, reason: "most elements changed (59%"},
+		// One element changed in the big set: a delta of two intervals
+		// (decision D17), far below any threshold.
+		{name: "one element", pct: 1, next: big(append(slices.Clone(a1[1:]), netip.MustParsePrefix("100.66.0.1/32")), b), mode: ModeElements},
 		// At or below the floor: never.
 		{name: "small ruleset", pct: 50, next: func() *ir.Ruleset {
 			rs := sampleRuleset()
@@ -206,7 +207,7 @@ func TestCompileElementTimeouts(t *testing.T) {
 		t.Fatalf("set flags: %+v / %+v", sp.set, p.sets[0].set)
 	}
 	var got []string
-	for _, e := range sp.elems {
+	for _, e := range sp.elements() {
 		got = append(got, fmt.Sprintf("%v end=%v timeout=%v", netip.AddrFrom4([4]byte(e.Key)), e.IntervalEnd, e.Timeout))
 	}
 	want := []string{

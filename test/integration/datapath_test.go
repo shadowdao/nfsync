@@ -361,16 +361,52 @@ func TestDatapathNeverOpensDuringUpdates(t *testing.T) {
 			rs2Resized.Sets[i].Size *= 2
 		}
 	}
+	// Small deltas (decision D17): each update changes a few intervals
+	// right at C, and C's covering interval itself changes shape (its /32
+	// re-added with a new expiry, merged into a /31 or /30 with D's
+	// address, split again), next to neighbours whose intervals share
+	// boundary keys with it. C is denied in every state; D only in some
+	// (its address is the other half of C's /31).
+	expA, expB := time.Now().Add(2*time.Hour), time.Now().Add(3*time.Hour)
+	small := func(cover string, exp time.Time, others ...string) *ir.Ruleset {
+		rs := dpRuleset(slices.Concat(pfx(cover), pfx(others...), largeV4(n-3, false)))
+		for i := range rs.Sets {
+			if rs.Sets[i].Name == "list_dp_deny_v4" {
+				rs.Sets[i].Expires = map[netip.Prefix]time.Time{netip.MustParsePrefix(cover): exp}
+			}
+		}
+		return rs
+	}
+	smallSeq := []*ir.Ruleset{
+		small("10.99.0.3/32", expA, "10.99.0.4/32", "10.99.0.98/32"),
+		small("10.99.0.3/32", expB, "10.99.0.4/31", "10.99.0.102/32"),
+		small("10.99.0.2/31", expB, "10.99.0.4/32", "10.99.0.98/32"),
+		small("10.99.0.3/32", expA, "10.99.0.4/30", "10.99.0.102/32"),
+		small("10.99.0.0/30", expA, "10.99.0.4/31", "10.99.0.98/32"),
+	}
+	elemCheck := func(st nftables.ApplyStats) bool {
+		return st.Mode == nftables.ModeElements && st.ElementsWritten >= n && st.Transactions == 1
+	}
+	fullCheck := func(txs int) func(st nftables.ApplyStats) bool {
+		return func(st nftables.ApplyStats) bool {
+			return st.Mode == nftables.ModeFull && st.ElementsWritten >= n && st.Transactions == txs
+		}
+	}
 	for _, tc := range []struct {
-		name  string
-		a     *nftables.Applier
-		mode  string
-		other *ir.Ruleset // alternates with rs1
-		txs   int         // kernel transactions per update, 0: don't check
+		name     string
+		a        *nftables.Applier
+		initMode string        // mode of the apply that first denies C
+		seq      []*ir.Ruleset // update i applies seq[i%len]; the last one first denies C
+		check    func(nftables.ApplyStats) bool
+		want     string // what check wants, for the error message
+		max      int    // most updates
 	}{
-		{"element updates", elem, nftables.ModeElements, rs2, 1},
-		{"full replaces", full, nftables.ModeFull, rs2, 1},
-		{"full replaces rebuilding the set", full, nftables.ModeFull, rs2Resized, 4},
+		{"element updates", elem, nftables.ModeElements, []*ir.Ruleset{rs2, rs1}, elemCheck, "elements, >= 50000 written, 1 transaction", maxUpdates},
+		{"full replaces", full, nftables.ModeFull, []*ir.Ruleset{rs2, rs1}, fullCheck(1), "full, 1 transaction", maxUpdates},
+		{"full replaces rebuilding the set", full, nftables.ModeFull, []*ir.Ruleset{rs2Resized, rs1}, fullCheck(4), "full, 4 transactions", maxUpdates},
+		{"small deltas", tp.applier(t, nftables.Options{}), nftables.ModeFull, smallSeq, func(st nftables.ApplyStats) bool {
+			return st.Mode == nftables.ModeElements && st.RefilledSets == nil && st.ElementsWritten <= 6 && st.Transactions == 1
+		}, "elements by delta, <= 6 intervals written, 1 transaction", 10 * maxUpdates},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// C not denied yet: establish the flows (echoed by the listener).
@@ -402,12 +438,12 @@ func TestDatapathNeverOpensDuringUpdates(t *testing.T) {
 				}
 			}
 
-			// Deny C, then probe while alternating list 1 and list 2.
-			if err := tc.a.Apply(ctx, rs1); err != nil {
+			// Deny C, then probe while cycling through the lists.
+			if err := tc.a.Apply(ctx, tc.seq[len(tc.seq)-1]); err != nil {
 				t.Fatal(err)
 			}
-			if st := tc.a.LastApplyStats(); st.Mode != tc.mode {
-				t.Fatalf("initial deny: mode %q (%s), want %q", st.Mode, st.Reason, tc.mode)
+			if st := tc.a.LastApplyStats(); st.Mode != tc.initMode {
+				t.Fatalf("initial deny: mode %q (%s), want %q", st.Mode, st.Reason, tc.initMode)
 			}
 			lis.phase.Store(0)
 			before := lis.snapshot()
@@ -417,11 +453,8 @@ func TestDatapathNeverOpensDuringUpdates(t *testing.T) {
 			var durs, reads []time.Duration
 			overlapD, overlapE := 0, 0
 			start := time.Now()
-			for i := 0; i < maxUpdates && (i < minUpdates || time.Since(start) < budget); i++ {
-				rs := tc.other
-				if i%2 == 1 {
-					rs = rs1
-				}
+			for i := 0; i < tc.max && (i < minUpdates || time.Since(start) < budget); i++ {
+				rs := tc.seq[i%len(tc.seq)]
 				pre := lis.snapshot()
 				lis.phase.Store(int64(i)*2 + 1)
 				err := tc.a.Apply(ctx, rs)
@@ -432,9 +465,9 @@ func TestDatapathNeverOpensDuringUpdates(t *testing.T) {
 					t.Fatalf("update %d: %v", i, err)
 				}
 				st := tc.a.LastApplyStats()
-				if st.Mode != tc.mode || st.ElementsWritten < n || (tc.txs > 0 && st.Transactions != tc.txs) {
+				if !tc.check(st) {
 					p.close(t)
-					t.Fatalf("update %d: stats %+v, want mode %q writing >= %d elements in %d transactions", i, st, tc.mode, n, tc.txs)
+					t.Fatalf("update %d: stats %+v, want %s", i, st, tc.want)
 				}
 				durs = append(durs, st.Duration)
 				reads = append(reads, st.ReadDuration)
@@ -465,11 +498,11 @@ func TestDatapathNeverOpensDuringUpdates(t *testing.T) {
 				sum += durs[i]
 				rsum += reads[i]
 			}
-			ms := func(d time.Duration) time.Duration { return d.Round(time.Millisecond) }
-			t.Logf("%d updates (%s, alternating two %d-element lists) in %v; apply min/median/max %v/%v/%v, mean %v (mean read %v)\n"+
+			ms := func(d time.Duration) time.Duration { return d.Round(100 * time.Microsecond) }
+			t.Logf("%d updates (%s, cycling through %d lists of %d elements) in %v; apply min/median/max %v/%v/%v, mean %v (mean read %v)\n"+
 				"%s\n  D arrivals during %d/%d Apply calls, E during %d/%d\n"+
 				"  C packets seen by the probe chain (before nfsync's hook): ct established %d, ct new %d; other/garbled datagrams at listener: %d",
-				updates, tc.mode, n, ms(elapsed), ms(durs[0]), ms(durs[len(durs)/2]), ms(durs[len(durs)-1]), ms(sum/time.Duration(updates)),
+				updates, tc.name, len(tc.seq), n, ms(elapsed), ms(durs[0]), ms(durs[len(durs)/2]), ms(durs[len(durs)-1]), ms(sum/time.Duration(updates)),
 				ms(rsum/time.Duration(updates)), strings.Join(lines, "\n"), overlapD, updates, overlapE, updates,
 				ctAfter["established"]-ctBefore["established"], ctAfter["new"]-ctBefore["new"], lis.wrong.Load())
 

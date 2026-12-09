@@ -180,7 +180,8 @@ func (a *Applier) replaceRound(c Conn, p *program, inv inventory, rewrite bool, 
 	}
 	if len(created) > 0 {
 		c.AddTable(p.table)
-		for _, sp := range p.sets {
+		for i := range p.sets {
+			sp := &p.sets[i]
 			if !created[sp.set.Name] {
 				continue
 			}
@@ -224,7 +225,8 @@ func (a *Applier) replaceRound(c Conn, p *program, inv inventory, rewrite bool, 
 		c.DelChain(&nft.Chain{Name: ch.Name, Table: p.table})
 	}
 	if rewrite {
-		for _, sp := range p.sets {
+		for i := range p.sets {
+			sp := &p.sets[i]
 			if created[sp.set.Name] {
 				continue
 			}
@@ -244,9 +246,10 @@ func (a *Applier) replaceRound(c Conn, p *program, inv inventory, rewrite bool, 
 	return nil
 }
 
-func addElements(c Conn, sp setProgram, perMsg int) error {
-	for i := 0; i < len(sp.elems); i += perMsg {
-		if err := c.SetAddElements(sp.set, sp.elems[i:min(i+perMsg, len(sp.elems))]); err != nil {
+func addElements(c Conn, sp *setProgram, perMsg int) error {
+	elems := sp.elements()
+	for i := 0; i < len(elems); i += perMsg {
+		if err := c.SetAddElements(sp.set, elems[i:min(i+perMsg, len(elems))]); err != nil {
 			return fmt.Errorf("nftables: building batch: set %q: %w", sp.set.Name, err)
 		}
 	}

@@ -58,46 +58,91 @@ func checkInEffect(t *testing.T, a *Applier, rs *ir.Ruleset) {
 func TestElementSyncBatchShape(t *testing.T) {
 	k, a := appliedFake(t, Options{ElementsPerMessage: 2})
 	ctx := context.Background()
-	rs := sampleRuleset()
-	rs.Sets[2].Elements = pfx("198.51.100.0/24", "203.0.113.0/24", "203.0.114.1/32") // list_bad_v4
-	rs.Sets[3].Elements = pfx("2001:db8:bad::/48")                                   // list_bad_v6 (was empty)
-	if err := a.Apply(ctx, rs); err != nil {
-		t.Fatal(err)
+	apply := func(rs *ir.Ruleset, want []string) ApplyStats {
+		t.Helper()
+		k.calls = nil
+		if err := a.Apply(ctx, rs); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(k.calls, want) {
+			t.Fatalf("batch:\n got %q\nwant %q", k.calls, want)
+		}
+		checkInEffect(t, a, rs)
+		checkElementsExact(t, k, rs)
+		return a.LastApplyStats()
 	}
-	want := []string{
+	marker := []string{"flush chain nfsync nfsync_meta", "add rule nfsync nfsync_meta n=1", "flush"}
+
+	// Deltas: one interval added to list_bad_v4; list_bad_v6 gets its
+	// first prefix (plus nft's leading zero end element).
+	rs := sampleRuleset()
+	rs.Sets[2].Elements = pfx("0.0.0.0/8", "198.51.100.0/24", "203.0.113.0/24", "255.255.255.255/32")
+	rs.Sets[3].Elements = pfx("2001:db8:bad::/48")
+	st := apply(rs, append([]string{
+		"add elements nfsync list_bad_v4 n=2",
+		"add elements nfsync list_bad_v6 n=2", // zero end, start
+		"add elements nfsync list_bad_v6 n=1", // end
+	}, marker...))
+	if st.Mode != ModeElements || a.LastApplyMode() != ModeElements || st.Reason != "" ||
+		st.SetsChanged != 2 || !reflect.DeepEqual(st.ChangedSets, []string{"list_bad_v4", "list_bad_v6"}) ||
+		st.ElementsWritten != 2 || st.ElementsDeleted != 0 || st.RefilledSets != nil {
+		t.Fatalf("stats %+v", st)
+	}
+
+	// Deletions before additions: 0.0.0.0/8 goes (so the zero end element
+	// comes back), 203.0.113.0/24 shrinks to /25 (delete + add).
+	rs.Sets[2].Elements = pfx("198.51.100.0/24", "203.0.113.0/25", "255.255.255.255/32")
+	st = apply(rs, append([]string{
+		"delete elements nfsync list_bad_v4 n=2", // 0.0.0.0, end 1.0.0.0
+		"delete elements nfsync list_bad_v4 n=2", // 203.0.113.0, end 203.0.114.0
+		"add elements nfsync list_bad_v4 n=2",    // zero end, 203.0.113.0
+		"add elements nfsync list_bad_v4 n=1",    // end 203.0.113.128
+	}, marker...))
+	if st.ElementsWritten != 3 || st.ElementsDeleted != 2 || st.RefilledSets != nil {
+		t.Fatalf("stats %+v", st)
+	}
+
+	// More interval changes than the set will hold: flush and refill.
+	rs.Sets[2].Elements = pfx("192.0.2.0/24", "198.51.100.0/25")
+	st = apply(rs, append([]string{
 		"flush set nfsync list_bad_v4",
 		"add elements nfsync list_bad_v4 n=2",
 		"add elements nfsync list_bad_v4 n=2",
-		"add elements nfsync list_bad_v4 n=2",
-		"add elements nfsync list_bad_v4 n=1", // 7 interval elements, incl. nft's leading end marker
-		"flush set nfsync list_bad_v6",
-		"add elements nfsync list_bad_v6 n=2",
-		"add elements nfsync list_bad_v6 n=1",
-		"flush chain nfsync nfsync_meta",
-		"add rule nfsync nfsync_meta n=1",
-		"flush",
-	}
-	if !reflect.DeepEqual(k.calls, want) {
-		t.Fatalf("batch:\n got %q\nwant %q", k.calls, want)
-	}
-	st := a.LastApplyStats()
-	if st.Mode != ModeElements || a.LastApplyMode() != ModeElements || st.Reason != "" ||
-		st.SetsChanged != 2 || !reflect.DeepEqual(st.ChangedSets, []string{"list_bad_v4", "list_bad_v6"}) || st.ElementsWritten != 4 {
+		"add elements nfsync list_bad_v4 n=1", // 5 interval elements, incl. nft's leading end marker
+	}, marker...))
+	if st.ElementsWritten != 2 || st.ElementsDeleted != 0 || !reflect.DeepEqual(st.RefilledSets, []string{"list_bad_v4"}) {
 		t.Fatalf("stats %+v", st)
 	}
-	checkInEffect(t, a, rs)
 
 	// Emptying a set: flush only.
-	k.calls = nil
 	rs.Sets[3].Elements = nil
-	if err := a.Apply(ctx, rs); err != nil {
-		t.Fatal(err)
+	apply(rs, append([]string{"flush set nfsync list_bad_v6"}, marker...))
+}
+
+// checkElementsExact asserts that the fake kernel's named sets hold exactly
+// the elements compile writes for rs (keys and interval-end flags; element
+// order and timeouts are not compared).
+func checkElementsExact(t *testing.T, k *fakeKernel, rs *ir.Ruleset) {
+	t.Helper()
+	str := func(es []nft.SetElement) []string {
+		out := make([]string, len(es))
+		for i, e := range es {
+			out[i] = fmt.Sprintf("%x/%v", e.Key, e.IntervalEnd)
+		}
+		slices.Sort(out)
+		return out
 	}
-	want = []string{"flush set nfsync list_bad_v6", "flush chain nfsync nfsync_meta", "add rule nfsync nfsync_meta n=1", "flush"}
-	if !reflect.DeepEqual(k.calls, want) {
-		t.Fatalf("batch:\n got %q\nwant %q", k.calls, want)
+	ft := k.tables[rs.Table]
+	for _, s := range rs.Sets {
+		i := slices.IndexFunc(ft.sets, func(fs *fakeSet) bool { return fs.set.Name == s.Name && !fs.set.Anonymous })
+		if i < 0 {
+			t.Fatalf("set %q missing", s.Name)
+		}
+		got, want := str(ft.sets[i].elems), str(prefixesToElements(s.Elements, nil, time.Time{}))
+		if !slices.Equal(got, want) {
+			t.Fatalf("set %q holds\n%q\nwant\n%q", s.Name, got, want)
+		}
 	}
-	checkInEffect(t, a, rs)
 }
 
 func TestElementSyncNoopAndMarkerOnly(t *testing.T) {

@@ -2,6 +2,7 @@ package nftables
 
 import (
 	"fmt"
+	"net/netip"
 	"slices"
 	"time"
 
@@ -25,8 +26,63 @@ type program struct {
 }
 
 type setProgram struct {
-	set   *nft.Set
+	set *nft.Set
+	// elems are the set's elements. For named (address) sets they are
+	// encoded on first use, by elements(): the element path's deltas do
+	// not need them.
 	elems []nft.SetElement
+	// prefixes, expires and now are what a named set's elements are
+	// encoded from.
+	prefixes []netip.Prefix
+	expires  map[netip.Prefix]time.Time
+	now      time.Time
+}
+
+// elements returns sp's elements, encoding them on first use.
+func (sp *setProgram) elements() []nft.SetElement {
+	if sp.elems == nil && len(sp.prefixes) > 0 {
+		sp.elems = prefixesToElements(sp.prefixes, sp.expires, sp.now)
+	}
+	return sp.elems
+}
+
+// elementCount returns len(sp.elements()) without encoding them.
+func (sp *setProgram) elementCount() int {
+	if sp.elems != nil || len(sp.prefixes) == 0 {
+		return len(sp.elems)
+	}
+	n := 2 * len(sp.prefixes)
+	zeroStart := false
+	for _, p := range sp.prefixes {
+		if reachesTop(p) {
+			n-- // no end element
+		}
+		zeroStart = zeroStart || p.Masked().Addr().IsUnspecified()
+	}
+	if !zeroStart {
+		n++ // nft's leading end element at the zero key
+	}
+	return n
+}
+
+// reachesTop reports whether p's last address is the top of the key space
+// (all ones), i.e. its network bits are all set.
+func reachesTop(p netip.Prefix) bool {
+	a := p.Masked().Addr()
+	var b []byte
+	if a.Is4() {
+		b4 := a.As4()
+		b = b4[:]
+	} else {
+		b16 := a.As16()
+		b = b16[:]
+	}
+	for i := 0; i < p.Bits(); i++ {
+		if b[i/8]&(0x80>>(i%8)) == 0 {
+			return false
+		}
+	}
+	return true
 }
 
 type ruleProgram struct {
@@ -92,7 +148,9 @@ func compile(rs *ir.Ruleset, generation string, now time.Time) (*program, error)
 				Size:       s.Size,
 				Comment:    s.Comment,
 			},
-			elems: prefixesToElements(s.Elements, s.Expires, now),
+			prefixes: s.Elements,
+			expires:  s.Expires,
+			now:      now,
 		})
 	}
 

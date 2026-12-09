@@ -21,24 +21,25 @@
 // # Element-only updates
 //
 // When the kernel's table differs from the new ruleset only in set elements
-// (spec decision D6), Apply sends a smaller batch instead, again one
+// (spec decisions D6, D17), Apply sends a smaller batch instead, again one
 // transaction:
 //
-//	for each set whose elements changed:
+//	for each set whose elements changed, either its delta (D17):
+//	  delete element inet <t> <set> { intervals that disappear }   in chunks
+//	  add element inet <t> <set> { intervals that are new }        in chunks
+//	or, for large changes and whenever the delta is uncertain (D6):
 //	  flush set inet <t> <set>
 //	  add element inet <t> <set> { ... }   in chunks
 //	flush chain inet <t> nfsync_meta
 //	add rule inet <t> nfsync_meta return comment "nfsync-gen:<fingerprint>"
 //
 // Readers never see a set empty or half-filled, rule counters and handles
-// survive, and unchanged sets are not touched. How Apply decides is
-// documented at Apply and planElements: after a successful apply, the next
-// one is planned against the remembered ruleset when the kernel's marker
-// still matches it (no table read-back), and an update that would rewrite
-// most of the elements is done as a full replace instead
-// (Options.ElementSyncMaxChangePercent). LastApplyMode / LastApplyStats
-// report what happened, and Options.DisableElementSync forces full
-// replaces.
+// survive, and unchanged sets and unchanged intervals are not touched. How
+// Apply decides is documented at Apply, planElements and in delta.go: after
+// a successful apply, the next one is planned against the remembered
+// ruleset when the kernel's marker still matches it (no table read-back).
+// LastApplyMode / LastApplyStats report what happened, and
+// Options.DisableElementSync forces full replaces.
 //
 // # Expiring elements
 //
@@ -133,6 +134,7 @@ type Conn interface {
 	DelChain(*nft.Chain)
 	AddSet(*nft.Set, []nft.SetElement) error
 	SetAddElements(*nft.Set, []nft.SetElement) error
+	SetDeleteElements(*nft.Set, []nft.SetElement) error
 	FlushSet(*nft.Set)
 	AddChain(*nft.Chain) *nft.Chain
 	FlushChain(*nft.Chain)
@@ -189,8 +191,9 @@ type Options struct {
 	// at least this percentage of all set elements (prefixes) of the
 	// desired ruleset, Apply does a full replace instead (it resets rule
 	// counters; ApplyStats.Reason says "most elements changed (..%)").
-	// Every element of a changed set counts as written, because the
-	// element path flushes and refills changed sets whole (decision D6).
+	// What counts as written is ApplyStats.ElementsWritten of the planned
+	// element update: the delta's intervals for a set updated by delta,
+	// every prefix of a set that is flushed and refilled (delta.go).
 	// Rulesets with at most ElementSyncFallbackFloor elements are never
 	// switched. 0 means the default, 100: off. Since a full replace refills
 	// existing sets in place like the element path and also re-adds every
@@ -367,9 +370,10 @@ func (a *Applier) checkTable(rs *ir.Ruleset) error {
 //   - ModeNoop: the kernel's table already equals rs and carries its
 //     generation marker. Nothing is written.
 //   - ModeElements: the kernel's table differs from rs only in set elements
-//     (or only in the marker). One batch flushes and refills each set whose
-//     elements differ and rewrites the marker; nothing else is touched, so
-//     rule counters and handles survive.
+//     (or only in the marker). One batch writes each set whose elements
+//     differ, as a delta or by flush and refill (delta.go), and rewrites
+//     the marker; nothing else is touched, so rule counters and handles
+//     survive.
 //   - ModeFull: anything else, and whenever the comparison is uncertain
 //     (table missing, read error, unrecognized rule, a set with flags this
 //     package does not create, Options.DisableElementSync), or when the
@@ -418,8 +422,10 @@ func (a *Applier) Apply(ctx context.Context, rs *ir.Ruleset) error {
 		return err
 	}
 	st.Duration = time.Since(start)
-	a.stats, a.last = st, gen
+	prev := a.mem
 	a.mem = newMemState(in, gen)
+	a.mem.carryGarbage(prev, st, st.suspect, now)
+	a.stats, a.last = st, gen
 	return nil
 }
 
@@ -526,8 +532,9 @@ func (p *program) enqueueChainsAndRules(c Conn) error {
 // estimateBytes over-estimates the encoded batch size.
 func (p *program) estimateBytes() int {
 	n := 64 << 10
-	for _, s := range p.sets {
-		n += 256 + len(s.elems)*(int(s.set.KeyType.Bytes)+32)
+	for i := range p.sets {
+		s := &p.sets[i]
+		n += 256 + s.elementCount()*(int(s.set.KeyType.Bytes)+32)
 	}
 	for _, r := range p.rules {
 		n += 1024 + len(r.exprs)*128
@@ -848,6 +855,16 @@ type kernelInfo struct {
 	// computed as the time the read started plus the time the kernel
 	// reported as left (so approximate, see planElements).
 	expires map[string]map[netip.Prefix]time.Time
+	// kernelSets: per address set, its intervals exactly as the kernel
+	// holds them (read back from the kernel only; nil when planning from
+	// memory, where they are derived from the remembered prefixes).
+	kernelSets map[string]*kernelSet
+	// readAt is when the read started (kernelSet expiries are relative to
+	// it).
+	readAt time.Time
+	// noDelta: sets whose changes must be written by flush and refill, not
+	// as a delta, with the reason (see planDeltas).
+	noDelta map[string]string
 }
 
 // readState reads the owned table (see Current). With comments set it also
@@ -859,8 +876,8 @@ func (a *Applier) readState(c Conn, comments bool) (*ir.Ruleset, *kernelInfo, er
 		return nil, nil, err
 	}
 	rs := &ir.Ruleset{Table: t.Name}
-	info := &kernelInfo{}
 	readAt := a.opts.Now()
+	info := &kernelInfo{readAt: readAt}
 
 	sets, err := c.GetSets(t)
 	if err != nil {
@@ -894,11 +911,15 @@ func (a *Applier) readState(c Conn, comments bool) (*ir.Ruleset, *kernelInfo, er
 			info.timeoutSets[s.Name] = true
 		}
 		if is.Family != 0 && s.Interval {
-			ps, left, err := elementsToPrefixes(elems, int(s.KeyType.Bytes))
+			ps, left, ks, err := decodeAddrSet(elems, int(s.KeyType.Bytes))
 			if err != nil {
 				return nil, nil, fmt.Errorf("nftables: set %q: %w", s.Name, err)
 			}
 			is.Elements = ps
+			if info.kernelSets == nil {
+				info.kernelSets = map[string]*kernelSet{}
+			}
+			info.kernelSets[s.Name] = ks
 			if len(left) > 0 {
 				if info.expires == nil {
 					info.expires = map[string]map[netip.Prefix]time.Time{}

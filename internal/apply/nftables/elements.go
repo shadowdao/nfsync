@@ -21,7 +21,9 @@ const (
 	// ModeFull: the whole table was replaced (delete + add in one batch).
 	ModeFull = "full"
 	// ModeElements: only set elements and the generation marker were
-	// rewritten (flush set + add elements per changed set, in one batch).
+	// written, in one batch: per changed set either the delta (delete the
+	// intervals that disappear, add the new ones) or flush set + add
+	// elements (see delta.go).
 	ModeElements = "elements"
 	// ModeNoop: the kernel already held exactly the ruleset; nothing was
 	// written.
@@ -32,19 +34,32 @@ const (
 type ApplyStats struct {
 	// Mode is ModeFull, ModeElements or ModeNoop.
 	Mode string
-	// Reason says why a full replace was chosen ("" for the other modes),
-	// e.g. "table does not exist" or "structure differs: chain \"pol_web\"
-	// rule 2 differs". Useful in logs.
+	// Reason says why a full replace was chosen, e.g. "table does not
+	// exist" or "structure differs: chain \"pol_web\" rule 2 differs".
+	// For ModeElements it is "" unless the kernel rejected the delta batch
+	// and the changed sets were refilled instead (it then says so); ""
+	// for ModeNoop. Useful in logs.
 	Reason string
 	// SetsChanged is the number of named sets written: the sets whose
 	// elements differed (ModeElements), every set (ModeFull), 0 (ModeNoop).
 	SetsChanged int
 	// ChangedSets names those sets, in ruleset order.
 	ChangedSets []string
-	// ElementsWritten is the number of IR elements (prefixes) written to
-	// those sets. (Each prefix is one or two interval elements in the
-	// kernel.)
+	// ElementsWritten counts what was written to those sets, in intervals
+	// (each interval is one or two kernel elements; compile writes one
+	// interval per prefix): for a set updated by delta, the intervals
+	// added plus the intervals deleted (as the kernel held them, normally
+	// one per prefix; an interval whose bounds or expiry changed counts
+	// twice); for a set flushed and refilled (and for every set of a full
+	// replace), all its prefixes (the flush itself is not counted).
 	ElementsWritten int
+	// ElementsDeleted is the part of ElementsWritten that was deleted
+	// explicitly (ModeElements deltas only).
+	ElementsDeleted int
+	// RefilledSets names the changed sets that were flushed and refilled
+	// whole rather than updated by delta (ModeElements only; see
+	// delta.go for when that happens), in ruleset order.
+	RefilledSets []string
 	// Transactions is the number of kernel transactions the apply took: 1
 	// for the element path; 1-4 for a full replace (see replace.go).
 	Transactions int
@@ -59,6 +74,10 @@ type ApplyStats struct {
 	ReadDuration time.Duration
 	// Duration is the time Apply took in total, including ReadDuration.
 	Duration time.Duration
+
+	// suspect: sets whose kernel read-back showed timed-out elements not
+	// collected yet (for memState.carryGarbage).
+	suspect []string
 }
 
 // LastApplyMode returns the path the last successful Apply took: ModeFull,
@@ -76,6 +95,8 @@ func (a *Applier) LastApplyStats() ApplyStats {
 	defer a.mu.Unlock()
 	st := a.stats
 	st.ChangedSets = slices.Clone(st.ChangedSets)
+	st.RefilledSets = slices.Clone(st.RefilledSets)
+	st.suspect = nil
 	return st
 }
 
@@ -111,6 +132,10 @@ type elemPlan struct {
 	// changed are indexes (into rs.Sets / program.sets) of the sets whose
 	// elements differ.
 	changed []int
+	// deltas[k] says how set changed[k] is written.
+	deltas []setDelta
+	// suspect: see ApplyStats.suspect.
+	suspect []string
 	// rulesetGen is the kernel ruleset generation the plan was made for.
 	rulesetGen uint32
 	// source is PlannedMemory or PlannedKernel.
@@ -130,6 +155,9 @@ type memState struct {
 	// ruleset as applied: a set keeps the flag after its last expiring
 	// element expired.
 	timeoutSets map[string]bool
+	// garbage: per set, until when the kernel may still hold elements that
+	// expired without being flushed (see carryGarbage in delta.go).
+	garbage map[string]time.Time
 }
 
 func newMemState(rs *ir.Ruleset, gen string) *memState {
@@ -155,7 +183,7 @@ func newMemState(rs *ir.Ruleset, gen string) *memState {
 // removed them on its own), and the expiries are exact.
 func (m *memState) view(now time.Time) (*ir.Ruleset, *kernelInfo) {
 	cur := ir.Unexpired(m.rs, now)
-	info := &kernelInfo{metaChain: true, marker: m.gen, setComments: m.comments, timeoutSets: m.timeoutSets}
+	info := &kernelInfo{metaChain: true, marker: m.gen, setComments: m.comments, timeoutSets: m.timeoutSets, noDelta: m.noDelta(now)}
 	for _, s := range cur.Sets {
 		if s.HasTimeouts() {
 			if info.expires == nil {
@@ -190,10 +218,14 @@ func (m *memState) view(now time.Time) (*ir.Ruleset, *kernelInfo) {
 //     is for (decision D9: reconcile.CheckDrift reads Current and compares),
 //     which calls ForgetState and re-applies, so the next plan reads the
 //     kernel;
-//   - the element batch flushes and refills every set it changes (decision
-//     D6), so a changed set ends up exactly as desired whatever it held, and
-//     the ruleset generation is re-checked right before the batch is sent
-//     (sendElements), exactly as for a plan made from the kernel.
+//   - the element batch writes each changed set as a delta against the
+//     remembered contents (decision D17, delta.go): deleting an element the
+//     kernel does not hold makes the kernel reject the whole batch
+//     (ENOENT), which applyElements answers by flushing and refilling the
+//     changed sets (decision D6), so a changed set ends up exactly as
+//     desired whatever it held; and the ruleset generation is re-checked
+//     right before the batch is sent (sendElements), exactly as for a plan
+//     made from the kernel.
 //
 // Elements that expired since the remembered apply are dropped from it
 // before comparing (the kernel removed them by their per-element timeout).
@@ -235,8 +267,13 @@ func (m *memState) view(now time.Time) (*ir.Ruleset, *kernelInfo) {
 // back to a full replace.
 func (a *Applier) planElements(rs *ir.Ruleset, p *program, gen string, now time.Time) (*elemPlan, error) {
 	for i, s := range rs.Sets {
-		if s.Size > 0 && len(p.sets[i].elems) > int(s.Size) {
-			return &elemPlan{full: fmt.Sprintf("set %q: %d interval elements exceed its size %d", s.Name, len(p.sets[i].elems), s.Size)}, nil
+		// 2n+1 bounds the element count of n prefixes; count exactly only
+		// near the size.
+		if s.Size > 0 && 2*len(s.Elements)+1 <= int(s.Size) {
+			continue
+		}
+		if n := p.sets[i].elementCount(); s.Size > 0 && n > int(s.Size) {
+			return &elemPlan{full: fmt.Sprintf("set %q: %d interval elements exceed its size %d", s.Name, n, s.Size)}, nil
 		}
 	}
 	c, err := a.opts.Dial(0)
@@ -248,7 +285,7 @@ func (a *Applier) planElements(rs *ir.Ruleset, p *program, gen string, now time.
 		marker, rgen, err := snapshotGen(c, func() (string, error) { return a.readGeneration(c) })
 		if err == nil && marker == a.mem.gen {
 			cur, info := a.mem.view(now)
-			pl := a.planAgainst(cur, info, rs, gen, 0)
+			pl := a.planAgainst(cur, info, rs, gen, 0, now)
 			pl.rulesetGen, pl.source = rgen, PlannedMemory
 			return pl, nil
 		}
@@ -264,14 +301,15 @@ func (a *Applier) planElements(rs *ir.Ruleset, p *program, gen string, now time.
 	if err != nil {
 		return nil, err
 	}
-	pl := a.planAgainst(st.cur, st.info, rs, gen, expiryTolerance)
+	pl := a.planAgainst(st.cur, st.info, rs, gen, expiryTolerance, now)
 	pl.rulesetGen, pl.source = rgen, PlannedKernel
 	return pl, nil
 }
 
 // planAgainst compares rs with an observed table (see planElements).
-// tolerance is how far element expiries may differ and still be equal.
-func (a *Applier) planAgainst(cur *ir.Ruleset, info *kernelInfo, rs *ir.Ruleset, gen string, tolerance time.Duration) *elemPlan {
+// tolerance is how far element expiries may differ and still be equal; now
+// is the time compile made element timeouts relative to.
+func (a *Applier) planAgainst(cur *ir.Ruleset, info *kernelInfo, rs *ir.Ruleset, gen string, tolerance time.Duration, now time.Time) *elemPlan {
 	switch {
 	case cur == nil:
 		return &elemPlan{full: "table does not exist"}
@@ -301,25 +339,37 @@ func (a *Applier) planAgainst(cur *ir.Ruleset, info *kernelInfo, rs *ir.Ruleset,
 		index[s.Name] = i
 	}
 	pl := &elemPlan{}
+	byIdx := map[int]int{} // index into rs.Sets -> index into want.Sets / cur.Sets
 	for k := range want.Sets {
 		i := index[want.Sets[k].Name]
+		if ks := info.kernelSets[want.Sets[k].Name]; ks != nil && ks.garbage {
+			pl.suspect = append(pl.suspect, want.Sets[k].Name)
+		}
 		if !slices.Equal(cur.Sets[k].Elements, want.Sets[k].Elements) ||
 			!expiriesEqual(info.expires[rs.Sets[i].Name], rs.Sets[i].Expires, tolerance) {
 			pl.changed = append(pl.changed, i)
+			byIdx[i] = k
 		}
 	}
 	slices.Sort(pl.changed)
+	slices.Sort(pl.suspect)
+	for _, i := range pl.changed {
+		k := byIdx[i]
+		w := want.Sets[k]
+		w.Expires = rs.Sets[i].Expires
+		pl.deltas = append(pl.deltas, planSetDelta(cur.Sets[k], w, info, tolerance, now))
+	}
 	pl.noop = len(pl.changed) == 0 && info.marker == gen
 	if pct := a.opts.ElementSyncMaxChangePercent; pct < 100 && len(pl.changed) > 0 {
 		total, written := 0, 0
 		for _, s := range rs.Sets {
 			total += len(s.Elements)
 		}
-		for _, i := range pl.changed {
-			written += len(rs.Sets[i].Elements)
+		for k, i := range pl.changed {
+			written += pl.deltas[k].written(rs.Sets[i])
 		}
 		if total > ElementSyncFallbackFloor && written*100 >= pct*total {
-			pl.full = fmt.Sprintf("most elements changed (%d%%: the changed sets hold %d of %d elements; threshold %d%%)",
+			pl.full = fmt.Sprintf("most elements changed (%d%%: the update writes %d of %d elements; threshold %d%%)",
 				written*100/total, written, total, pct)
 		}
 	}
@@ -407,12 +457,23 @@ func (a *Applier) applyElements(ctx context.Context, rs *ir.Ruleset, p *program,
 		if pl.full != "" {
 			return st, false, pl.full, nil
 		}
+		st.suspect = pl.suspect
 		if pl.noop {
 			st.Mode = ModeNoop
 			return st, true, "", nil
 		}
 		err = a.sendElements(p, pl)
+		var ae *ApplyError
+		if errors.As(err, &ae) && pl.refillAll() {
+			// The kernel rejected a delta (e.g. an element to delete is
+			// not there: the table was edited behind the marker's back).
+			// Nothing was committed and the plan's generation still
+			// holds: send the same update as flush + refill.
+			st.Reason = "element delta rejected by the kernel (" + err.Error() + "); changed sets refilled"
+			err = a.sendElements(p, pl)
+		}
 		if errors.Is(err, errRaced) && attempt < elementRetries {
+			st.Reason = ""
 			continue
 		}
 		if err != nil {
@@ -420,12 +481,31 @@ func (a *Applier) applyElements(ctx context.Context, rs *ir.Ruleset, p *program,
 		}
 		st.Mode, st.Transactions = ModeElements, 1
 		st.SetsChanged = len(pl.changed)
-		for _, i := range pl.changed {
-			st.ChangedSets = append(st.ChangedSets, rs.Sets[i].Name)
-			st.ElementsWritten += len(rs.Sets[i].Elements)
+		for k, i := range pl.changed {
+			s, d := rs.Sets[i], pl.deltas[k]
+			st.ChangedSets = append(st.ChangedSets, s.Name)
+			st.ElementsWritten += d.written(s)
+			if d.refill {
+				st.RefilledSets = append(st.RefilledSets, s.Name)
+			} else {
+				st.ElementsDeleted += d.delN
+			}
 		}
 		return st, true, "", nil
 	}
+}
+
+// refillAll switches every delta of pl to flush + refill. It reports
+// whether there was a delta to switch.
+func (pl *elemPlan) refillAll() bool {
+	switched := false
+	for k := range pl.deltas {
+		if !pl.deltas[k].refill {
+			pl.deltas[k] = setDelta{refill: true, why: "delta rejected by the kernel"}
+			switched = true
+		}
+	}
+	return switched
 }
 
 // sendElements sends the element-only batch for pl. Right before the
@@ -434,12 +514,12 @@ func (a *Applier) applyElements(ctx context.Context, rs *ir.Ruleset, p *program,
 // concurrent change could go unnoticed to the time between that check and
 // the kernel's commit.
 func (a *Applier) sendElements(p *program, pl *elemPlan) error {
-	c, err := a.opts.Dial(p.estimateElementBytes(pl.changed))
+	c, err := a.opts.Dial(p.estimateElementBytes(pl))
 	if err != nil {
 		return fmt.Errorf("netlink: %w", err)
 	}
 	defer func() { _ = c.CloseLasting() }()
-	if err := p.enqueueElements(c, pl.changed, a.opts.ElementsPerMessage); err != nil {
+	if err := p.enqueueElements(c, pl, a.opts.ElementsPerMessage); err != nil {
 		return fmt.Errorf("building batch: %w", err)
 	}
 	g, err := c.RulesetGen()
@@ -456,19 +536,35 @@ func (a *Applier) sendElements(p *program, pl *elemPlan) error {
 }
 
 // enqueueElements adds the element-only update to c's pending batch: for
-// each changed set, flush set + add elements (in chunks of perMsg); then
-// flush the marker chain and add the new marker rule. Nothing is created or
+// each changed set, either its delta (delete elements, then add elements)
+// or flush set + add all elements, in chunks of perMsg; then flush the
+// marker chain and add the new marker rule. No set or chain is created or
 // deleted, and nothing else is named.
-func (p *program) enqueueElements(c Conn, changed []int, perMsg int) error {
-	for _, i := range changed {
-		sp := p.sets[i]
-		s := *sp.set
-		s.ID = 0 // the set exists: refer to it by name only
-		c.FlushSet(&s)
-		for j := 0; j < len(sp.elems); j += perMsg {
-			if err := c.SetAddElements(&s, sp.elems[j:min(j+perMsg, len(sp.elems))]); err != nil {
+func (p *program) enqueueElements(c Conn, pl *elemPlan, perMsg int) error {
+	chunks := func(s *nft.Set, elems []nft.SetElement, send func(*nft.Set, []nft.SetElement) error) error {
+		for j := 0; j < len(elems); j += perMsg {
+			if err := send(s, elems[j:min(j+perMsg, len(elems))]); err != nil {
 				return fmt.Errorf("set %q: %w", s.Name, err)
 			}
+		}
+		return nil
+	}
+	for k, i := range pl.changed {
+		sp, d := &p.sets[i], pl.deltas[k]
+		s := *sp.set
+		s.ID = 0 // the set exists: refer to it by name only
+		if d.refill {
+			c.FlushSet(&s)
+			if err := chunks(&s, sp.elements(), c.SetAddElements); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := chunks(&s, d.del, c.SetDeleteElements); err != nil {
+			return err
+		}
+		if err := chunks(&s, d.add, c.SetAddElements); err != nil {
+			return err
 		}
 	}
 	m := p.marker()
@@ -488,11 +584,15 @@ func (p *program) marker() ruleProgram {
 }
 
 // estimateElementBytes over-estimates the element-only batch size.
-func (p *program) estimateElementBytes(changed []int) int {
+func (p *program) estimateElementBytes(pl *elemPlan) int {
 	n := 64 << 10
-	for _, i := range changed {
-		s := p.sets[i]
-		n += 256 + len(s.elems)*(int(s.set.KeyType.Bytes)+32)
+	for k, i := range pl.changed {
+		s, d := &p.sets[i], pl.deltas[k]
+		elems := len(d.del) + len(d.add)
+		if d.refill {
+			elems = s.elementCount()
+		}
+		n += 256 + elems*(int(s.set.KeyType.Bytes)+32)
 	}
 	return n
 }

@@ -1,6 +1,7 @@
 package nftables
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"slices"
@@ -33,6 +34,11 @@ type fakeKernel struct {
 	// (GetSetElements reports the time left and omits expired elements).
 	// Without it, elements report their full timeout as left.
 	clock func() time.Time
+	// gcAfter, if set (with clock), is the kernel's garbage collection
+	// delay: an interval whose start element expired at least gcAfter ago
+	// is removed (start and end) before every commit and read. Without
+	// it, expired elements stay in the set (never collected).
+	gcAfter time.Duration
 	// rejectTimeouts makes a Flush that creates a set with the timeout flag
 	// fail with EOPNOTSUPP (a kernel without timeout support).
 	rejectTimeouts bool
@@ -69,8 +75,15 @@ type fakeSet struct {
 	deadlines []time.Time
 }
 
+// add adds elements like the kernel without NLM_F_EXCL: an element whose
+// key and interval-end flag the set already holds is ignored (the existing
+// one stays, with its timeout), even if it has expired but was not
+// garbage-collected (older kernels; this fake never collects).
 func (fs *fakeSet) add(now time.Time, vs []nft.SetElement) {
 	for _, v := range vs {
+		if fs.find(v) >= 0 {
+			continue
+		}
 		var d time.Time
 		if fs.set.HasTimeout && v.Timeout != 0 {
 			d = now.Add(v.Timeout)
@@ -78,6 +91,53 @@ func (fs *fakeSet) add(now time.Time, vs []nft.SetElement) {
 		fs.elems = append(fs.elems, v)
 		fs.deadlines = append(fs.deadlines, d)
 	}
+}
+
+// find returns the index of the element with v's key and interval-end
+// flag, or -1.
+func (fs *fakeSet) find(v nft.SetElement) int {
+	return slices.IndexFunc(fs.elems, func(e nft.SetElement) bool {
+		return e.IntervalEnd == v.IntervalEnd && bytes.Equal(e.Key, v.Key)
+	})
+}
+
+// del deletes exactly the elements vs (key and interval-end flag), like the
+// kernel: an element that is not there, or has expired, is ENOENT and fails
+// the transaction.
+func (fs *fakeSet) del(now time.Time, vs []nft.SetElement) error {
+	for _, v := range vs {
+		i := fs.find(v)
+		if i < 0 {
+			return fmt.Errorf("ENOENT: element %x end=%v not in set %s", v.Key, v.IntervalEnd, fs.set.Name)
+		}
+		if d := fs.deadlines[i]; !d.IsZero() && !d.After(now) {
+			return fmt.Errorf("ENOENT: element %x in set %s has expired", v.Key, fs.set.Name)
+		}
+		fs.elems = slices.Delete(fs.elems, i, i+1)
+		fs.deadlines = slices.Delete(fs.deadlines, i, i+1)
+	}
+	return nil
+}
+
+// check is the fake's stand-in for the kernel's interval overlap checks,
+// run at commit on every named interval set: every element, expired or
+// not, must form well-nested intervals (nft's leading zero end element
+// allowed), with no end element closing nothing.
+func (fs *fakeSet) check() error {
+	if !fs.set.Interval || fs.set.Anonymous {
+		return nil
+	}
+	d, err := decodeIntervals(fs.elems, int(fs.set.KeyType.Bytes))
+	if err != nil {
+		return fmt.Errorf("EEXIST/ENOTEMPTY: set %s: %w", fs.set.Name, err)
+	}
+	if d.strayEnds > 0 {
+		return fmt.Errorf("set %s: %d end element(s) closing nothing", fs.set.Name, d.strayEnds)
+	}
+	if d.zeroEnd && len(d.ranges) > 0 && isZero(d.ranges[0].first) {
+		return fmt.Errorf("set %s: leading zero end element next to an interval starting at zero", fs.set.Name)
+	}
+	return nil
 }
 
 func newFakeKernel() *fakeKernel { return &fakeKernel{tables: map[string]*fakeTable{}} }
@@ -160,6 +220,25 @@ func (c *fakeConn) SetAddElements(s *nft.Set, vals []nft.SetElement) error {
 			if fs.set.Name == name {
 				fs.add(c.k.now(), vs)
 				return nil
+			}
+		}
+		return errors.New("ENOENT set")
+	})
+	return nil
+}
+
+func (c *fakeConn) SetDeleteElements(s *nft.Set, vals []nft.SetElement) error {
+	c.rec("delete elements %s %s n=%d", s.Table.Name, s.Name, len(vals))
+	vs := slices.Clone(vals)
+	name, table := s.Name, s.Table.Name
+	c.queue(func(ts map[string]*fakeTable) error {
+		t := ts[table]
+		if t == nil {
+			return errors.New("ENOENT table")
+		}
+		for _, fs := range t.sets {
+			if fs.set.Name == name && !fs.set.Anonymous {
+				return fs.del(c.k.now(), vs)
 			}
 		}
 		return errors.New("ENOENT set")
@@ -361,8 +440,74 @@ func (c *fakeConn) AddRule(r *nft.Rule) *nft.Rule {
 	return r
 }
 
+// collect runs the garbage collector (see gcAfter) on the committed state.
+func (k *fakeKernel) collect() {
+	if k.gcAfter <= 0 || k.clock == nil {
+		return
+	}
+	now := k.now()
+	for _, t := range k.tables {
+		for _, fs := range t.sets {
+			fs.collect(now.Add(-k.gcAfter))
+		}
+	}
+}
+
+// collect removes the intervals whose start element expired at or before
+// cutoff, with their end element.
+func (fs *fakeSet) collect(cutoff time.Time) {
+	idx := make([]int, len(fs.elems))
+	for i := range idx {
+		idx[i] = i
+	}
+	// Decode order: ascending key, end before start at equal keys.
+	slices.SortStableFunc(idx, func(a, b int) int {
+		ea, eb := fs.elems[a], fs.elems[b]
+		if c := bytes.Compare(ea.Key, eb.Key); c != 0 {
+			return c
+		}
+		switch {
+		case ea.IntervalEnd && !eb.IntervalEnd:
+			return -1
+		case !ea.IntervalEnd && eb.IntervalEnd:
+			return 1
+		}
+		return 0
+	})
+	drop := map[int]bool{}
+	open := -1
+	for _, i := range idx {
+		e := fs.elems[i]
+		if !e.IntervalEnd {
+			open = -1
+			if d := fs.deadlines[i]; !d.IsZero() && !d.After(cutoff) {
+				open = i
+				drop[i] = true
+			}
+			continue
+		}
+		if open >= 0 {
+			drop[i] = true
+			open = -1
+		}
+	}
+	if len(drop) == 0 {
+		return
+	}
+	var elems []nft.SetElement
+	var deadlines []time.Time
+	for i := range fs.elems {
+		if !drop[i] {
+			elems = append(elems, fs.elems[i])
+			deadlines = append(deadlines, fs.deadlines[i])
+		}
+	}
+	fs.elems, fs.deadlines = elems, deadlines
+}
+
 func (c *fakeConn) Flush() error {
 	c.rec("flush")
+	c.k.collect()
 	pending := c.k.pending
 	c.k.pending, c.k.pendingSets = nil, nil
 	defer func() { c.k.pendingTimeoutSet = false }()
@@ -384,6 +529,13 @@ func (c *fakeConn) Flush() error {
 	for _, f := range pending {
 		if err := f(work); err != nil {
 			return err
+		}
+	}
+	for _, t := range work {
+		for _, fs := range t.sets {
+			if err := fs.check(); err != nil {
+				return err
+			}
 		}
 	}
 	c.k.tables = work
@@ -447,6 +599,7 @@ func (c *fakeConn) GetSets(t *nft.Table) ([]*nft.Set, error) {
 }
 
 func (c *fakeConn) GetSetElements(s *nft.Set) ([]nft.SetElement, error) {
+	c.k.collect()
 	ft := c.k.tables[s.Table.Name]
 	if ft == nil {
 		return nil, errors.New("ENOENT")
