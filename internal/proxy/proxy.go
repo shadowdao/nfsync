@@ -1,0 +1,504 @@
+// Package proxy is the runtime of the built-in TCP proxy (`nfsync proxy`),
+// which replaces HAProxy in proxy mode. See docs/design/builtin-proxy.md.
+//
+// A Proxy serves one config at a time, held in an immutable snapshot that
+// each new connection loads once. Apply builds the next snapshot next to
+// the current one, binds new listener sockets before the swap (all or
+// nothing), swaps, then closes the sockets of removed listeners and
+// revokes established connections of clients that became denied.
+package proxy
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/netip"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/shadowdao/nfsync/internal/events"
+	"github.com/shadowdao/nfsync/internal/proxy/handoff"
+	"github.com/shadowdao/nfsync/internal/proxy/ipset"
+)
+
+// Upstream is the server a connection was forwarded to.
+type Upstream struct {
+	Backend, Server string
+	Addr            netip.AddrPort
+	ConnectTime     time.Duration
+}
+
+// Connector chooses and dials backend servers (internal/proxy/backend).
+type Connector interface {
+	// Update installs the backends of a new config.
+	Update(backends []handoff.Backend, t handoff.Timeouts, resolveInterval time.Duration)
+	// Connect dials a server of backend for client and writes header
+	// (may be nil) before returning. release is called once when the
+	// connection ends.
+	Connect(ctx context.Context, backend string, client netip.Addr, header []byte) (c net.Conn, u Upstream, release func(), err error)
+}
+
+// Options configure a Proxy.
+type Options struct {
+	Log       *slog.Logger
+	Connector Connector
+	// Now defaults to time.Now.
+	Now func() time.Time
+	// Listen opens a listening socket (default: net.ListenConfig).
+	Listen func(ctx context.Context, network, addr string) (net.Listener, error)
+	// DrainTimeout bounds how long connections of a removed listener, or
+	// of the whole proxy on Shutdown, may continue. Default 120s.
+	DrainTimeout time.Duration
+	// MaxConnections is the global limit used when the config sets 0
+	// (automatic). Default 100000.
+	MaxConnections int
+	// Metrics receives counters; may be nil.
+	Metrics Metrics
+}
+
+// Metrics receives the proxy's counters (implemented by the metrics
+// endpoint; tests may leave it nil).
+type Metrics interface {
+	Connection(listener, verdict string)
+	Closed(listener string, bytesIn, bytesOut int64, d time.Duration)
+	HeaderError(listener, reason string)
+	Revoked(listener string, n int)
+	RevocationSkipped(listener string)
+	LimitReached(listener, scope string)
+	Panic()
+}
+
+type nopMetrics struct{}
+
+func (nopMetrics) Connection(string, string)                  {}
+func (nopMetrics) Closed(string, int64, int64, time.Duration) {}
+func (nopMetrics) HeaderError(string, string)                 {}
+func (nopMetrics) Revoked(string, int)                        {}
+func (nopMetrics) RevocationSkipped(string)                   {}
+func (nopMetrics) LimitReached(string, string)                {}
+func (nopMetrics) Panic()                                     {}
+
+// snapshot is one applied config.
+type snapshot struct {
+	cfg  *handoff.Config
+	hash string
+	gen  uint64
+	// policies and backends by listener name.
+	policies map[string]*policy
+	// byBind maps a bind key to the listener name.
+	byBind   map[string]string
+	backends map[string]handoff.Backend
+	sets     map[string]*ipset.Set
+	// maxConns is the effective global limit.
+	maxConns int
+}
+
+// Proxy is the runtime.
+type Proxy struct {
+	o   Options
+	log *slog.Logger
+	m   Metrics
+
+	applyMu sync.Mutex // serialises Apply, Shutdown and state checks
+	snap    atomic.Pointer[snapshot]
+	// sockets by bind key; owned by applyMu.
+	sockets map[string]*socket
+	// stalenessRef is the staleness reference (unix nanos; 0 unknown).
+	stalenessRef atomic.Int64
+	// states holds each listener's last state (applyMu).
+	states map[string]string
+
+	conns    connTable
+	limiters sync.Map // listener name -> *limiter
+	global   *limiter
+	logs     *eventLimiter
+	nextID   atomic.Uint64
+	wg       sync.WaitGroup // accept loops and connections
+	closing  atomic.Bool
+}
+
+// New returns a Proxy with no config: it serves nothing until Apply.
+func New(o Options) *Proxy {
+	if o.Log == nil {
+		o.Log = slog.New(slog.DiscardHandler)
+	}
+	if o.Now == nil {
+		o.Now = time.Now
+	}
+	if o.Listen == nil {
+		var lc net.ListenConfig
+		o.Listen = lc.Listen
+	}
+	if o.DrainTimeout <= 0 {
+		o.DrainTimeout = 120 * time.Second
+	}
+	if o.MaxConnections <= 0 {
+		o.MaxConnections = 100000
+	}
+	m := o.Metrics
+	if m == nil {
+		m = nopMetrics{}
+	}
+	p := &Proxy{o: o, log: o.Log, m: m, sockets: map[string]*socket{}, states: map[string]string{}}
+	p.conns.init()
+	p.global = newLimiter(o.MaxConnections)
+	p.logs = newEventLimiter(o.Now)
+	return p
+}
+
+// ListenerResult is one listener's bind result.
+type ListenerResult struct {
+	Name  string
+	Bound bool
+	Err   error
+}
+
+// Hash returns the hash of the applied config ("" before the first).
+func (p *Proxy) Hash() string {
+	if s := p.snap.Load(); s != nil {
+		return s.hash
+	}
+	return ""
+}
+
+// Config returns the applied config (nil before the first).
+func (p *Proxy) Config() *handoff.Config {
+	if s := p.snap.Load(); s != nil {
+		return s.cfg
+	}
+	return nil
+}
+
+func bindKey(l handoff.Listener) string {
+	return net.JoinHostPort(l.Address, fmt.Sprint(l.Port))
+}
+
+func network(addr string) string {
+	a := netip.MustParseAddr(addr) // validated by handoff
+	switch {
+	case a.Is4():
+		return "tcp4"
+	case a.IsUnspecified(): // "::": dual stack
+		return "tcp"
+	default:
+		return "tcp6"
+	}
+}
+
+// ApplyOptions modify one Apply.
+type ApplyOptions struct {
+	// NoRevoke skips revocation (a rollback restore, D14).
+	NoRevoke bool
+}
+
+// Apply makes the proxy serve cfg (raw is its config.json bytes, for the
+// hash). It binds every new listener before anything changes; if one
+// fails, nothing changes and the error lists the failures. Applying the
+// config already in place is a no-op.
+func (p *Proxy) Apply(ctx context.Context, raw []byte, cfg *handoff.Config, ao ApplyOptions) ([]ListenerResult, error) {
+	p.applyMu.Lock()
+	defer p.applyMu.Unlock()
+	if p.closing.Load() {
+		return nil, errors.New("proxy is shutting down")
+	}
+	hash := handoff.Hash(raw)
+	old := p.snap.Load()
+	if old != nil && old.hash == hash {
+		return p.resultsLocked(old), nil
+	}
+	next, err := p.build(cfg, hash, old)
+	if err != nil {
+		return nil, err
+	}
+
+	// Bind new sockets first.
+	var fresh []*socket
+	var results []ListenerResult
+	var failed []string
+	for _, l := range cfg.Proxy.Listeners {
+		k := bindKey(l)
+		if _, ok := p.sockets[k]; ok {
+			results = append(results, ListenerResult{Name: l.Name, Bound: true})
+			continue
+		}
+		ln, err := p.o.Listen(ctx, network(l.Address), k)
+		if err != nil {
+			results = append(results, ListenerResult{Name: l.Name, Err: err})
+			failed = append(failed, fmt.Sprintf("%s (%s): %v", l.Name, k, err))
+			continue
+		}
+		s := &socket{key: k, ln: ln, done: make(chan struct{})}
+		fresh = append(fresh, s)
+		results = append(results, ListenerResult{Name: l.Name, Bound: true})
+	}
+	if len(failed) > 0 {
+		for _, s := range fresh {
+			_ = s.ln.Close()
+		}
+		return results, fmt.Errorf("listeners not bound: %s", joinErrs(failed))
+	}
+
+	p.o.Connector.Update(cfg.Proxy.Backends, cfg.Proxy.Timeouts, cfg.Proxy.ResolveInterval.D())
+	p.global.setMax(next.maxConns)
+	p.snap.Store(next)
+	for _, s := range fresh {
+		p.sockets[s.key] = s
+		p.wg.Add(1)
+		go p.acceptLoop(s)
+	}
+	// Close sockets nobody uses any more; drain their connections.
+	for k, s := range p.sockets {
+		if _, ok := next.byBind[k]; !ok {
+			delete(p.sockets, k)
+			s.close()
+		}
+	}
+	if old != nil {
+		for name := range old.policies {
+			if _, ok := next.policies[name]; !ok {
+				p.drainListener(name)
+			}
+		}
+	}
+	p.log.Info("proxy config applied", events.Attr(evConfig), "result", "applied",
+		"hash", hash[:12], "version", cfg.ManifestVersion, "listeners", len(cfg.Proxy.Listeners))
+
+	now := p.o.Now()
+	ref := p.ref()
+	for name, pol := range next.policies {
+		st := pol.state(ref, now)
+		prevState, had := p.states[name]
+		p.states[name] = st
+		if had && prevState != st {
+			p.logState(name, prevState, st)
+		}
+		if old == nil || ao.NoRevoke {
+			continue
+		}
+		prev, ok := old.policies[name]
+		if !ok {
+			continue
+		}
+		if !had {
+			prevState = st
+		}
+		if !prev.sameLists(pol) || prevState != st {
+			p.revoke(name, prev, prevState, pol, st, now, "config")
+		}
+	}
+	for name := range p.states {
+		if _, ok := next.policies[name]; !ok {
+			delete(p.states, name)
+		}
+	}
+	return results, nil
+}
+
+func joinErrs(s []string) string {
+	out := ""
+	for i, e := range s {
+		if i > 0 {
+			out += "; "
+		}
+		out += e
+	}
+	return out
+}
+
+func (p *Proxy) resultsLocked(s *snapshot) []ListenerResult {
+	var r []ListenerResult
+	for _, l := range s.cfg.Proxy.Listeners {
+		_, ok := p.sockets[bindKey(l)]
+		r = append(r, ListenerResult{Name: l.Name, Bound: ok})
+	}
+	return r
+}
+
+// build compiles cfg into a snapshot. Unchanged lists keep their sets.
+func (p *Proxy) build(cfg *handoff.Config, hash string, old *snapshot) (*snapshot, error) {
+	sets := map[string]*ipset.Set{}
+	for name, l := range cfg.Lists {
+		if old != nil {
+			if ol, ok := old.cfg.Lists[name]; ok && slices.EqualFunc(ol.Entries, l.Entries, sameEntry) {
+				sets[name] = old.sets[name]
+				continue
+			}
+		}
+		sets[name] = ipset.Build(l.Lists())
+	}
+	s := &snapshot{cfg: cfg, hash: hash, policies: map[string]*policy{}, byBind: map[string]string{},
+		backends: map[string]handoff.Backend{}, sets: sets}
+	if old != nil {
+		s.gen = old.gen + 1
+	}
+	for _, b := range cfg.Proxy.Backends {
+		s.backends[b.Name] = b
+	}
+	for _, l := range cfg.Proxy.Listeners {
+		pol := &policy{l: l, allowFailOpen: cfg.Local.AllowFailOpen}
+		for _, n := range l.Deny {
+			pol.deny = append(pol.deny, namedSet{n, sets[n]})
+		}
+		for _, n := range l.Allow {
+			pol.allow = append(pol.allow, namedSet{n, sets[n]})
+		}
+		s.policies[l.Name] = pol
+		s.byBind[bindKey(l)] = l.Name
+	}
+	s.maxConns = cfg.Local.MaxConnections
+	if s.maxConns <= 0 {
+		s.maxConns = p.o.MaxConnections
+	}
+	return s, nil
+}
+
+func sameEntry(a, b handoff.Entry) bool {
+	if a.Prefix != b.Prefix || (a.Expires == nil) != (b.Expires == nil) {
+		return false
+	}
+	return a.Expires == nil || a.Expires.Equal(*b.Expires)
+}
+
+// SetFreshness records the staleness reference from freshness.json and
+// re-evaluates listener states.
+func (p *Proxy) SetFreshness(f handoff.Freshness) {
+	p.stalenessRef.Store(f.StalenessReference.UnixNano())
+	p.CheckStates()
+}
+
+func (p *Proxy) ref() time.Time {
+	n := p.stalenessRef.Load()
+	if n == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, n)
+}
+
+// CheckStates re-evaluates every listener's staleness state and revokes
+// on transitions (called on each freshness update and by a ticker).
+func (p *Proxy) CheckStates() {
+	p.applyMu.Lock()
+	defer p.applyMu.Unlock()
+	s := p.snap.Load()
+	if s == nil {
+		return
+	}
+	now := p.o.Now()
+	ref := p.ref()
+	for name, pol := range s.policies {
+		st := pol.state(ref, now)
+		prev := p.states[name]
+		if prev == "" || prev == st {
+			p.states[name] = st
+			continue
+		}
+		p.states[name] = st
+		p.logState(name, prev, st)
+		p.revoke(name, pol, prev, pol, st, now, "staleness")
+	}
+}
+
+func (p *Proxy) logState(name, from, to string) {
+	lvl := slog.LevelInfo
+	if to != StateEnforcing {
+		lvl = slog.LevelWarn
+	}
+	p.log.Log(context.Background(), lvl, "proxy listener state changed", events.Attr(evStale),
+		"listener", name, "from", from, "to", to)
+}
+
+// States returns each listener's current state.
+func (p *Proxy) States() map[string]string {
+	p.applyMu.Lock()
+	defer p.applyMu.Unlock()
+	out := make(map[string]string, len(p.states))
+	for k, v := range p.states {
+		out[k] = v
+	}
+	return out
+}
+
+// stateOf returns the listener's state for a new connection.
+func (p *Proxy) stateOf(pol *policy, now time.Time) string {
+	return pol.state(p.ref(), now)
+}
+
+// revoke closes established connections of listener name that were kept
+// under (prev, prevState) and are not under (next, nextState).
+func (p *Proxy) revoke(name string, prev *policy, prevState string, next *policy, nextState string, now time.Time, trigger string) {
+	l := next.l
+	if !p.revocationAllowed() || !l.DropEstablished {
+		return
+	}
+	var victims []*conn
+	p.conns.each(func(c *conn) {
+		if c.listener != name {
+			return
+		}
+		if prev.keeps(c.client, prevState, now) && !next.keeps(c.client, nextState, now) {
+			victims = append(victims, c)
+		}
+	})
+	if len(victims) == 0 {
+		return
+	}
+	if l.MaxKills > 0 && len(victims) > l.MaxKills {
+		p.m.RevocationSkipped(name)
+		p.log.Warn("proxy revocation skipped: too many connections", events.Attr(evRevoke),
+			"listener", name, "trigger", trigger, "candidates", len(victims), "max_kills", l.MaxKills)
+		return
+	}
+	for _, c := range victims {
+		c.abort(closeRevoked)
+	}
+	p.m.Revoked(name, len(victims))
+	p.log.Info("proxy connections revoked", events.Attr(evRevoke), "listener", name,
+		"trigger", trigger, "closed", len(victims))
+}
+
+func (p *Proxy) revocationAllowed() bool {
+	s := p.snap.Load()
+	return s != nil && s.cfg.Local.Revocation
+}
+
+// drainListener closes the connections of a removed listener after the
+// drain timeout.
+func (p *Proxy) drainListener(name string) {
+	t := time.AfterFunc(p.o.DrainTimeout, func() {
+		p.conns.each(func(c *conn) {
+			if c.listener == name {
+				c.abort(closeDrain)
+			}
+		})
+	})
+	_ = t
+}
+
+// Shutdown stops accepting, then waits for connections to finish until
+// ctx is done, then closes the rest (close: drain). It returns when every
+// goroutine of the proxy has ended.
+func (p *Proxy) Shutdown(ctx context.Context) {
+	p.applyMu.Lock()
+	p.closing.Store(true)
+	for k, s := range p.sockets {
+		delete(p.sockets, k)
+		s.close()
+	}
+	p.applyMu.Unlock()
+	done := make(chan struct{})
+	go func() { p.wg.Wait(); close(done) }()
+	select {
+	case <-done:
+		return
+	case <-ctx.Done():
+	}
+	p.conns.each(func(c *conn) { c.abort(closeDrain) })
+	<-done
+}
+
+// Active returns the number of open connections.
+func (p *Proxy) Active() int { return p.conns.len() }
