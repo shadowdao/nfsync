@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os/exec"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -260,23 +261,66 @@ func TestApplyAtomicOnKernelError(t *testing.T) {
 // ID; see Applier.Current.) The two rulesets differ only in set elements,
 // so element sync is disabled to exercise the full replace;
 // TestElementSyncAtomicForReaders covers the element path.
+//
+// A set rebuilt staged (D16: below 5.0 for every changed set, D21; on any
+// kernel where a delta's deleted and added intervals overlap, D22) takes
+// four commits, and a reader other than the writing Applier can see the
+// intermediate ones (nfsync's own reads wait for its Apply). Those must
+// still enforce exactly the old or the new policy: equal to one of the two
+// rulesets once the set looked up under its staging name is renamed back
+// and the unreferenced final-named copy is ignored.
 func TestReplaceIsAtomicForReaders(t *testing.T) {
+	t.Run("host kernel policy", func(t *testing.T) { testReplaceIsAtomicForReaders(t, "") })
+	t.Run("forced staged rebuilds", func(t *testing.T) { testReplaceIsAtomicForReaders(t, forceRebuilds) })
+}
+
+// policyView is rs as the datapath sees it: sets no rule looks up dropped,
+// a staged set (<name>__stage) under its final name.
+func policyView(rs *ir.Ruleset) *ir.Ruleset {
+	if rs == nil {
+		return nil
+	}
+	const stage = "__stage"
+	out := &ir.Ruleset{Table: rs.Table}
+	used := map[string]bool{}
+	for _, ch := range rs.Chains {
+		c := ch
+		c.Rules = slices.Clone(ch.Rules)
+		for i := range c.Rules {
+			used[c.Rules[i].Match.SrcSet] = true
+			c.Rules[i].Match.SrcSet = strings.TrimSuffix(c.Rules[i].Match.SrcSet, stage)
+		}
+		out.Chains = append(out.Chains, c)
+	}
+	for _, s := range rs.Sets {
+		if used[s.Name] {
+			s.Name = strings.TrimSuffix(s.Name, stage)
+			out.Sets = append(out.Sets, s)
+		}
+	}
+	slices.SortFunc(out.Sets, func(a, b ir.Set) int { return strings.Compare(a.Name, b.Name) })
+	return out
+}
+
+func testReplaceIsAtomicForReaders(t *testing.T, release string) {
 	ns := nsOnly(t)
 	ctx := context.Background()
-	a := newApplier(t, nftables.Options{NetNSFd: ns.fd, DisableElementSync: true})
+	a := newApplier(t, nftables.Options{NetNSFd: ns.fd, DisableElementSync: true, KernelRelease: release})
+	staged := release == forceRebuilds || rebuildsOnly(t)
 	r := newApplier(t, nftables.Options{NetNSFd: ns.fd}) // reader
 	rsA, rsB := sampleRuleset(false), sampleRuleset(true)
 	mustApply(t, a, rsA)
 	genA, genB := nftables.Fingerprint(rsA), nftables.Fingerprint(rsB)
 
 	stop := make(chan struct{})
-	var reads, busy, bad atomic.Int64
+	var reads, busy, bad, intermediate atomic.Int64
 	var firstBad atomic.Value
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		wantA, wantB := nftables.Normalize(rsA), nftables.Normalize(rsB)
+		viewA, viewB := policyView(wantA), policyView(wantB)
 		for {
 			select {
 			case <-stop:
@@ -285,12 +329,21 @@ func TestReplaceIsAtomicForReaders(t *testing.T) {
 			}
 			g, err := r.Generation(ctx)
 			ok := err == nil && (g == genA || g == genB)
-			if ok {
-				// The full table read back is exactly one of the two.
+			// An intermediate state of a staged rebuild carries the marker
+			// of the staged ruleset, neither genA nor genB.
+			if ok || err == nil && staged {
+				// The full table read back is exactly one of the two, or
+				// (staged rebuilds) enforces exactly one of the two.
 				cur, cerr := r.Current(ctx)
 				ok = cerr == nil && (reflect.DeepEqual(cur, wantA) || reflect.DeepEqual(cur, wantB))
 				if cerr != nil {
 					err = cerr
+				}
+				if !ok && cerr == nil && staged {
+					v := policyView(cur)
+					if ok = reflect.DeepEqual(v, viewA) || reflect.DeepEqual(v, viewB); ok {
+						intermediate.Add(1)
+					}
 				}
 			}
 			if errors.Is(err, nftables.ErrRulesetChanging) {
@@ -319,11 +372,15 @@ func TestReplaceIsAtomicForReaders(t *testing.T) {
 		if m := a.LastApplyMode(); m != nftables.ModeFull {
 			t.Fatalf("mode %q", m)
 		}
+		if st := a.LastApplyStats(); staged && st.Transactions != 4 {
+			t.Fatalf("staged rebuild expected: stats %+v", st)
+		}
 		time.Sleep(5 * time.Millisecond) // leave readers windows to snapshot
 	}
 	close(stop)
 	wg.Wait()
-	t.Logf("%d concurrent reads during %d replaces (%d retried out), %d inconsistent", reads.Load(), replaces, busy.Load(), bad.Load())
+	t.Logf("%d concurrent reads during %d replaces (%d retried out), %d inconsistent, %d intermediate staged-rebuild states (old or new policy)",
+		reads.Load(), replaces, busy.Load(), bad.Load(), intermediate.Load())
 	if bad.Load() > 0 {
 		t.Fatalf("reader saw inconsistent state: %v", firstBad.Load())
 	}

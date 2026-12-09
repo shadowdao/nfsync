@@ -88,7 +88,7 @@ EL9 (5.14), Debian 12 (6.1), Ubuntu 22.04/24.04 and Debian 13. Differences on ol
 | Feature | 4.18 (EL8) | 5.x and later |
 | --- | --- | --- |
 | Consistent read-back of the table (drift check, self-check, element-update planning) | yes | yes |
-| List updates | the changed set is rebuilt (~135–160 ms for 50k IPv4 + 10k IPv6 entries, measured on 7.3 with the 4.18 path forced; rule counters reset); unchanged lists are not touched | written as deltas (only the changed entries; ~20 ms for one entry in 50k) |
+| List updates | the changed set is rebuilt (~135–160 ms for 50k IPv4 + 10k IPv6 entries, measured on 7.3 with the 4.18 path forced; rule counters reset); unchanged lists are not touched | written as deltas (only the changed entries; ~20 ms for one entry in 50k); a set whose update would re-add addresses it already covers (an entry's expiry extended, or a range merged, split, widened or narrowed) is rebuilt instead (~125–165 ms, rule counters reset) |
 | Per-element timeouts for expiring list entries | yes; removed by the set's garbage collector, up to ~1 s late | yes; millisecond precision |
 | Revocation: conntrack flows and local sockets (`SOCK_DESTROY`) | yes | yes |
 | Kernel error detail when a ruleset is rejected | errno only | errno plus the kernel's message |

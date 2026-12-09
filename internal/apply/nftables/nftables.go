@@ -858,6 +858,10 @@ func (a *Applier) Generation(ctx context.Context) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
+	// Never during this Applier's own Apply: a staged set rebuild (D16)
+	// commits intermediate states (spec D22).
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	c, err := a.opts.Dial(0)
 	if err != nil {
 		return "", fmt.Errorf("nftables: netlink: %w", err)
@@ -901,10 +905,19 @@ func (a *Applier) readGeneration(c Conn) (string, error) {
 // whatever matched before the unrecognized expression). The marker chain is
 // not included; use Generation. Like Generation, the dumps are retried until
 // they describe a single committed ruleset generation.
+//
+// Current and Generation wait for an Apply of the same Applier in flight,
+// so they never see the intermediate states of its staged set rebuilds
+// (D16): those are separate commits, each enforcing the old or the new
+// policy for every address, but not equal to either ruleset (the rules look
+// up a set named <name>__stage, or a final-named copy exists unreferenced).
+// Other readers of the table (another Applier, nft) can see them (spec D22).
 func (a *Applier) Current(ctx context.Context) (*ir.Ruleset, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	c, err := a.opts.Dial(0)
 	if err != nil {
 		return nil, fmt.Errorf("nftables: netlink: %w", err)

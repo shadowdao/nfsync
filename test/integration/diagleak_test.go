@@ -32,10 +32,14 @@ import (
 // Shapes A-I are raw `nft -f` transactions and report kernel facts, not
 // nfsync's behaviour: A and B (flush an in-use set and refill it) leak on
 // 5.14-6.12, D-F (a rule looking up a set created in the same transaction)
-// on 6.18 and 7.0 (spec decisions D16, D19). nfsync uses none of them. J-M
-// are the shapes nfsync does use: element deltas (J raw, K/L through the
-// applier) and a full replace that re-adds the rules and updates the kept
-// set by delta in the same transaction (M); G is its staged set rebuild.
+// on 6.18 and 7.0 (spec decisions D16, D19). nfsync uses none of them. J is
+// a raw delta that deletes and re-adds C's interval reshaped (deleted and
+// added intervals overlapping: leaks single packets on 6.1 and 6.8, so
+// nfsync no longer writes such deltas, D22). K-M are nfsync's behaviour
+// through the applier: element updates next to C (K; deltas where only
+// the neighbours move, staged rebuilds where C's interval changes shape),
+// replacing every element but C (L) and a full replace that re-adds the
+// rules and updates the kept set (M); G is the staged set rebuild.
 func TestDiagLeak(t *testing.T) {
 	if os.Getenv("NFSYNC_IT_RUN") != "TestDiagLeak" {
 		t.Skip("diagnostic; run with NFSYNC_IT_RUN=TestDiagLeak")
@@ -122,15 +126,27 @@ func TestDiagLeak(t *testing.T) {
 		h, _ := strconv.Atoi(m[1])
 		return h
 	}
-	// For the delta shapes: nfsync's applier writing element deltas next
-	// to C (decision D17), C's covering interval changing shape.
+	// For K: nfsync's applier updating elements next to C (decisions D17,
+	// D22): neighbours moving (deltas) and C's covering interval changing
+	// shape (staged rebuilds).
 	da := tp.applier(t, nftables.Options{KernelRelease: forceDeltas})
 	base := l1[3:] // without C, .5 and .98
 	deltaStates := []*ir.Ruleset{
 		dpRuleset(slices.Concat(pfx("10.99.0.3/32", "10.99.0.4/32", "10.99.0.98/32"), base)),
-		dpRuleset(slices.Concat(pfx("10.99.0.2/31", "10.99.0.4/31", "10.99.0.102/32"), base)),
+		dpRuleset(slices.Concat(pfx("10.99.0.3/32", "10.99.0.5/32", "10.99.0.102/32"), base)),
+		dpRuleset(slices.Concat(pfx("10.99.0.2/31", "10.99.0.4/31", "10.99.0.98/32"), base)),
+		dpRuleset(slices.Concat(pfx("10.99.0.2/31", "10.99.0.5/32", "10.99.0.102/32"), base)),
 		dpRuleset(slices.Concat(pfx("10.99.0.3/32", "10.99.0.4/30", "10.99.0.98/32"), base)),
 		dpRuleset(slices.Concat(pfx("10.99.0.0/30", "10.99.0.5/32", "10.99.0.102/32"), base)),
+	}
+	// nfsyncUpdate accepts what nfsync may do for an element change on a
+	// modern kernel: a delta, or a staged rebuild where the deleted and
+	// added intervals overlap (D22).
+	nfsyncUpdate := func(st nftables.ApplyStats, mode string) bool {
+		if st.RebuiltSets != nil {
+			return st.Mode == nftables.ModeFull && st.Transactions == 4 && strings.Contains(st.Reason, "overlap (D22)")
+		}
+		return st.Mode == mode && st.Transactions == 1
 	}
 	var jconn nftables.Conn // shape J's netlink connection
 	// For L and M: the two lists (C their only common element).
@@ -217,29 +233,29 @@ func TestDiagLeak(t *testing.T) {
 			}
 			return time.Since(start)
 		}},
-		{"K delta: nfsync element deltas next to C (netlink)", nil, func(i int) time.Duration {
+		{"K nfsync element updates next to C: deltas + overlap rebuilds", nil, func(i int) time.Duration {
 			if err := da.Apply(ctx, deltaStates[i%len(deltaStates)]); err != nil {
 				t.Fatalf("delta apply: %v", err)
 			}
-			if st := da.LastApplyStats(); st.Mode != nftables.ModeElements || st.RebuiltSets != nil {
+			if st := da.LastApplyStats(); !nfsyncUpdate(st, nftables.ModeElements) {
 				t.Fatalf("delta apply: stats %+v", st)
 			}
 			return da.LastApplyStats().Duration
 		}},
-		{"L delta: nfsync replacing every element but C (netlink)", nil, func(i int) time.Duration {
+		{"L nfsync replacing every element but C", nil, func(i int) time.Duration {
 			if err := da.Apply(ctx, lists[i%2]); err != nil {
 				t.Fatalf("delta apply: %v", err)
 			}
-			if st := da.LastApplyStats(); st.Mode != nftables.ModeElements || st.ElementsWritten < n {
+			if st := da.LastApplyStats(); !nfsyncUpdate(st, nftables.ModeElements) || st.ElementsWritten < n {
 				t.Fatalf("delta apply: stats %+v", st)
 			}
 			return da.LastApplyStats().Duration
 		}},
-		{"M full replace: rules re-added + kept set delta (netlink)", nil, func(i int) time.Duration {
+		{"M full replace: rules re-added + kept set updated", nil, func(i int) time.Duration {
 			if err := full.Apply(ctx, lists[i%2]); err != nil {
 				t.Fatalf("full apply: %v", err)
 			}
-			if st := full.LastApplyStats(); st.Mode != nftables.ModeFull || st.Transactions != 1 || st.RebuiltSets != nil || st.ElementsWritten < n {
+			if st := full.LastApplyStats(); !nfsyncUpdate(st, nftables.ModeFull) || st.ElementsWritten < n {
 				t.Fatalf("full apply: stats %+v", st)
 			}
 			return full.LastApplyStats().Duration

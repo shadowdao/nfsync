@@ -182,7 +182,7 @@ func TestFakeDetectsLiveRefill(t *testing.T) {
 	ctx := context.Background()
 	rs := sampleRuleset()
 	rs.Sets[2].Elements = pfx("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24")
-	for _, mode := range []string{"flush", "delete all"} {
+	for _, mode := range []string{"flush", "delete all", "overlapping delta"} {
 		k := newFakeKernel()
 		k.expectViolations = true
 		a := mustNew(t, Options{Dial: k.dial})
@@ -200,18 +200,31 @@ func TestFakeDetectsLiveRefill(t *testing.T) {
 		sp := p.set("list_bad_v4")
 		s := *sp.set
 		s.ID = 0
-		if mode == "flush" {
+		switch mode {
+		case "flush":
 			c.FlushSet(&s)
-		} else if err := c.SetDeleteElements(&s, sp.elements()); err != nil {
-			t.Fatal(err)
+		case "delete all":
+			if err := c.SetDeleteElements(&s, sp.elements()); err != nil {
+				t.Fatal(err)
+			}
+		case "overlapping delta":
+			// 198.51.100.0/24 replaced by its first half (D22).
+			if err := c.SetDeleteElements(&s, prefixesToElements(pfx("198.51.100.0/24"), nil, time.Time{})[1:]); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.SetAddElements(&s, prefixesToElements(pfx("198.51.100.0/25"), nil, time.Time{})[1:]); err != nil {
+				t.Fatal(err)
+			}
 		}
-		if err := c.SetAddElements(&s, sp.elements()); err != nil {
-			t.Fatal(err)
+		if mode != "overlapping delta" {
+			if err := c.SetAddElements(&s, sp.elements()); err != nil {
+				t.Fatal(err)
+			}
 		}
 		if err := c.Flush(); err != nil {
 			t.Fatal(err)
 		}
-		if len(k.liveRefills) != 1 || !strings.Contains(k.liveRefills[0], "list_bad_v4") {
+		if len(k.liveRefills) == 0 || !strings.Contains(k.liveRefills[0], "list_bad_v4") {
 			t.Fatalf("%s: recorded %q", mode, k.liveRefills)
 		}
 	}
@@ -235,7 +248,8 @@ func TestFullReplaceUpdatesKeptSetsByDelta(t *testing.T) {
 			}
 			k.calls = nil
 			rs := sampleRuleset()
-			rs.Sets[2].Elements = pfx("198.51.100.0/24", "203.0.113.0/25")
+			// 0.0.0.0/8 goes, 198.51.100.0/24 comes: disjoint (D22).
+			rs.Sets[2].Elements = pfx("198.51.100.0/24", "203.0.113.0/24", "255.255.255.255/32")
 			rs.Chains[1].Rules = rs.Chains[1].Rules[:len(rs.Chains[1].Rules)-1] // structural change
 			if err := a.Apply(ctx, rs); err != nil {
 				t.Fatal(err)

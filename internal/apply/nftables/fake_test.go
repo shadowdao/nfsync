@@ -57,6 +57,8 @@ type fakeKernel struct {
 	// txDeleted / txReadded: per set, the element keys (keyOf) the
 	// transaction being committed deleted / deleted and added back.
 	txDeleted, txReadded map[string]map[string]bool
+	// txAdded: per set, the element keys the transaction added.
+	txAdded map[string]map[string]bool
 	// noLiveWrites simulates the kernel < 5.0 policy check (spec D21):
 	// any element added to or deleted from a set a committed rule looks up
 	// is recorded in liveRefills too.
@@ -71,7 +73,14 @@ type fakeKernel struct {
 // violation.
 var allFakes []*fakeKernel
 
+// unitTestKernel is the kernel release appliers assume in this package's
+// tests unless a test sets Options.KernelRelease: the fake kernel's
+// behaviour must not depend on the host (these tests also run as root on
+// EL8 with -tags integration).
+const unitTestKernel = "6.18.0-nfsync-unit-test"
+
 func TestMain(m *testing.M) {
+	kernelRelease = func() string { return unitTestKernel }
 	code := m.Run()
 	bad := 0
 	for _, k := range allFakes {
@@ -292,7 +301,11 @@ func (c *fakeConn) SetAddElements(s *nft.Set, vals []nft.SetElement) error {
 				if ch := c.k.liveUser(table, name); c.k.noLiveWrites && ch != "" {
 					c.k.liveRefills = append(c.k.liveRefills, fmt.Sprintf("%d elements added to live set %s (looked up by chain %s)", len(vs), name, ch))
 				}
+				if c.k.txAdded[name] == nil {
+					c.k.txAdded[name] = map[string]bool{}
+				}
 				for _, v := range vs {
+					c.k.txAdded[name][keyOf(v)] = true
 					if c.k.txDeleted[name][keyOf(v)] {
 						if c.k.txReadded[name] == nil {
 							c.k.txReadded[name] = map[string]bool{}
@@ -622,10 +635,59 @@ func (c *fakeConn) Flush() error {
 	for n, t := range c.k.tables {
 		work[n] = t.clone()
 	}
-	c.k.txDeleted, c.k.txReadded = map[string]map[string]bool{}, map[string]map[string]bool{}
+	c.k.txDeleted, c.k.txReadded, c.k.txAdded = map[string]map[string]bool{}, map[string]map[string]bool{}, map[string]map[string]bool{}
 	for _, f := range pending {
 		if err := f(work); err != nil {
 			return err
+		}
+	}
+	// A delta to a live set that deletes and adds intervals sharing an
+	// address (spec D22).
+	for tn, t := range c.k.tables {
+		for _, fs := range t.sets {
+			name := fs.set.Name
+			if fs.set.Anonymous || len(c.k.txDeleted[name]) == 0 || len(c.k.txAdded[name]) == 0 {
+				continue
+			}
+			ch := c.k.liveUser(tn, name)
+			wt := work[tn]
+			if ch == "" || wt == nil {
+				continue
+			}
+			i := slices.IndexFunc(wt.sets, func(w *fakeSet) bool { return w.set.Name == name && !w.set.Anonymous })
+			if i < 0 {
+				continue
+			}
+			kl := int(fs.set.KeyType.Bytes)
+			pre, err1 := decodeIntervals(fs.elems, kl)
+			post, err2 := decodeIntervals(wt.sets[i].elems, kl)
+			if err1 != nil || err2 != nil {
+				continue // the commit check reports it
+			}
+			pick := func(rs []keyRange, keys map[string]bool) []keyRange {
+				var out []keyRange
+				for _, r := range rs {
+					if keys[keyOf(nft.SetElement{Key: r.first})] {
+						out = append(out, r)
+					}
+				}
+				return out
+			}
+			// Both lists are sorted by start and free of overlaps among
+			// themselves: a merge scan finds every overlapping pair.
+			del, add := pick(pre.ranges, c.k.txDeleted[name]), pick(post.ranges, c.k.txAdded[name])
+			for i, j := 0, 0; i < len(del) && j < len(add); {
+				d, a := del[i], add[j]
+				if bytes.Compare(d.last, a.first) >= 0 && bytes.Compare(a.last, d.first) >= 0 {
+					c.k.liveRefills = append(c.k.liveRefills, fmt.Sprintf("set %s (looked up by chain %s): interval %x-%x deleted and overlapping %x-%x added in one transaction (D22)",
+						name, ch, d.first, d.last, a.first, a.last))
+				}
+				if bytes.Compare(d.last, a.last) < 0 {
+					i++
+				} else {
+					j++
+				}
+			}
 		}
 	}
 	// All elements of a live set (more than one interval) deleted and

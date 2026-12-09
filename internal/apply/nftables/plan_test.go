@@ -270,17 +270,19 @@ func TestApplyElementTimeouts(t *testing.T) {
 	}
 	k.clock = clk.now
 
-	// An expiry change rewrites the set (both planning sources).
-	for _, forget := range []bool{false, true} {
+	// An expiry change rewrites the set (both planning sources): the
+	// interval would be deleted and re-added, so the set is rebuilt (D22).
+	for i, forget := range []bool{false, true} {
 		rs2 := timedRuleset(t0)
-		rs2.Sets[2].Expires[netip.MustParsePrefix("198.51.100.0/24")] = t0.Add(time.Hour + time.Duration(len(k.calls)+5)*time.Minute)
+		rs2.Sets[2].Expires[netip.MustParsePrefix("198.51.100.0/24")] = t0.Add(time.Hour + time.Duration(i+5)*time.Minute)
 		if forget {
 			a.ForgetState()
 		}
 		if err := a.Apply(ctx, rs2); err != nil {
 			t.Fatal(err)
 		}
-		if st := a.LastApplyStats(); st.Mode != ModeElements || !reflect.DeepEqual(st.ChangedSets, []string{"list_bad_v4"}) {
+		if st := a.LastApplyStats(); st.Mode != ModeFull || !reflect.DeepEqual(st.RebuiltSets, []string{"list_bad_v4"}) ||
+			!reflect.DeepEqual(st.ChangedSets, []string{"list_bad_v4"}) {
 			t.Fatalf("forget=%v: expiry change: stats %+v", forget, st)
 		}
 		rs = rs2

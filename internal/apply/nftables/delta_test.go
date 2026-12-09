@@ -26,10 +26,11 @@ func deltaRuleset(v4, v6 []netip.Prefix) *ir.Ruleset {
 
 // Interval shapes around one address: C = 10.99.0.3 is denied in every
 // state while its covering interval changes shape (merged with its
-// neighbours, split, neighbours moving), next to padding. Every transition
-// must be a delta, and
-// the kernel must end up holding exactly compile's encoding, whether the
-// update was planned from memory or from the kernel read-back.
+// neighbours, split, neighbours moving), next to padding. A transition
+// that deletes and adds intervals sharing an address (C's interval
+// reshaped) rebuilds the set (D22); the others are deltas. Either way the
+// kernel must end up holding exactly compile's encoding, whether the update
+// was planned from memory or from the kernel read-back.
 func TestElementDeltaShapes(t *testing.T) {
 	pad := manyV4([4]byte{100, 64, 0, 0}, 20)
 	v4 := func(ps ...string) []netip.Prefix {
@@ -52,6 +53,12 @@ func TestElementDeltaShapes(t *testing.T) {
 		v4("10.99.0.2/31", "10.99.0.4/31"),
 	}
 	c := netip.MustParseAddr("10.99.0.3")
+	deltas, rebuilds := 0, 0
+	defer func() {
+		if deltas == 0 || rebuilds == 0 {
+			t.Errorf("%d deltas, %d rebuilds: the shapes do not exercise both", deltas, rebuilds)
+		}
+	}()
 	for _, forget := range []bool{false, true} {
 		k := newFakeKernel()
 		a := mustNew(t, Options{Dial: k.dial})
@@ -70,8 +77,16 @@ func TestElementDeltaShapes(t *testing.T) {
 				}
 				st := a.LastApplyStats()
 				first := round == 0 && i == 0
-				if !first && (st.Mode != ModeElements || st.RebuiltSets != nil || st.ElementsWritten > 2*len(l)) {
+				delta := st.Mode == ModeElements && st.RebuiltSets == nil && st.ElementsWritten <= 2*len(l)
+				rebuild := st.Mode == ModeFull && st.Transactions == 4 && strings.Contains(st.Reason, "overlap (D22)")
+				if !first && !delta && !rebuild {
 					t.Fatalf("forget=%v state %d: stats %+v", forget, i, st)
+				}
+				if delta {
+					deltas++
+				}
+				if rebuild {
+					rebuilds++
 				}
 				checkInEffect(t, a, rs)
 				checkElementsExact(t, k, rs)
@@ -81,9 +96,10 @@ func TestElementDeltaShapes(t *testing.T) {
 }
 
 // Random lists over a small address space, applied in sequence: every
-// update is a delta (also when it replaces every interval), planned from
-// memory or the kernel, and the kernel holds exactly compile's encoding and
-// Current matches. The fake kernel fails the run if a set a rule looks up
+// update is a delta (also when it replaces every interval) unless its
+// deleted and added intervals overlap (then the set is rebuilt, D22),
+// planned from memory or the kernel, and the kernel holds exactly compile's
+// encoding and Current matches. The fake kernel fails the run if a set a rule looks up
 // is ever flushed or has all its elements deleted and re-added (TestMain).
 func TestElementDeltaRandom(t *testing.T) {
 	rng := rand.New(rand.NewPCG(1, 2))
@@ -110,7 +126,7 @@ func TestElementDeltaRandom(t *testing.T) {
 	k := newFakeKernel()
 	a := mustNew(t, Options{Dial: k.dial})
 	ctx := context.Background()
-	deltas, whole := 0, 0
+	deltas, whole, rebuilds := 0, 0, 0
 	for i := range 400 {
 		v4, v6 := randList()
 		if i%3 == 0 && i > 0 { // small change of the previous state instead
@@ -131,8 +147,14 @@ func TestElementDeltaRandom(t *testing.T) {
 			t.Fatalf("step %d: %v", i, err)
 		}
 		st := a.LastApplyStats()
-		if st.Mode == ModeFull && i > 0 {
-			t.Fatalf("step %d: full replace (%s)", i, st.Reason)
+		if i > 0 && st.Mode == ModeFull {
+			if !strings.Contains(st.Reason, "overlap (D22)") || st.RebuiltSets == nil {
+				t.Fatalf("step %d: full replace (%s)", i, st.Reason)
+			}
+			rebuilds++
+			checkInEffect(t, a, rs)
+			checkElementsExact(t, k, rs)
+			continue
 		}
 		if st.Mode != ModeElements && i > 0 || st.RebuiltSets != nil {
 			t.Fatalf("step %d: stats %+v", i, st)
@@ -144,9 +166,10 @@ func TestElementDeltaRandom(t *testing.T) {
 		checkInEffect(t, a, rs)
 		checkElementsExact(t, k, rs)
 	}
-	if deltas < 300 || whole < 50 {
-		t.Fatalf("%d set deltas, %d large ones: the test does not exercise both", deltas, whole)
+	if deltas < 100 || whole < 20 || rebuilds < 50 {
+		t.Fatalf("%d set deltas, %d large ones, %d rebuilds: the test does not exercise all", deltas, whole, rebuilds)
 	}
+	t.Logf("%d set deltas (%d large), %d rebuilds (D22)", deltas, whole, rebuilds)
 }
 
 // Planned from the kernel, the delta is computed against the intervals as
@@ -168,14 +191,15 @@ func TestElementDeltaAgainstKernelShapes(t *testing.T) {
 	})
 	fs.deadlines = fs.deadlines[:len(fs.elems)]
 	a.ForgetState()
-	next := deltaRuleset(append(pfx("10.0.0.0/31", "10.0.0.2/32", "10.0.0.8/32"), pad...), nil)
+	// The merged range goes, 10.0.0.8 comes (disjoint, so a delta, D22).
+	next := deltaRuleset(append(pfx("10.0.0.8/32"), pad...), nil)
 	k.calls = nil
 	if err := a.Apply(ctx, next); err != nil {
 		t.Fatal(err)
 	}
 	st := a.LastApplyStats()
-	// Delete the merged interval, add .0/31, .2 and .8.
-	if st.Mode != ModeElements || st.Planned != PlannedKernel || st.RebuiltSets != nil || st.ElementsDeleted != 1 || st.ElementsWritten != 4 {
+	// Delete the merged interval as the kernel holds it, add .8.
+	if st.Mode != ModeElements || st.Planned != PlannedKernel || st.RebuiltSets != nil || st.ElementsDeleted != 1 || st.ElementsWritten != 2 {
 		t.Fatalf("stats %+v, calls %q", st, k.calls)
 	}
 	checkInEffect(t, a, next)
@@ -267,7 +291,7 @@ func TestElementDeltaExpiry(t *testing.T) {
 			t.Fatal(err)
 		}
 		clk.add(time.Minute)
-		step("expiry changed", timed(t0.Add(2*time.Hour)), false, 2) // delete + add of p1
+		step("expiry changed", timed(t0.Add(2*time.Hour)), true, -1) // p1 deleted + re-added would overlap: rebuilt (D22)
 		clk.add(time.Minute)
 		step("prefix added", timed(t0.Add(2*time.Hour), netip.MustParsePrefix("10.0.0.0/32")), false, 1)
 
@@ -503,5 +527,50 @@ func TestOldKernelRandomNeverWritesLiveSets(t *testing.T) {
 	}
 	if len(k.liveRefills) > 0 || rebuilt < 50 {
 		t.Fatalf("%d rebuilds; live writes %q", rebuilt, k.liveRefills)
+	}
+}
+
+// Current and Generation wait for an Apply of the same Applier in flight:
+// they never return an intermediate state of a staged set rebuild (D22).
+func TestReadsWaitForApply(t *testing.T) {
+	ctx := context.Background()
+	k := newFakeKernel()
+	a := mustNew(t, Options{Dial: k.dial})
+	if err := a.Apply(ctx, sampleRuleset()); err != nil {
+		t.Fatal(err)
+	}
+	rs := sampleRuleset()
+	rs.Sets[2].Elements = pfx("0.0.0.0/8", "203.0.113.0/25", "255.255.255.255/32") // overlap: rebuilt
+	type read struct {
+		cur *ir.Ruleset
+		gen string
+	}
+	reads := make(chan read, 8)
+	flushes := 0
+	k.beforeFlush = func() {
+		flushes++
+		if flushes != 2 { // between the rebuild's transactions
+			return
+		}
+		go func() {
+			g, err1 := a.Generation(ctx)
+			cur, err2 := a.Current(ctx)
+			if err1 != nil || err2 != nil {
+				t.Errorf("read: %v %v", err1, err2)
+			}
+			reads <- read{cur, g}
+		}()
+		time.Sleep(20 * time.Millisecond) // let a read that does not wait see this state
+	}
+	if err := a.Apply(ctx, rs); err != nil {
+		t.Fatal(err)
+	}
+	k.beforeFlush = nil
+	if st := a.LastApplyStats(); st.Transactions != 4 || st.RebuiltSets == nil {
+		t.Fatalf("stats %+v", st)
+	}
+	r := <-reads
+	if r.gen != Fingerprint(rs) || !reflect.DeepEqual(r.cur, Normalize(rs)) {
+		t.Fatalf("read during Apply saw gen %q, ruleset %+v", r.gen, r.cur)
 	}
 }

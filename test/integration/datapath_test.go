@@ -382,12 +382,15 @@ func TestDatapathNeverOpensDuringUpdates(t *testing.T) {
 			rs2Resized.Sets[i].Size *= 2
 		}
 	}
-	// Small deltas (decision D17): each update changes a few intervals
-	// right at C, and C's covering interval itself changes shape (its /32
-	// re-added with a new expiry, merged into a /31 or /30 with D's
-	// address, split again), next to neighbours whose intervals share
-	// boundary keys with it. C is denied in every state; D only in some
-	// (its address is the other half of C's /31).
+	// Small changes (decisions D17, D22): each update changes a few
+	// intervals right at C. In some steps only C's neighbours move (their
+	// intervals share boundary keys with C's): a delta. In the others C's
+	// covering interval itself changes (its /32 re-added with a new expiry,
+	// merged into a /31 or /30 with D's address, split again): the deleted
+	// and added intervals overlap, so the set is rebuilt staged (D22; such
+	// deltas let single packets from C through on 6.1 and 6.8). C is denied
+	// in every state; D only in some (its address is the other half of C's
+	// /31).
 	expA, expB := time.Now().Add(2*time.Hour), time.Now().Add(3*time.Hour)
 	small := func(cover string, exp time.Time, others ...string) *ir.Ruleset {
 		rs := dpRuleset(slices.Concat(pfx(cover), pfx(others...), largeV4(n-3, false)))
@@ -400,11 +403,14 @@ func TestDatapathNeverOpensDuringUpdates(t *testing.T) {
 	}
 	smallSeq := []*ir.Ruleset{
 		small("10.99.0.3/32", expA, "10.99.0.4/32", "10.99.0.98/32"),
-		small("10.99.0.3/32", expB, "10.99.0.4/31", "10.99.0.102/32"),
-		small("10.99.0.2/31", expB, "10.99.0.4/32", "10.99.0.98/32"),
-		small("10.99.0.3/32", expA, "10.99.0.4/30", "10.99.0.102/32"),
-		small("10.99.0.0/30", expA, "10.99.0.4/31", "10.99.0.98/32"),
+		small("10.99.0.3/32", expA, "10.99.0.5/32", "10.99.0.102/32"), // neighbours only: delta
+		small("10.99.0.3/32", expB, "10.99.0.5/32", "10.99.0.98/32"),  // C's expiry: rebuild
+		small("10.99.0.2/31", expB, "10.99.0.4/32", "10.99.0.102/32"), // C's interval merged: rebuild
+		small("10.99.0.2/31", expB, "10.99.0.5/32", "10.99.0.98/32"),  // neighbours only: delta
+		small("10.99.0.0/30", expA, "10.99.0.4/31", "10.99.0.102/32"), // merged into the /30: rebuild
+		// back to the first state: C split out of the /30: rebuild
 	}
+	var smallDeltas, smallRebuilds atomic.Int64
 	elemCheck := func(st nftables.ApplyStats) bool {
 		return st.Mode == nftables.ModeElements && st.ElementsWritten >= 2*(n-1) && st.ElementsDeleted >= n-1 &&
 			st.RebuiltSets == nil && st.Transactions == 1
@@ -435,8 +441,17 @@ func TestDatapathNeverOpensDuringUpdates(t *testing.T) {
 		{"full replaces", full, nftables.ModeFull, []*ir.Ruleset{rs2, rs1}, fullCheck(1, false), "full, kept set updated by delta, 1 transaction", maxUpdates},
 		{"full replaces rebuilding the set", full, nftables.ModeFull, []*ir.Ruleset{rs2Resized, rs1}, fullCheck(4, true), "full, set rebuilt, 4 transactions", maxUpdates},
 		{"small deltas", tp.applier(t, nftables.Options{KernelRelease: itKernelRelease}), nftables.ModeFull, smallSeq, func(st nftables.ApplyStats) bool {
-			return st.Mode == nftables.ModeElements && st.RebuiltSets == nil && st.ElementsWritten <= 6 && st.Transactions == 1
-		}, "elements by delta, <= 6 intervals written, 1 transaction", 10 * maxUpdates},
+			switch {
+			case st.Mode == nftables.ModeElements && st.RebuiltSets == nil && st.ElementsWritten <= 6 && st.Transactions == 1:
+				smallDeltas.Add(1)
+				return true
+			case st.Mode == nftables.ModeFull && slices.Equal(st.RebuiltSets, []string{"list_dp_deny_v4"}) && st.Transactions == 4 &&
+				strings.Contains(st.Reason, "overlap (D22)"):
+				smallRebuilds.Add(1)
+				return true
+			}
+			return false
+		}, "elements by delta (<= 6 intervals, 1 transaction), or the set rebuilt where C's interval changes (D22)", 10 * maxUpdates},
 	}
 	if old {
 		// Every update that changes the deny set's elements rebuilds it.
@@ -571,5 +586,11 @@ func TestDatapathNeverOpensDuringUpdates(t *testing.T) {
 				t.Errorf("no D packet arrived during any of the %d Apply calls: probing did not overlap the updates", updates)
 			}
 		})
+	}
+	if !old {
+		t.Logf("small deltas: %d updates by delta, %d set rebuilds (D22)", smallDeltas.Load(), smallRebuilds.Load())
+		if smallDeltas.Load() == 0 || smallRebuilds.Load() == 0 {
+			t.Errorf("small deltas: %d deltas, %d rebuilds: the sequence should exercise both", smallDeltas.Load(), smallRebuilds.Load())
+		}
 	}
 }

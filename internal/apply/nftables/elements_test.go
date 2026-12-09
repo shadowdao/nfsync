@@ -90,28 +90,29 @@ func TestElementSyncBatchShape(t *testing.T) {
 	}
 
 	// Deletions before additions: 0.0.0.0/8 goes (so the zero end element
-	// comes back), 203.0.113.0/24 shrinks to /25 (delete + add).
-	rs.Sets[2].Elements = pfx("198.51.100.0/24", "203.0.113.0/25", "255.255.255.255/32")
+	// comes back), 203.0.113.0/24 is replaced by the adjacent
+	// 203.0.114.0/24 (disjoint, sharing a boundary key: still a delta, D22).
+	rs.Sets[2].Elements = pfx("198.51.100.0/24", "203.0.114.0/24", "255.255.255.255/32")
 	st = apply(rs, append([]string{
 		"delete elements nfsync list_bad_v4 n=2", // 0.0.0.0, end 1.0.0.0
 		"delete elements nfsync list_bad_v4 n=2", // 203.0.113.0, end 203.0.114.0
-		"add elements nfsync list_bad_v4 n=2",    // zero end, 203.0.113.0
-		"add elements nfsync list_bad_v4 n=1",    // end 203.0.113.128
+		"add elements nfsync list_bad_v4 n=2",    // zero end, 203.0.114.0
+		"add elements nfsync list_bad_v4 n=1",    // end 203.0.115.0
 	}, marker...))
 	if st.ElementsWritten != 3 || st.ElementsDeleted != 2 || st.RebuiltSets != nil {
 		t.Fatalf("stats %+v", st)
 	}
 
 	// More interval changes than the set will hold: still a delta, never
-	// flush + refill (D19). Every old interval goes (198.51.100.0/24
-	// shrinks to /25), the two new ones come.
-	rs.Sets[2].Elements = pfx("192.0.2.0/24", "198.51.100.0/25")
+	// flush + refill (D19). Every old interval goes, two new disjoint ones
+	// come.
+	rs.Sets[2].Elements = pfx("192.0.2.0/24", "198.51.101.0/24")
 	st = apply(rs, append([]string{
 		"delete elements nfsync list_bad_v4 n=2", // 198.51.100.0, end 198.51.101.0
-		"delete elements nfsync list_bad_v4 n=2", // 203.0.113.0, end 203.0.113.128
+		"delete elements nfsync list_bad_v4 n=2", // 203.0.114.0, end 203.0.115.0
 		"delete elements nfsync list_bad_v4 n=1", // 255.255.255.255 (no end)
 		"add elements nfsync list_bad_v4 n=2",    // 192.0.2.0, end 192.0.3.0
-		"add elements nfsync list_bad_v4 n=2",    // 198.51.100.0, end 198.51.100.128
+		"add elements nfsync list_bad_v4 n=2",    // 198.51.101.0, end 198.51.102.0
 	}, marker...))
 	if st.Mode != ModeElements || st.ElementsWritten != 5 || st.ElementsDeleted != 3 || st.RebuiltSets != nil {
 		t.Fatalf("stats %+v", st)
@@ -127,6 +128,22 @@ func TestElementSyncBatchShape(t *testing.T) {
 	if st.Mode != ModeElements || st.ElementsWritten != 1 || st.ElementsDeleted != 1 {
 		t.Fatalf("stats %+v", st)
 	}
+
+	// A delta whose deleted and added intervals overlap (192.0.2.0/24
+	// shrinks to /25: its addresses would be deleted and re-added) is not
+	// used: the set is rebuilt staged (D22).
+	rs.Sets[2].Elements = pfx("192.0.2.0/25", "198.51.101.0/24")
+	k.calls = nil
+	if err := a.Apply(ctx, rs); err != nil {
+		t.Fatal(err)
+	}
+	st = a.LastApplyStats()
+	if st.Mode != ModeFull || st.Transactions != 4 || !reflect.DeepEqual(st.RebuiltSets, []string{"list_bad_v4"}) ||
+		!strings.Contains(st.Reason, "delta deletes 192.0.2.0-192.0.2.255 and adds 192.0.2.0-192.0.2.127, which overlap (D22)") {
+		t.Fatalf("overlap: stats %+v", st)
+	}
+	checkInEffect(t, a, rs)
+	checkElementsExact(t, k, rs)
 }
 
 // checkElementsExact asserts that the fake kernel's named sets hold exactly

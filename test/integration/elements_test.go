@@ -499,7 +499,7 @@ func TestStructureChangeTakesFullPath(t *testing.T) {
 		rs := buildRuleset(safe, web)
 		rs.Sets[0].Comment = "managed by nfsync"
 		mustApply(t, a, rs)
-		rs.Sets[0].Elements = pfx("192.0.2.0/25")
+		rs.Sets[0].Elements = pfx("192.0.2.0/24", "198.51.100.0/25") // added, disjoint: a delta (D22)
 		mustApply(t, a, rs)
 		expectElementUpdate(t, a)
 		expectInEffect(t, a, rs)
@@ -572,8 +572,10 @@ func TestElementSyncTiming(t *testing.T) {
 		reason  string
 	}
 	const mem, kern = nftables.PlannedMemory, nftables.PlannedKernel
+	const overlapRebuild = `set "list_big_deny_v4" rebuilt: delta deletes 30.0.0.0-30.0.`
 	// A /16 in the list, then one address cut out of its middle: one
-	// interval deleted, 16 added.
+	// interval deleted, 16 overlapping ones added, so the set is rebuilt
+	// (D22), as it is when the /16 is restored.
 	merged := netip.MustParsePrefix("30.0.0.0/16")
 	withMerged := append(slices.Clone(v4), merged)
 	cut := append(slices.Clone(v4), cutOut(merged, netip.MustParseAddr("30.0.128.5"))...)
@@ -594,8 +596,8 @@ func TestElementSyncTiming(t *testing.T) {
 		{"one v4 prefix added", e100, bigRuleset(join(v4, v6)), nftables.ModeElements, mem, ""},
 		{"one v4 prefix replaced", e100, bigRuleset(join(replaced(1), v6)), nftables.ModeElements, mem, ""},
 		{"one v4 /16 added", e100, bigRuleset(join(withMerged, v6)), nftables.ModeElements, mem, ""},
-		{"one /32 cut out of the /16", e100, bigRuleset(join(cut, v6)), nftables.ModeElements, mem, ""},
-		{"the /16 restored", e100, bigRuleset(join(withMerged, v6)), nftables.ModeElements, mem, ""},
+		{"one /32 cut out of the /16 (rebuild, D22)", e100, bigRuleset(join(cut, v6)), nftables.ModeFull, mem, overlapRebuild},
+		{"the /16 restored (rebuild, D22)", e100, bigRuleset(join(withMerged, v6)), nftables.ModeFull, mem, overlapRebuild},
 		{"one v4 prefix removed (kernel plan)", a, bigRuleset(join(v4[1:], v6)), nftables.ModeElements, kern, ""},
 		{"500 v4 prefixes replaced", e100, bigRuleset(join(replaced(500), v6)), nftables.ModeElements, kern, ""},
 		{"back to the even list", e100, bigRuleset(join(v4, v6)), nftables.ModeElements, mem, ""},
@@ -636,7 +638,8 @@ func TestElementSyncTiming(t *testing.T) {
 		if st.Planned != s.planned || !strings.HasPrefix(st.Reason, s.reason) {
 			t.Fatalf("%s: planned %q reason %q, want %q %q", s.name, st.Planned, st.Reason, s.planned, s.reason)
 		}
-		if i > 0 && st.RebuiltSets != nil {
+		if rebuild := s.reason == overlapRebuild; i > 0 && (st.RebuiltSets != nil) != rebuild ||
+			rebuild && (len(st.RebuiltSets) != 1 || st.Transactions != 4) {
 			t.Fatalf("%s: rebuilt sets %v (stats %+v)", s.name, st.RebuiltSets, st)
 		}
 		lines = append(lines, fmt.Sprintf("%-48s %-8s %-6s %8v (read %v) sets=%d rebuilt=%d txs=%d written=%d deleted=%d",
@@ -861,6 +864,12 @@ func TestElementDeltaKernelShapes(t *testing.T) {
 		}
 		return rs
 	}
+	deltas, rebuilds := 0, 0
+	defer func() {
+		if deltas == 0 || rebuilds == 0 {
+			t.Errorf("%d deltas, %d rebuilds: the shapes should exercise both", deltas, rebuilds)
+		}
+	}()
 	for _, forget := range []bool{false, true} {
 		a := newApplier(t, nftables.Options{NetNSFd: ns.fd, KernelRelease: forceDeltas})
 		mustApply(t, a, build(states[len(states)-1]))
@@ -875,8 +884,18 @@ func TestElementDeltaKernelShapes(t *testing.T) {
 			}
 			got := a.LastApplyStats()
 			timeout := st.exp != nil
-			if timeout == prevTimeout && (got.Mode != nftables.ModeElements || got.RebuiltSets != nil) {
-				t.Fatalf("forget=%v state %d: stats %+v, want a delta", forget, i, got)
+			// A delta, or (when the deleted and added intervals overlap,
+			// D22) a staged rebuild of the sets concerned.
+			delta := got.Mode == nftables.ModeElements && got.RebuiltSets == nil
+			rebuild := got.Mode == nftables.ModeFull && got.RebuiltSets != nil && got.Transactions == 4 && strings.Contains(got.Reason, "overlap (D22)")
+			if timeout == prevTimeout && !delta && !rebuild {
+				t.Fatalf("forget=%v state %d: stats %+v, want a delta or an overlap rebuild", forget, i, got)
+			}
+			if timeout == prevTimeout && delta {
+				deltas++
+			}
+			if rebuild {
+				rebuilds++
 			}
 			prevTimeout = timeout
 			expectInEffect(t, a, rs)
@@ -886,8 +905,8 @@ func TestElementDeltaKernelShapes(t *testing.T) {
 				}
 			}
 			if i == 12 {
-				// The same interval with a new expiry: deleted and re-added.
-				if got.ElementsDeleted != 1 || got.ElementsWritten != 2 {
+				// The same interval with a new expiry: rebuilt (D22).
+				if !reflect.DeepEqual(got.RebuiltSets, []string{"list_web_deny_v4"}) {
 					t.Fatalf("forget=%v expiry change: stats %+v", forget, got)
 				}
 				left := kernelTimeLeft(t, ns, "list_web_deny_v4", netip.MustParseAddr("10.99.0.3"))
@@ -924,16 +943,17 @@ func TestElementDeltaKernelMismatch(t *testing.T) {
 	expectInEffect(t, a, rs("10.0.0.3/32"))
 
 	// A merged range by hand: the prefixes read back are unchanged
-	// (10.0.0.0/31 + 10.0.0.2/32), the kernel holds one interval.
+	// (10.0.0.0/31 + 10.0.0.2/32), the kernel holds one interval. It goes
+	// and 10.0.0.8 comes (disjoint, so a delta, D22).
 	mustApply(t, a, rs())
 	nftCLI(t, ns, "add", "element", "inet", "nfsync", "list_web_deny_v4", "{ 10.0.0.0-10.0.0.2 }")
 	a.ForgetState()
-	mustApply(t, a, rs("10.0.0.0/31", "10.0.0.2/32", "10.0.0.8/32"))
+	mustApply(t, a, rs("10.0.0.8/32"))
 	st = expectMode(t, a, nftables.ModeElements)
-	if st.Planned != nftables.PlannedKernel || st.RebuiltSets != nil || st.ElementsDeleted != 1 || st.ElementsWritten != 4 {
+	if st.Planned != nftables.PlannedKernel || st.RebuiltSets != nil || st.ElementsDeleted != 1 || st.ElementsWritten != 2 {
 		t.Fatalf("stats %+v", st)
 	}
-	want := rs("10.0.0.0/31", "10.0.0.2/32", "10.0.0.8/32")
+	want := rs("10.0.0.8/32")
 	expectInEffect(t, a, want)
 	if g, w := kernelElems(t, ns, "list_web_deny_v4"), encodedElems(want.Sets[slices.IndexFunc(want.Sets, func(s ir.Set) bool { return s.Name == "list_web_deny_v4" })].Elements); !slices.Equal(g, w) {
 		t.Fatalf("set holds\n%q\nwant\n%q", g, w)

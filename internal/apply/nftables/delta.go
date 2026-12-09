@@ -61,13 +61,18 @@ import (
 // TestDiagLeak (shapes J and K) and TestDatapathNeverOpensDuringUpdates
 // ("small deltas", "element updates") check this against packets.
 //
-// An expiry change deletes and re-adds the same interval (same keys) in one
-// batch. That is kept: the same-key boundary churn of J and "small deltas"
-// (the always-denied address's own /32 re-added with a new expiry, and its
-// interval's end key deleted and re-added as it is merged and split) never
-// let a packet through on any kernel measured (5.14-7.3), whereas routing
-// every expiry change to a rebuild would turn a routine update into a full
-// replace.
+// A delta whose deleted intervals overlap its added intervals in address
+// space (spec decision D22) is not used either: the set is rebuilt. That is
+// an expiry change (the same interval deleted and re-added with its new
+// timeout), and any merge, split or reshape of a range (an address covered
+// by an old interval and by a new one). On 6.1 and 6.8 TestDatapathNever-
+// OpensDuringUpdates "small deltas", which does exactly that to the
+// always-denied address C's interval, let 1 of ~26,000 packets from C
+// through in some runs: a datapath lookup during the commit can apparently
+// miss both the old and the new interval. Only addresses covered by both the
+// old and the new contents can be harmed that way, so deltas that only add,
+// only remove, or add and remove disjoint intervals (sharing at most a
+// boundary key, as TestDiagLeak J does) are kept.
 
 // Kernels before 5.0 (spec decision D21). On EL8's 4.18, element deltas
 // next to a live address let 1-2 of ~25,000 packets of an always-denied
@@ -92,8 +97,10 @@ func deltaPolicy(rel string) bool {
 	return major >= 5
 }
 
-// kernelRelease returns the running kernel's release ("" if unknown).
-func kernelRelease() string {
+// kernelRelease returns the running kernel's release ("" if unknown). A
+// variable so that the package's unit tests never depend on the host
+// kernel (TestMain pins it).
+var kernelRelease = func() string {
 	var u unix.Utsname
 	if err := unix.Uname(&u); err != nil {
 		return ""
@@ -314,6 +321,9 @@ func planDelta(old []interval, oldZero bool, want ir.Set, tolerance time.Duratio
 // whatever their number (D19: never flush and refill). oldZero / wantZero:
 // the leading zero end element is in the kernel / wanted.
 func encodeDelta(gone, adds []interval, oldZero, wantZero bool, fam ir.Family, now time.Time) setDelta {
+	if i, j, ok := firstOverlap(gone, adds); ok {
+		return setDelta{rebuild: true, why: fmt.Sprintf("delta deletes %s and adds %s, which overlap (D22)", gone[i], adds[j])}
+	}
 	d := setDelta{delN: len(gone), addN: len(adds)}
 	zero := make([]byte, familyKeyLen(fam))
 	if !oldZero && wantZero {
@@ -329,6 +339,34 @@ func encodeDelta(gone, adds []interval, oldZero, wantZero bool, fam ir.Family, n
 		d.add = append(d.add, adds[i].elems(true, now)...)
 	}
 	return d
+}
+
+// firstOverlap returns the first pair of intervals of a and b (each sorted
+// by start, without overlaps among themselves) that share an address.
+// Intervals that only touch (one ends right before the other starts) do not
+// overlap.
+func firstOverlap(a, b []interval) (int, int, bool) {
+	for i, j := 0, 0; i < len(a) && j < len(b); {
+		switch {
+		case bytes.Compare(a[i].last[:a[i].n], b[j].first[:b[j].n]) < 0:
+			i++
+		case bytes.Compare(b[j].last[:b[j].n], a[i].first[:a[i].n]) < 0:
+			j++
+		default:
+			return i, j, true
+		}
+	}
+	return 0, 0, false
+}
+
+// String formats iv as an address range.
+func (iv interval) String() string {
+	first, _ := netip.AddrFromSlice(iv.first[:iv.n])
+	last, _ := netip.AddrFromSlice(iv.last[:iv.n])
+	if first == last {
+		return first.String()
+	}
+	return first.String() + "-" + last.String()
 }
 
 // familyKeyLen is the key length of an address set of family f.
