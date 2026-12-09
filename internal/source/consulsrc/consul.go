@@ -25,6 +25,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/shadowdao/nfsync/internal/config"
 	"github.com/shadowdao/nfsync/internal/source"
@@ -153,7 +155,11 @@ func NewClient(rawURL string, o Options) (*Client, error) {
 		}
 		rt = t
 	}
-	c.hc = &http.Client{Transport: rt}
+	// Never follow redirects: the ACL token is a custom header, which
+	// net/http forwards to whatever host a redirect names (it only strips
+	// Authorization and cookies), and Consul's KV and txn endpoints do not
+	// redirect. A 3xx is reported as an unexpected status.
+	c.hc = &http.Client{Transport: rt, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	return c, nil
 }
 
@@ -266,10 +272,7 @@ func (c *Client) Token() (string, error) {
 // StatusError turns an unexpected status into an error naming key; 403 and
 // 413 get hints.
 func StatusError(method, key string, r *Response) error {
-	msg := strings.TrimSpace(string(r.Body))
-	if len(msg) > 200 {
-		msg = msg[:200] + "..."
-	}
+	msg := sanitize(r.Body, 200)
 	switch r.Status {
 	case http.StatusForbidden:
 		return fmt.Errorf("consul %s %s: permission denied (HTTP 403: %s); check the ACL token (token_file, %s or %s) and its key_prefix policy",
@@ -281,6 +284,27 @@ func StatusError(method, key string, r *Response) error {
 		return fmt.Errorf("consul %s %s: HTTP %d: %s", method, key, r.Status, msg)
 	}
 	return fmt.Errorf("consul %s %s: HTTP %d", method, key, r.Status)
+}
+
+// sanitize renders an untrusted response body for an error message: at
+// most max bytes, invalid UTF-8 and control characters (newlines included)
+// replaced, so a server cannot forge log lines or terminal escapes.
+func sanitize(body []byte, max int) string {
+	s := strings.TrimSpace(string(body))
+	cut := len(s) > max
+	if cut {
+		s = s[:max]
+	}
+	s = strings.Map(func(r rune) rune {
+		if r == utf8.RuneError || unicode.IsControl(r) {
+			return '?'
+		}
+		return r
+	}, strings.ToValidUTF8(s, "?"))
+	if cut {
+		s += "..."
+	}
+	return s
 }
 
 // ---------------------------------------------------------------------------
@@ -307,16 +331,22 @@ func (s *Source) Client() *Client { return s.c }
 // Fetch implements source.Source. The ETag is the key's ModifyIndex; when
 // it equals lastETag the value is not returned (changed == false).
 func (s *Source) Fetch(ctx context.Context, p, lastETag string) ([]byte, string, bool, error) {
+	return s.FetchLimit(ctx, p, lastETag, 0)
+}
+
+// FetchLimit implements source.LimitedFetcher.
+func (s *Source) FetchLimit(ctx context.Context, p, lastETag string, maxBytes int64) ([]byte, string, bool, error) {
+	max := source.EffectiveLimit(s.c.maxBytes, maxBytes)
 	key, err := s.c.Key(p)
 	if err != nil {
 		return nil, "", false, err
 	}
 	ctx, cancel := context.WithTimeout(ctx, s.c.timeout)
 	defer cancel()
-	r, err := s.c.Do(ctx, http.MethodGet, "/v1/kv/"+key, url.Values{"raw": {""}}, nil, s.c.maxBytes)
+	r, err := s.c.Do(ctx, http.MethodGet, "/v1/kv/"+key, url.Values{"raw": {""}}, nil, max)
 	if err != nil {
 		if errors.Is(err, ErrTooLarge) {
-			return nil, "", false, fmt.Errorf("source: %s exceeds %d bytes", key, s.c.maxBytes)
+			return nil, "", false, fmt.Errorf("source: %s exceeds %d bytes", key, max)
 		}
 		return nil, "", false, fmt.Errorf("source: %w", err)
 	}

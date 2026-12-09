@@ -41,6 +41,12 @@ data "aws_iam_policy_document" "proxy" {
       sid       = "DecryptConfig"
       actions   = ["kms:Decrypt"]
       resources = var.source_kms_key_arns
+      # Only for S3 reads (SSE-KMS), not direct Decrypt calls with the key.
+      condition {
+        test     = "StringLike"
+        variable = "kms:ViaService"
+        values   = ["s3.*"] # s3.<region>.amazonaws.com[.cn]
+      }
     }
   }
   dynamic "statement" {

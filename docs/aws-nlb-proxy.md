@@ -585,6 +585,14 @@ were signed by the release key whose fingerprint the README lists, whatever else
 CI runs the same verification before mirroring the files, and mirrors `nfsync.service` and
 `nfsync-baseline.service` from `packaging/systemd/` at the release tag into `systemd/`.)
 
+`haproxy -c` and `proxy.reload_command` run inside `nfsync.service`'s sandbox: root with only
+`CAP_NET_ADMIN`, no new privileges, read-only file system except `state_dir` and `config_dir`,
+`SystemCallFilter=@system-service`, `MemoryDenyWriteExecute=yes`. The default reload command
+(`systemctl`, which asks PID 1 to do the work) is unaffected; a custom command that writes files,
+needs other capabilities or JIT-compiles code must do so through systemd too, or the unit needs a
+drop-in that loosens exactly what it needs. Files HAProxy's config refers to (certificates) must be
+readable by root without `CAP_DAC_OVERRIDE` for `haproxy -c` to pass.
+
 ### Agent config (`agent.json`)
 
 ```json

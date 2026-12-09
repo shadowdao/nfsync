@@ -48,6 +48,12 @@ var localOnlyKeys = map[string]bool{
 	"table_name":               true,
 }
 
+// MaxManifestSize caps a manifest (config.json). The agent downloads the
+// manifest before its signature is checked, so this bounds what a hostile
+// source can make it buffer; `nfsync build` refuses to write a larger one.
+// Lists are separate files, so even a large proxy stanza stays far below it.
+const MaxManifestSize = 16 << 20
+
 // ParseManifest decodes a manifest strictly: plain JSON only, no unknown or
 // duplicate keys at any depth, correct types, required fields present
 // (schema_version, version, environment, expires, and the required fields

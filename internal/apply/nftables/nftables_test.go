@@ -498,6 +498,10 @@ func TestValidate(t *testing.T) {
 		{"unknown icmp", func(rs *ir.Ruleset) { rs.Chains[1].Rules[2].Match.ICMPTypes = []string{"bogus"} }, "unknown icmp type"},
 		{"unknown ct state", func(rs *ir.Ruleset) { rs.Chains[1].Rules[8].Match.CtStates = []string{"bogus"} }, "unknown ct state"},
 		{"comment too long", func(rs *ir.Ruleset) { rs.Chains[1].Rules[0].Comment = strings.Repeat("x", 129) }, "comment longer"},
+		// nft -c text injection (render.Text quotes without escapes).
+		{"comment with quote", func(rs *ir.Ruleset) { rs.Chains[1].Rules[0].Comment = "x\" ; delete table inet other #" }, "quote, backslash or control"},
+		{"comment with newline", func(rs *ir.Ruleset) { rs.Chains[1].Rules[0].Comment = "x\ninclude \"/etc/shadow\"" }, "quote, backslash or control"},
+		{"iif with quote", func(rs *ir.Ruleset) { rs.Chains[1].Rules[0].Match.IIF = "l\"o" }, "quote, backslash or control"},
 		{"policy on regular chain", func(rs *ir.Ruleset) { rs.Chains[1].Policy = ir.Drop }, "cannot have a policy"},
 	}
 	for _, tc := range tests {

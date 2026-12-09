@@ -2,7 +2,7 @@
   "environment": "prod",
   "source": { "type": "http", "url": "https://config.example.com/nfsync/prod" },
   "trigger": { "type": "pull", "interval": "2m", "jitter_percent": 10 },
-  "signing": { "public_keys": [ { "key_id": "ci-2026", "public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" } ] },
+  "signing": { "public_keys": [ { "key_id": "ci-2026", "public_key": "aGjDPV9rXjSHAPoTtWr0m343wGam9rknFB0nDaTgFXE=" } ] },
   "safe_list": [
     { "name": "ssh", "proto": "tcp", "ports": [22], "sources": ["10.0.0.0/8", "2001:db8::/32"] },
     { "name": "lb-health", "proto": "tcp", "ports": [9180], "sources": ["192.0.2.10"] }

@@ -34,7 +34,7 @@ On every pass the agent:
 
 1. Fetches `config.json` (skipped cheaply if unchanged) and its detached signature `config.json.sig`.
 2. Verifies the ed25519 signature **before** parsing anything, then checks the environment name, the
-   expiry date and that the version is not older than the last applied one.
+   expiry date and that the version is not older than the last applied one (nor the same version with different content).
 3. Downloads only the lists whose sha256 it doesn't already have, and checks each hash.
 4. Validates everything (unknown fields, missing lists, empty allow lists, overlapping ports, ...).
 5. Renders the ruleset and applies it to the kernel in one atomic transaction.
@@ -198,9 +198,9 @@ nfsync status                                               # what the running a
 |---|---|
 | `nfsync run [--once]` | The agent: reconcile on a timer (or once), serve `/healthz` and `/status`, repair drift. |
 | `nfsync apply-baseline` | Early-boot oneshot: last-known-good if valid, otherwise drop-all plus the safe list. |
-| `nfsync status` | Print the local agent's `/status`. |
+| `nfsync status` | Print the local agent's `/status` (from `$NFSYNC_LISTEN`, default `127.0.0.1:9180`). |
 | `nfsync healthcheck [--live]` | Container probes: exit 0 iff `/healthz` is 200 (`--live`: the agent answers at all). |
-| `nfsync delete-table` | Uninstall: delete the agent's table (`--table-name`, default `nfsync`) and nothing else. Stop the agent first. |
+| `nfsync delete-table` | Uninstall: delete the agent's table (`--table-name`, default `nfsync`) and nothing else. Stop the agent first. Refuses a table without nfsync's marker chain unless `--force` is given. |
 | `nfsync validate <config.json>` | Offline validation; checks local list files and hashes too. |
 | `nfsync render <config.json>` | Print the nftables ruleset for a config (or `--baseline`; `--proxy` prints the HAProxy config). |
 | `nfsync keygen` / `sign` / `hash` | Signing keys, detached signatures, list hashes. |

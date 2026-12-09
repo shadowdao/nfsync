@@ -47,6 +47,33 @@ First public release.
 - AWS: Packer template for an AL2023 proxy AMI, Terraform module for NLB -> proxy hosts -> service,
   and a deployment guide (client IP preservation vs PROXY protocol, sizing, costs, WAF).
 
+### Security hardening (pre-release audit)
+
+A security review before publication tightened several defaults. Configs that loaded in
+pre-release builds may now be refused at startup:
+
+- Weak (small-order) Ed25519 public keys, such as an all-zero placeholder, are refused as trusted
+  keys.
+- `state_dir` and the proxy `config_dir` must be owned by root (or the agent's user) and not
+  group/world-writable, including their parents (sticky directories like `/tmp` are allowed).
+- `nfsync delete-table` refuses a table without nfsync's marker chain unless `--force` is given.
+- HTTPS sources and `publish` no longer follow redirects to plain HTTP; the Consul client follows no
+  redirects (the token is never forwarded).
+- `/status` and logs redact credentials and query strings in URLs; the status listener has full
+  timeouts and logs a warning when bound to a non-loopback address.
+- Commands the agent runs (`haproxy -c`, reload, rollback self-check) no longer inherit Consul or
+  AWS credential variables.
+- systemd units: stricter sandbox; `/etc/nfsync` is mode 0700.
+- A source that keeps serving a manifest past its `expires` (unchanged or `304`) no longer counts as
+  reachable: `max_staleness` applies and `last_error` says so.
+- The manifest is limited to 16 MiB and its signature to 4 KiB while downloading, before
+  verification; `nfsync build` refuses larger manifests.
+- Reusing the last applied `version` with different content is refused (publish with a higher
+  version; `force_version` overrides).
+- `golang.org/x/net` updated to v0.64.0.
+
+The threat model is in [docs/security-model.md](docs/security-model.md).
+
 ### Supported platforms
 
 Tested on Ubuntu 22.04/24.04, Debian 12/13, Amazon Linux 2023, AlmaLinux and Rocky Linux 8 and 9,

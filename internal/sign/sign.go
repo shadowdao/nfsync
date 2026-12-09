@@ -71,7 +71,8 @@ type Verifier struct {
 }
 
 // NewVerifier returns a Verifier trusting keys. It rejects an empty set,
-// empty or duplicate key IDs, and public keys of the wrong length.
+// empty or duplicate key IDs, public keys of the wrong length and weak
+// (small-order) public keys.
 func NewVerifier(keys []Key) (*Verifier, error) {
 	if len(keys) == 0 {
 		return nil, errors.New("sign: no trusted public keys")
@@ -86,6 +87,9 @@ func NewVerifier(keys []Key) (*Verifier, error) {
 		}
 		if len(k.Public) != ed25519.PublicKeySize {
 			return nil, fmt.Errorf("sign: key %q: invalid public key length %d", k.KeyID, len(k.Public))
+		}
+		if IsWeakPublicKey(k.Public) {
+			return nil, fmt.Errorf("sign: key %q: %w", k.KeyID, ErrWeakKey)
 		}
 		m[k.KeyID] = bytes.Clone(k.Public)
 	}

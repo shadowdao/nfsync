@@ -96,11 +96,12 @@ func LoadRelease(ctx context.Context, loc string, o SourceOptions) (*Release, er
 	if ua == "" {
 		ua = "nfsync"
 	}
-	cache, err := open.NewCache(ctx, o.sourceConfig(loc), open.Options{UserAgent: ua})
+	cfg := o.sourceConfig(loc)
+	cache, err := open.NewCache(ctx, cfg, open.Options{UserAgent: ua})
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", loc, err)
 	}
-	raw, _, _, err := cache.Main().Fetch(ctx, ManifestName, "")
+	raw, _, _, err := source.FetchMax(ctx, cache.Main(), ManifestName, "", config.MaxManifestSize)
 	if errors.Is(err, source.ErrNotFound) {
 		return nil, fmt.Errorf("%s: %w (%s missing)", loc, ErrNoRelease, ManifestName)
 	}
@@ -117,7 +118,7 @@ func LoadRelease(ctx context.Context, loc string, o SourceOptions) (*Release, er
 	}
 	for _, name := range sortedKeys(m.Filter.Lists) {
 		ref := m.Filter.Lists[name]
-		data, err := fetchList(ctx, cache, ref)
+		data, err := fetchList(ctx, cache, cfg.Type, ref)
 		if err != nil {
 			return nil, fmt.Errorf("%s: list %q: %w", loc, name, err)
 		}
@@ -133,10 +134,19 @@ func LoadRelease(ctx context.Context, loc string, o SourceOptions) (*Release, er
 	return r, nil
 }
 
-func fetchList(ctx context.Context, cache *open.Cache, ref config.ListRef) ([]byte, error) {
+// fetchList reads a list from the release location, or from its source
+// override. The manifest of a remote release is not signature-checked here,
+// so, as on the agent (D12), an override may name a local path only when
+// the release itself is local: a remote document must not make CI read
+// local files.
+func fetchList(ctx context.Context, cache *open.Cache, mainType string, ref config.ListRef) ([]byte, error) {
 	data, _, _, err := cache.Main().Fetch(ctx, ref.Ref, "")
 	if err == nil || ref.Source == "" || !errors.Is(err, source.ErrNotFound) {
 		return data, err
+	}
+	if lower := strings.ToLower(ref.Source); mainType != config.SourceFile &&
+		(strings.HasPrefix(lower, "file://") || !strings.Contains(lower, "://")) {
+		return nil, fmt.Errorf("list source %q: local paths are only allowed when the release location is local", ref.Source)
 	}
 	src, oerr := cache.For(ctx, ref.Source)
 	if oerr != nil {

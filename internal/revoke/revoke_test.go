@@ -452,3 +452,16 @@ func TestDiagEncoding(t *testing.T) {
 		t.Error("short message accepted")
 	}
 }
+
+// TestSafeSourceParsedLikeRenderer: a safe-list source the renderer
+// accepts (surrounding space, host bits) must protect its flows here too,
+// or revocation would kill e.g. the operator's SSH session.
+func TestSafeSourceParsedLikeRenderer(t *testing.T) {
+	for _, src := range []string{" 192.0.2.0/24 ", "192.0.2.7/24", " 192.0.2.9", "::ffff:192.0.2.9"} {
+		v := view(config.PolicyAllowListed, nil, nil, render.Enforcing, map[string]lists.List{})
+		v.SafeList[0].Sources = []string{src}
+		if got, _ := newEvaluator(v).verdict(addr("192.0.2.9"), ProtoTCP, 443); got != Safe {
+			t.Errorf("source %q: verdict %v, want safe", src, got)
+		}
+	}
+}

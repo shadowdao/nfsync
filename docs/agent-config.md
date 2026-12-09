@@ -69,16 +69,16 @@ the baseline ruleset or the configuration errors. The JSON Schema is `nfsync sch
 | `trigger.type` | `NFSYNC_TRIGGER_TYPE` | `pull` | `pull`: reconcile on a timer. `static`: once at start (keeps serving `/status` and repairing drift). `watch`: reconcile as soon as the manifest changes, using Consul blocking queries, plus every `interval`; only valid with a `consul` source (any other source type is a config error). See [consul.md](sources/consul.md#watch-trigger). |
 | `trigger.interval` | `NFSYNC_TRIGGER_INTERVAL` | `60s` (`5m` for `watch`) | Time between passes. For `watch`: the longest time between two full reconciles, which also bounds the blocking query's wait (at most `10m`). |
 | `trigger.jitter_percent` | `NFSYNC_TRIGGER_JITTER_PERCENT` | `20` | Randomize each interval by ± this percent, so a fleet doesn't hit the source in lockstep. Not used by `watch`. |
-| `signing.public_keys` | `NFSYNC_PUBLIC_KEYS` (`id:base64,...`) / `--public-key id:base64` | **required** | Trusted ed25519 keys. List several to rotate keys without downtime. |
+| `signing.public_keys` | `NFSYNC_PUBLIC_KEYS` (`id:base64,...`) / `--public-key id:base64` | **required** | Trusted ed25519 keys. List several to rotate keys without downtime. Weak (small-order) keys such as 32 zero bytes are refused: anyone could sign for them. |
 | `safe_list` | `NFSYNC_SAFE_LIST` / `--safe-list` | none | Permanent guardrails, see below. |
 | `default_inbound` | `NFSYNC_DEFAULT_INBOUND` / `--default-inbound` | `drop` | Traffic to the host that matches no safe-list entry, policy or established flow: `drop` or `accept`. |
 | `allow_fail_open` | `NFSYNC_ALLOW_FAIL_OPEN` | `false` | If `false`, a manifest asking for `on_failure: "open"` is rejected. |
-| `state_dir` | `NFSYNC_STATE_DIR` / `--state-dir` | `/var/lib/nfsync` | Last-known-good bundle and list cache (created `0700`). |
+| `state_dir` | `NFSYNC_STATE_DIR` / `--state-dir` | `/var/lib/nfsync` | Last-known-good bundle and list cache (created `0700`). It, its parents and any symlinks on the way must be owned by root (or the agent's user) and not writable by group or others (parents may be sticky, like `/tmp`); otherwise the agent refuses to start (D23). |
 | `table_name` | `NFSYNC_TABLE_NAME` / `--table-name` | `nfsync` | The one nftables table (`inet` family) the agent owns. |
-| `listen` | `NFSYNC_LISTEN` / `--listen` | `127.0.0.1:9180` | Address for `/healthz`, `/status` and `/metrics`. |
+| `listen` | `NFSYNC_LISTEN` / `--listen` | `127.0.0.1:9180` | Address for `/healthz`, `/status` and `/metrics`. These endpoints have no authentication: `/status` shows the enforced policies, list sizes and source errors. Bind to a non-loopback address only when the port is reachable from trusted networks alone (e.g. a load balancer's health checks; restrict it with the safe list and security groups). The agent logs a warning when it is not loopback. |
 | `drift_check_interval` | `NFSYNC_DRIFT_CHECK_INTERVAL` | `30s` | How often to check the kernel table is still intact, and re-apply if not. |
 | `allowlist_shrink_percent` | `NFSYNC_ALLOWLIST_SHRINK_PERCENT` | `50` | Reject a config whose allow list shrinks by more than this percent vs. the last applied one **and** by at least 10 entries (small lists routinely change by large percentages). `0` disables. Emptying an allow list is always rejected. |
-| `force_version` | `NFSYNC_FORCE_VERSION` | `false` | Allow applying a lower `version` than the last applied one (emergency rollback). |
+| `force_version` | `NFSYNC_FORCE_VERSION` | `false` | Allow applying a lower `version` than the last applied one (emergency rollback), or the same `version` with different content. |
 | `rollback.window` | `NFSYNC_ROLLBACK_WINDOW` | `30s` | How long to self-check after a structural change before keeping it; `0s` disables the rollback timer. See [Rollback timer](#rollback-timer). |
 | `rollback.check_interval` | `NFSYNC_ROLLBACK_CHECK_INTERVAL` | `5s` | Time between self-checks within the window. |
 | `rollback.command` | `NFSYNC_ROLLBACK_COMMAND` (JSON array, or space-separated words) | none | Extra check: argv list run without a shell; exit status `0` means healthy. |
@@ -246,6 +246,12 @@ The agent needs `CAP_NET_ADMIN`; the shipped systemd units grant only that capab
 while the agent has never been configured (in [proxy mode](proxy-mode.md), also while HAProxy does not
 serve a config rendered by the agent yet). A stale config is still healthy on purpose: during a
 source outage you don't want a load balancer or autoscaling group to replace every node.
+
+`source_last_success` is the last fetch (or Consul watch) that found a new manifest or the enforced
+one, still unexpired. A source that keeps serving a manifest past its `expires` does not update it;
+`last_error` then reads "source serves an expired manifest (version N expired at ...)" and policies
+with `max_staleness` fall to `on_failure` as during an outage. With no contact since the agent
+started, staleness counts from the enforced manifest's `expires` once that has passed.
 
 `GET /status` (or `nfsync status`) returns JSON with `config_version`, `applied_at`,
 `source_last_success`, `stale_seconds`, `enforcement`, `last_error`, per-policy states, per-list

@@ -26,8 +26,12 @@ while [ $# -gt 0 ]; do
 done
 
 install -d -m 0700 /etc/nfsync
+umask 077
 tmp=$(mktemp /etc/nfsync/.agent.json.XXXXXX)
-trap 'rm -f "$tmp"' EXIT
+# Error output also stays in /etc/nfsync: a fixed name in the world-writable
+# /tmp could be pre-created (or symlinked) by a local user.
+errf=$(mktemp /etc/nfsync/.configure.err.XXXXXX)
+trap 'rm -f "$tmp" "$errf"' EXIT
 chmod 0600 "$tmp"
 
 if [ -n "$param" ]; then
@@ -38,10 +42,10 @@ if [ -n "$param" ]; then
 	# The endpoint or the role may not be ready the moment the instance boots.
 	for i in $(seq 1 30); do
 		if aws ssm get-parameter --region "$region" --name "$param" --with-decryption \
-			--query Parameter.Value --output text >"$tmp" 2>/tmp/nfsync-configure.err; then
+			--query Parameter.Value --output text >"$tmp" 2>"$errf"; then
 			break
 		fi
-		[ "$i" = 30 ] && { cat /tmp/nfsync-configure.err >&2; exit 1; }
+		[ "$i" = 30 ] && { cat "$errf" >&2; exit 1; }
 		sleep 10
 	done
 elif [ -n "$src" ]; then
@@ -56,6 +60,7 @@ fi
 python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$tmp" ||
 	{ echo "nfsync-configure: agent config is not valid JSON" >&2; exit 1; }
 mv -f "$tmp" "$dest"
+rm -f "$errf"
 trap - EXIT
 
 # The units' ConditionPathExists is true now. The baseline runs first

@@ -102,6 +102,9 @@ defaults
 	fmt.Fprintf(&b, "    timeout client %s\n", hDur(t.Client, config.DefaultProxyClientTimeout))
 	fmt.Fprintf(&b, "    timeout server %s\n", hDur(t.Server, config.DefaultProxyServerTimeout))
 
+	if err := checkTokens(p); err != nil {
+		return nil, err
+	}
 	backends := map[string]bool{}
 	for _, be := range p.Backends {
 		backends[be.Name] = true
@@ -194,6 +197,45 @@ defaults
 	c.Files[ConfigFile] = b.Bytes()
 	c.Hash = hashFiles(c.Files)
 	return c, nil
+}
+
+// checkTokens re-checks every manifest string that Render writes into
+// haproxy.cfg or uses in a file path. Manifest validation already enforces
+// this; the renderer does not rely on it, because a name with a space,
+// quote or newline would let manifest content add HAProxy directives
+// (e.g. "external-check command" or "lua-load", run as root by
+// `haproxy -c`), and a name with a slash would write outside the config
+// directory. Server addresses are re-parsed by serverAddr.
+func checkTokens(p *config.Proxy) error {
+	bad := func(kind, name string) error {
+		return fmt.Errorf("invalid %s name %q: must match %s", kind, name, config.NamePattern)
+	}
+	for _, be := range p.Backends {
+		if !config.ValidName(be.Name) {
+			return bad("backend", be.Name)
+		}
+		switch be.Balance {
+		case "", config.BalanceRoundRobin, config.BalanceLeastConn, config.BalanceSource:
+		default:
+			return fmt.Errorf("backend %q: invalid balance %q", be.Name, be.Balance)
+		}
+		for _, s := range be.Servers {
+			if !config.ValidName(s.Name) {
+				return bad("server", s.Name)
+			}
+		}
+	}
+	for _, l := range p.Listeners {
+		if !config.ValidName(l.Name) {
+			return bad("listener", l.Name)
+		}
+		for _, n := range l.Lists() {
+			if !config.ValidName(n) {
+				return bad("list", n)
+			}
+		}
+	}
+	return nil
 }
 
 // Paths returns the config's file paths, sorted.

@@ -315,3 +315,74 @@ func TestNewValidatesOptions(t *testing.T) {
 		t.Error(a.ConfigPath())
 	}
 }
+
+// TestApplyRefusesInsecureConfigDir: a config dir (or parent) that others
+// can write would let them make root load a config of their choosing.
+func TestApplyRefusesInsecureConfigDir(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		chmod func(e *fakeEnv) string // returns the path made insecure
+	}{
+		{"dir world-writable", func(e *fakeEnv) string { return e.dir }},
+		{"dir group-writable", func(e *fakeEnv) string { return e.dir }},
+		{"parent world-writable", func(e *fakeEnv) string { return filepath.Dir(e.dir) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newFakeEnv(t)
+			if err := os.MkdirAll(e.dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			p := tc.chmod(e)
+			mode := os.FileMode(0o777)
+			if strings.Contains(tc.name, "group") {
+				mode = 0o775
+			}
+			if err := os.Chmod(p, mode); err != nil {
+				t.Fatal(err)
+			}
+			c := testConfig(t, "s1")
+			if err := e.a.Validate(context.Background(), c); err == nil || !strings.Contains(err.Error(), "writable by group or others") {
+				t.Fatalf("Validate: got %v, want insecure dir error", err)
+			}
+			if _, err := e.a.Apply(context.Background(), c); err == nil || !strings.Contains(err.Error(), "writable by group or others") {
+				t.Fatalf("Apply: got %v, want insecure dir error", err)
+			}
+			if got := e.reloads(); len(got) != 0 {
+				t.Fatalf("reloaded: %v", got)
+			}
+		})
+	}
+}
+
+func TestApplyAllowsStickyParent(t *testing.T) {
+	e := newFakeEnv(t)
+	if err := os.MkdirAll(filepath.Dir(e.dir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Dir(e.dir), 0o777|os.ModeSticky); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.a.Apply(context.Background(), testConfig(t, "s1")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestApplyRefusesSymlinkedDirToInsecureTarget(t *testing.T) {
+	e := newFakeEnv(t)
+	target := filepath.Join(t.TempDir(), "open")
+	if err := os.Mkdir(target, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(target, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(e.dir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, e.dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.a.Apply(context.Background(), testConfig(t, "s1")); err == nil || !strings.Contains(err.Error(), "writable by group or others") {
+		t.Fatalf("got %v, want insecure dir error", err)
+	}
+}

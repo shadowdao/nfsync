@@ -75,13 +75,18 @@ type Agent struct {
 
 	mu           sync.Mutex
 	manifestETag string
-	current      *desired    // last successfully applied desired state (nil = baseline)
-	applied      *ir.Ruleset // last ruleset written to the kernel
-	generation   uint64
-	sourceOK     time.Time // last successful contact with the source
-	lastSizes    map[string]int
-	listStatus   map[string]report.ListStatus // by list name, from the last apply
-	view         *appliedView                 // what a.applied enforces, for revocation (nil = baseline)
+	// etagVersion and etagExpires describe the manifest manifestETag
+	// belongs to: a source that keeps serving it (unchanged, 304) is only
+	// counted as contact until it expires (see confirmSource).
+	etagVersion uint64
+	etagExpires time.Time
+	current     *desired    // last successfully applied desired state (nil = baseline)
+	applied     *ir.Ruleset // last ruleset written to the kernel
+	generation  uint64
+	sourceOK    time.Time // last successful contact with the source
+	lastSizes   map[string]int
+	listStatus  map[string]report.ListStatus // by list name, from the last apply
+	view        *appliedView                 // what a.applied enforces, for revocation (nil = baseline)
 
 	// rejected holds manifests (sha256 of their bytes) that failed the
 	// rollback self-check; they are not applied again. Memory only: a
@@ -203,7 +208,8 @@ func (a *Agent) reconcilePass(ctx context.Context) error {
 	}
 	err := a.reconcileLocked(ctx)
 	if err != nil {
-		a.d.Log.Error("reconcile failed", "err", err)
+		// Fetch errors can embed source URLs (query strings, user names).
+		a.d.Log.Error("reconcile failed", "err", report.Redact(err.Error()))
 		a.d.Reporter.SetError(err)
 	}
 	// Staleness may have changed policy states even when nothing new arrived.
@@ -229,39 +235,43 @@ func (a *Agent) reconcileLocked(ctx context.Context) error {
 		return errors.New("no source configured")
 	}
 	name := a.manifestName()
-	data, etag, changed, err := a.d.Source.Fetch(ctx, name, a.manifestETag)
+	// The manifest and signature are not verified yet: fetch them with
+	// their own small limits, not the per-object limit meant for lists.
+	data, etag, changed, err := source.FetchMax(ctx, a.d.Source, name, a.manifestETag, config.MaxManifestSize)
 	if err != nil {
 		return fmt.Errorf("fetch %s: %w", name, err)
 	}
 	if !changed && a.current != nil {
-		a.markSourceOK()
-		return nil
+		return a.confirmSource(a.etagVersion, a.etagExpires)
 	}
 	if !changed {
 		// Conditional fetch said unchanged but we have nothing applied:
 		// fetch unconditionally.
-		if data, etag, _, err = a.d.Source.Fetch(ctx, name, ""); err != nil {
+		if data, etag, _, err = source.FetchMax(ctx, a.d.Source, name, "", config.MaxManifestSize); err != nil {
 			return fmt.Errorf("fetch %s: %w", name, err)
 		}
 	}
-	sig, _, _, err := a.d.Source.Fetch(ctx, name+SignatureSuffix, "")
+	sig, _, _, err := source.FetchMax(ctx, a.d.Source, name+SignatureSuffix, "", sign.MaxSignatureFileSize)
 	if err != nil {
 		return fmt.Errorf("fetch %s%s: %w", name, SignatureSuffix, err)
 	}
 	if a.current != nil && bytes.Equal(data, a.current.manifestRaw) && bytes.Equal(sig, a.current.sigRaw) {
-		a.manifestETag = etag
-		a.markSourceOK()
-		return nil
+		m := a.current.manifest
+		a.setETag(etag, m.Version, m.Expires)
+		return a.confirmSource(m.Version, m.Expires)
 	}
 
 	sha := lists.SHA256Hex(data)
 	if r, ok := a.rejected[sha]; ok {
 		// Remember the ETag so an unchanged source stays a cheap no-op;
 		// the rollback stays visible in last_error and last_rollback.
-		a.manifestETag = etag
-		a.markSourceOK()
-		return fmt.Errorf("manifest version %d (sha256 %s) was rolled back at %s (%s); waiting for a new manifest",
+		a.setETag(etag, r.version, r.expires)
+		rerr := fmt.Errorf("manifest version %d (sha256 %s) was rolled back at %s (%s); waiting for a new manifest",
 			r.version, sha, r.at.Format(time.RFC3339), r.reason)
+		if err := a.confirmSource(r.version, r.expires); err != nil {
+			return fmt.Errorf("%v; %w", err, rerr)
+		}
+		return rerr
 	}
 
 	des, err := a.verifyNew(ctx, data, sig)
@@ -309,9 +319,33 @@ func (a *Agent) reconcileLocked(ctx context.Context) error {
 	if err := a.d.Store.PruneLists(keep); err != nil {
 		a.d.Log.Warn("prune list cache", "err", err)
 	}
-	a.manifestETag = etag
+	a.setETag(etag, des.manifest.Version, des.manifest.Expires)
 	a.d.Reporter.Update(func(s *report.Status) { s.LastError = ""; s.LastErrorAt = nil })
 	a.d.Log.Info("applied config", "version", des.manifest.Version, "warnings", len(des.warnings))
+	return nil
+}
+
+// setETag remembers the ETag of the manifest the source serves, with that
+// manifest's version and expiry.
+func (a *Agent) setETag(etag string, version uint64, expires time.Time) {
+	a.manifestETag, a.etagVersion, a.etagExpires = etag, version, expires
+}
+
+// confirmSource is called when the source still serves a manifest that is
+// already known (unchanged, 304, the same bytes, or a rejected one), with
+// that manifest's version and expiry. It counts as source contact for
+// max_staleness only while the manifest has not expired. Otherwise whoever
+// controls the source (or the path to it) could keep serving the current
+// manifest, or answer 304, after its expires and so freeze the agent on it
+// indefinitely without it ever becoming stale. A new manifest is refused
+// once expired (ValidateManifest), so an expired one being re-confirmed is
+// treated the same: no contact, and an error in last_error.
+func (a *Agent) confirmSource(version uint64, expires time.Time) error {
+	if !expires.After(a.d.Now()) {
+		return fmt.Errorf("source serves an expired manifest (version %d expired at %s); not counted as source contact, so max_staleness applies",
+			version, expires.UTC().Format(time.RFC3339))
+	}
+	a.markSourceOK()
 	return nil
 }
 
@@ -325,16 +359,16 @@ func (a *Agent) markSourceOK() {
 // nothing (the watch trigger's blocking query reporting no change). It
 // counts for staleness only when etag is the ETag of the manifest last
 // fetched and accepted, i.e. the source still serves what is enforced; an
-// unchanged but rejected manifest does not refresh it. It reports whether
-// the contact was recorded.
+// unchanged but rejected manifest does not refresh it, nor does one whose
+// expires has passed (see confirmSource; the next reconcile pass reports
+// it). It reports whether the contact was recorded.
 func (a *Agent) SourceContact(etag string) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.current == nil || etag == "" || etag != a.manifestETag {
 		return false
 	}
-	a.markSourceOK()
-	return true
+	return a.confirmSource(a.etagVersion, a.etagExpires) == nil
 }
 
 // verifyNew verifies a freshly fetched manifest: signature first (before any
@@ -359,11 +393,12 @@ func (a *Agent) verifyNew(ctx context.Context, data, sig []byte) (*desired, erro
 	if err != nil {
 		return nil, fmt.Errorf("manifest: %w", err)
 	}
-	last, haveLast, err := a.d.Store.LastVersion()
+	last, haveLast, err := a.d.Store.LastApplied()
 	if err != nil {
 		return nil, fmt.Errorf("state: %w", err)
 	}
-	if err := state.CheckVersion(last, haveLast, m.Version, a.d.Config.ForceVersion); err != nil {
+	next := state.Applied{Version: m.Version, ManifestSHA256: lists.SHA256Hex(data)}
+	if err := state.CheckVersion(last, haveLast, next, a.d.Config.ForceVersion); err != nil {
 		return nil, err
 	}
 	des := &desired{manifest: m, manifestRaw: data, sigRaw: sig, warnings: warnings,
@@ -603,11 +638,20 @@ func (a *Agent) renderInput(des *desired) (render.Input, []report.PolicyStatus, 
 	if des.manifest.Filter == nil {
 		return in, statuses, enforcement
 	}
+	// Staleness counts from the last source contact. With none since the
+	// agent started (last-known-good restored, source unreachable or
+	// serving only an expired manifest), it counts from the expiry of the
+	// enforced manifest once that has passed: no contact can have confirmed
+	// it since.
+	ref := a.sourceOK
+	if exp := des.manifest.Expires; ref.IsZero() && !exp.IsZero() && !exp.After(now) {
+		ref = exp
+	}
 	for _, p := range des.manifest.Filter.Policies {
 		st := render.Enforcing
 		label := "enforcing"
-		if p.MaxStaleness != nil && p.MaxStaleness.Duration > 0 && !a.sourceOK.IsZero() &&
-			now.Sub(a.sourceOK) > p.MaxStaleness.Duration {
+		if p.MaxStaleness != nil && p.MaxStaleness.Duration > 0 && !ref.IsZero() &&
+			now.Sub(ref) > p.MaxStaleness.Duration {
 			if p.OnFailure == config.FailOpen && a.d.Config.AllowFailOpen {
 				st, label = render.FailedOpen, "failed_open"
 				enforcement = report.EnforcementOpen

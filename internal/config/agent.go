@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/shadowdao/nfsync/internal/sign"
 )
 
 // Agent config defaults (spec 4.1 and D7).
@@ -905,6 +907,9 @@ func DecodePublicKey(k PublicKey) (ed25519.PublicKey, error) {
 	}
 	if len(b) != ed25519.PublicKeySize {
 		return nil, fmt.Errorf("ed25519 public key must be %d bytes, got %d", ed25519.PublicKeySize, len(b))
+	}
+	if sign.IsWeakPublicKey(b) {
+		return nil, sign.ErrWeakKey
 	}
 	return ed25519.PublicKey(b), nil
 }

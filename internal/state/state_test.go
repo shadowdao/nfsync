@@ -309,29 +309,57 @@ func TestPruneLists(t *testing.T) {
 }
 
 func TestCheckVersion(t *testing.T) {
+	const a, b = "aaaa", "bbbb" // manifest hashes
 	tests := []struct {
 		last     uint64
+		lastSHA  string
 		haveLast bool
 		next     uint64
+		nextSHA  string
 		force    bool
-		ok       bool
+		want     error // nil: accepted
 	}{
-		{0, false, 1, false, true},
-		{0, false, 0, false, true},
-		{100, false, 1, false, true}, // no last: anything goes
-		{5, true, 6, false, true},
-		{5, true, 5, false, true}, // re-apply
-		{5, true, 4, false, false},
-		{5, true, 4, true, true},
-		{5, true, 0, false, false},
+		{0, "", false, 1, a, false, nil},
+		{0, "", false, 0, a, false, nil},
+		{100, a, false, 1, b, false, nil}, // no last: anything goes
+		{5, a, true, 6, b, false, nil},
+		{5, a, true, 5, a, false, nil},      // re-apply of the same manifest
+		{5, a, true, 5, "AAAA", false, nil}, // hash case does not matter
+		{5, a, true, 5, b, false, ErrVersionReused},
+		{5, a, true, 5, b, true, nil},   // local force
+		{5, "", true, 5, b, false, nil}, // no recorded hash: accept and record
+		{5, a, true, 4, a, false, ErrRollback},
+		{5, a, true, 4, b, true, nil},
+		{5, a, true, 0, b, false, ErrRollback},
 	}
 	for _, tt := range tests {
-		err := CheckVersion(tt.last, tt.haveLast, tt.next, tt.force)
-		if (err == nil) != tt.ok {
-			t.Errorf("CheckVersion(%d,%v,%d,%v) = %v", tt.last, tt.haveLast, tt.next, tt.force, err)
+		err := CheckVersion(Applied{tt.last, tt.lastSHA}, tt.haveLast, Applied{tt.next, tt.nextSHA}, tt.force)
+		if (err == nil) != (tt.want == nil) || (err != nil && !errors.Is(err, tt.want)) {
+			t.Errorf("CheckVersion(%d/%s,%v,%d/%s,%v) = %v, want %v", tt.last, tt.lastSHA, tt.haveLast, tt.next, tt.nextSHA, tt.force, err, tt.want)
 		}
-		if err != nil && !errors.Is(err, ErrRollback) {
-			t.Errorf("error does not wrap ErrRollback: %v", err)
-		}
+	}
+}
+
+// LastApplied returns the committed version with its manifest hash, so a
+// restarted agent still knows which bytes a version stands for.
+func TestLastApplied(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := s.LastApplied(); ok || err != nil {
+		t.Fatalf("empty store: ok %v err %v", ok, err)
+	}
+	m := []byte(`{"version":9}`)
+	if err := s.Save(Bundle{Manifest: m, Signature: []byte("sig"), Version: 9}); err != nil {
+		t.Fatal(err)
+	}
+	s2, err := Open(s.Dir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	last, ok, err := s2.LastApplied()
+	if err != nil || !ok || last.Version != 9 || last.ManifestSHA256 != sha256Hex(m) {
+		t.Fatalf("LastApplied = %+v %v %v", last, ok, err)
 	}
 }

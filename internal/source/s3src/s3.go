@@ -143,6 +143,12 @@ func (s *Source) Client() *s3.Client { return s.client }
 
 // Fetch implements source.Source.
 func (s *Source) Fetch(ctx context.Context, p, lastETag string) ([]byte, string, bool, error) {
+	return s.FetchLimit(ctx, p, lastETag, 0)
+}
+
+// FetchLimit implements source.LimitedFetcher.
+func (s *Source) FetchLimit(ctx context.Context, p, lastETag string, maxBytes int64) ([]byte, string, bool, error) {
+	max := source.EffectiveLimit(s.maxBytes, maxBytes)
 	rel, err := file.CleanRel(p)
 	if err != nil {
 		return nil, "", false, err
@@ -160,15 +166,15 @@ func (s *Source) Fetch(ctx context.Context, p, lastETag string) ([]byte, string,
 		return s.fetchErr(key, rel, lastETag, err)
 	}
 	defer out.Body.Close()
-	if n := aws.ToInt64(out.ContentLength); n > s.maxBytes {
-		return nil, "", false, fmt.Errorf("source: %s is %d bytes, over the %d byte limit", rel, n, s.maxBytes)
+	if n := aws.ToInt64(out.ContentLength); n > max {
+		return nil, "", false, fmt.Errorf("source: %s is %d bytes, over the %d byte limit", rel, n, max)
 	}
-	data, err := io.ReadAll(io.LimitReader(out.Body, s.maxBytes+1))
+	data, err := io.ReadAll(io.LimitReader(out.Body, max+1))
 	if err != nil {
 		return nil, "", false, fmt.Errorf("source: GET s3://%s/%s: %w", s.bucket, key, err)
 	}
-	if int64(len(data)) > s.maxBytes {
-		return nil, "", false, fmt.Errorf("source: %s exceeds %d bytes", rel, s.maxBytes)
+	if int64(len(data)) > max {
+		return nil, "", false, fmt.Errorf("source: %s exceeds %d bytes", rel, max)
 	}
 	return data, aws.ToString(out.ETag), true, nil
 }

@@ -17,15 +17,34 @@ NoNewPrivileges=yes
 StateDirectory=nfsync
 StateDirectoryMode=0700
 ConfigurationDirectory=nfsync
+# agent.json may carry source credentials (e.g. in source.url).
+ConfigurationDirectoryMode=0700
+# Read-only file system except StateDirectory (and, in proxy mode,
+# proxy.config_dir via nfsync.service.d/proxy.conf). Everything below is
+# inherited by the commands the agent runs in proxy mode (haproxy -c and
+# proxy.reload_command, by default systemctl, which talks to PID 1 over
+# AF_UNIX).
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
+PrivateDevices=yes
 ProtectKernelModules=yes
+# /proc/sys stays readable (revocation reads the conntrack limits).
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
 ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+# Netlink: nftables, ctnetlink and sock_diag (SOCK_DESTROY).
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
 
 [Install]
 WantedBy=multi-user.target

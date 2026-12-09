@@ -28,6 +28,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/shadowdao/nfsync/internal/apply/cmdenv"
 )
 
 // CurrentLink is the name of the symlink to the live config directory.
@@ -143,9 +145,6 @@ func (a *Applier) Apply(ctx context.Context, c *Config) (Result, error) {
 	if prev == c.Hash {
 		return res, nil
 	}
-	if err := os.MkdirAll(a.o.Dir, 0o755); err != nil {
-		return res, err
-	}
 	staged, err := a.stage(c)
 	if err != nil {
 		return res, err
@@ -198,8 +197,10 @@ func (a *Applier) Apply(ctx context.Context, c *Config) (Result, error) {
 }
 
 // stage writes c into a new staging directory inside the config directory.
+// The directory is created if needed and must be writable only by root
+// (ensureSecureDir).
 func (a *Applier) stage(c *Config) (string, error) {
-	if err := os.MkdirAll(a.o.Dir, 0o755); err != nil {
+	if err := ensureSecureDir(a.o.Dir); err != nil {
 		return "", err
 	}
 	dir, err := os.MkdirTemp(a.o.Dir, ".staging-")
@@ -211,6 +212,10 @@ func (a *Applier) stage(c *Config) (string, error) {
 		return "", err
 	}
 	for _, p := range c.Paths() {
+		if !filepath.IsLocal(filepath.FromSlash(p)) {
+			os.RemoveAll(dir)
+			return "", fmt.Errorf("config file path %q is not inside the config directory", p)
+		}
 		dst := filepath.Join(dir, filepath.FromSlash(p))
 		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 			os.RemoveAll(dir)
@@ -284,7 +289,7 @@ func (a *Applier) run(ctx context.Context, argv []string) ([]byte, error) {
 	cctx, cancel := context.WithTimeout(ctx, a.o.CheckTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(cctx, argv[0], argv[1:]...)
-	cmd.Env = append(os.Environ(), "NFSYNC_PROXY_CONFIG="+a.ConfigPath())
+	cmd.Env = cmdenv.Env("NFSYNC_PROXY_CONFIG=" + a.ConfigPath())
 	cmd.WaitDelay = time.Second
 	var out bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &out

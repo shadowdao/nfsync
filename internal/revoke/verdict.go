@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"net/netip"
 	"slices"
+	"strings"
 
 	"github.com/shadowdao/nfsync/internal/config"
 	"github.com/shadowdao/nfsync/internal/lists"
@@ -175,7 +176,12 @@ func listSet(ls map[string]lists.List, names []string) prefixSet {
 	return newPrefixSet(all...)
 }
 
+// parsePrefix parses a safe-list source the way the renderer does
+// (render.parseSource: surrounding space ignored, host bits masked), so a
+// source the kernel accepts is never ignored here: an ignored safe-list
+// source would make its flows look newly blocked and get them killed.
 func parsePrefix(s string) (netip.Prefix, bool) {
+	s = strings.TrimSpace(s)
 	if p, err := netip.ParsePrefix(s); err == nil {
 		return p.Masked(), true
 	}

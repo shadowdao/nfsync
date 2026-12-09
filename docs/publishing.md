@@ -373,9 +373,9 @@ Put an `expires=<time>` token in an entry's trailing comment to make it temporar
 | Field | Required | Description |
 |---|---|---|
 | `schema_version` | yes | `1`. Agents refuse a newer schema version than they understand. |
-| `version` | yes | Increasing integer. Agents refuse a lower version than the last one they applied. |
+| `version` | yes | Increasing integer. Agents refuse a lower version than the last one they applied, and the same version with different content ("version N already applied with different content; publish with a higher version"): every change needs a new, higher version. Re-publishing the identical `config.json` (for example re-signed) is fine. |
 | `environment` | yes | Must equal the agent's `environment`. Use one per fleet (`prod`, `staging`, ...). |
-| `expires` | yes | RFC 3339 time. Agents refuse the manifest after it. Re-publish before it passes (a week is typical, with a daily CI publish). |
+| `expires` | yes | RFC 3339 time. Agents refuse the manifest after it, and a source still serving it after that no longer counts as reachable for `max_staleness` (`last_error`: "source serves an expired manifest"). Re-publish before it passes (a week is typical, with a daily CI publish). |
 | `filter` | no | Policies and lists. |
 | `proxy` | no | HAProxy listeners and backends for agents in [proxy mode](proxy-mode.md); ignored by agents in filter mode. See [below](#proxy-stanza). |
 
@@ -388,7 +388,7 @@ Put an `expires=<time>` token in an entry's trailing comment to make it temporar
 | `mode` | `deny_listed`: allow everyone except the `deny` lists. `allow_listed`: block everyone except the `allow` lists (at least one allow list required). |
 | `deny`, `allow` | List names from `lists`. Both may be set: deny is checked first and always wins. |
 | `on_failure` | `closed` (default) or `open`, applied when `max_staleness` is exceeded. `open` is only accepted by agents with `allow_fail_open: true`; others reject the whole manifest. |
-| `max_staleness` | Optional. If the agent hasn't reached the source for this long, the policy switches to `on_failure`. For a `deny_listed` policy, **closed means its ports are dropped entirely**. |
+| `max_staleness` | Optional. If the agent hasn't reached the source for this long, the policy switches to `on_failure`. Reaching it counts only while the manifest it serves has not passed its `expires`. For a `deny_listed` policy, **closed means its ports are dropped entirely**. |
 | `revocation` | Optional. How established connections of newly blocked sources are cut; see below. |
 
 Per packet on a policy's ports: safe list → deny lists (drop) → allow lists (accept) → the mode's

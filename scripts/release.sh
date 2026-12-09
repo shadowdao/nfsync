@@ -36,10 +36,17 @@ if ! command -v gpg >/dev/null; then
 	command -v gpg >/dev/null || { echo "::error::gpg is not available and could not be installed"; exit 1; }
 fi
 
-# Sign with a throwaway keyring.
-export GNUPGHOME=$(mktemp -d)
+# Sign with a throwaway keyring. Secrets (passphrase, API tokens) only ever
+# go to files in this 0700 directory, never into a command line (argv is
+# readable by every user on the runner through /proc).
+umask 077
+GNUPGHOME=$(mktemp -d)
+export GNUPGHOME
 trap 'gpgconf --kill gpg-agent 2>/dev/null || true; rm -rf "$GNUPGHOME"' EXIT
 printf '%s' "$GPG_PASSPHRASE" > "$GNUPGHOME/pass"
+# curl -H @file: auth headers without the token in curl's argv.
+gitea_auth=$GNUPGHOME/gitea-auth
+printf 'Authorization: token %s\n' "$GITEA_TOKEN" > "$gitea_auth"
 printf '%s\n' "$GPG_PRIVATE_KEY" | gpg --batch --import 2>/dev/null
 gpg --batch --pinentry-mode loopback --passphrase-file "$GNUPGHOME/pass" \
 	--detach-sign --output "$sums.sig" "$sums"
@@ -73,10 +80,10 @@ assets=(dist/*.zip "$sums" "$sums.sig")
 json() { python3 -c 'import json,sys; print(json.dumps({"tag_name": sys.argv[1], "name": sys.argv[1], "body": sys.argv[2], "draft": False, "prerelease": sys.argv[3] == "true"}))' "$TAG" "$notes" "$prerelease"; }
 
 # Gitea.
-id=$(json | curl -fsS -X POST -H "Authorization: token $GITEA_TOKEN" -H 'Content-Type: application/json' \
+id=$(json | curl -fsS -X POST -H "@$gitea_auth" -H 'Content-Type: application/json' \
 	"$GITEA_API/releases" --data-binary @- | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
 for f in "${assets[@]}"; do
-	curl -fsS -o /dev/null -X POST -H "Authorization: token $GITEA_TOKEN" \
+	curl -fsS -o /dev/null -X POST -H "@$gitea_auth" \
 		-F "attachment=@$f" "$GITEA_API/releases/$id/assets?name=$(basename "$f")"
 done
 echo "Gitea release $TAG published (id $id)"
@@ -86,7 +93,9 @@ if [ -z "${GH_RELEASE_TOKEN:-}" ] || [ -z "${GITHUB_REPO:-}" ]; then
 	echo "::warning::GH_RELEASE_TOKEN or GITHUB_REPO not set; GitHub release skipped"
 	exit 0
 fi
-gh_api() { curl -fsS -H "Authorization: Bearer $GH_RELEASE_TOKEN" -H 'Accept: application/vnd.github+json' "$@"; }
+gh_auth=$GNUPGHOME/gh-auth
+printf 'Authorization: Bearer %s\n' "$GH_RELEASE_TOKEN" > "$gh_auth"
+gh_api() { curl -fsS -H "@$gh_auth" -H 'Accept: application/vnd.github+json' "$@"; }
 # Wait for the push mirror to bring the tag across (sync on commit; give it
 # up to 10 minutes) so GitHub does not create its own lightweight tag.
 for i in $(seq 1 60); do

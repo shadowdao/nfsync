@@ -45,7 +45,7 @@ Agent:
   nfsync apply-baseline [--config ...]                    last-known-good, else baseline + safe list
   nfsync status [--listen 127.0.0.1:9180]                 query the local agent
   nfsync healthcheck [--live] [--listen 127.0.0.1:9180]   exit 0 iff /healthz is 200 (--live: agent answers)
-  nfsync delete-table [--table-name nfsync]               remove the agent's table (uninstall; stop the agent first)
+  nfsync delete-table [--table-name nfsync] [--force]     remove the agent's table (uninstall; stop the agent first)
 
 Authoring:
   nfsync validate [--strict] <config.json>                offline manifest validation
@@ -405,10 +405,14 @@ func cmdRun(args []string) error {
 		return a.Reconcile(ctx)
 	}
 
-	srv := &http.Server{Addr: cfg.Listen, Handler: rep.Handler(), ReadHeaderTimeout: 5 * time.Second}
+	srv := newStatusServer(cfg.Listen, rep.Handler())
 	ln, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
 		return fmt.Errorf("listen %s: %w", cfg.Listen, err)
+	}
+	if !isLoopbackListen(cfg.Listen) {
+		log.Warn("status endpoint listens beyond loopback; /status and /metrics are unauthenticated, restrict access with the safe list or a firewall",
+			"listen", cfg.Listen)
 	}
 	go func() {
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -470,9 +474,48 @@ func cmdRun(args []string) error {
 	return nil
 }
 
-// selfHealthCheck returns a check that GETs the agent's own /healthz. An
-// unspecified listen host (0.0.0.0, ::) is reached over loopback.
-func selfHealthCheck(listen string) func(context.Context) error {
+// newStatusServer returns the /healthz, /status, /metrics server with
+// limits so slow or idle clients cannot hold connections open (slowloris):
+// the endpoints read no request body and write small documents.
+func newStatusServer(addr string, h http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           h,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    16 << 10,
+	}
+}
+
+// isLoopbackListen reports whether the listen address binds only loopback
+// ("localhost" counts; an empty or unspecified host does not).
+func isLoopbackListen(listen string) bool {
+	host, _, err := net.SplitHostPort(listen)
+	if err != nil {
+		return false
+	}
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// localHTTPClient is the client for the agent's own endpoints: no proxy
+// from the environment, no keep-alives, and redirects are not followed (the
+// agent never redirects; a 3xx means something else answers on the port).
+func localHTTPClient() *http.Client {
+	return &http.Client{
+		Transport:     &http.Transport{Proxy: nil, DisableKeepAlives: true},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+}
+
+// localURL is http://<listen><path>, with an unspecified listen host
+// (0.0.0.0, ::, empty) replaced by loopback.
+func localURL(listen, path string) string {
 	host, port, err := net.SplitHostPort(listen)
 	if err == nil {
 		if ip := net.ParseIP(host); host == "" || (ip != nil && ip.IsUnspecified()) {
@@ -483,9 +526,24 @@ func selfHealthCheck(listen string) func(context.Context) error {
 		}
 		listen = net.JoinHostPort(host, port)
 	}
-	url := "http://" + listen + "/healthz"
-	client := &http.Client{Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true}}
+	return "http://" + listen + path
+}
+
+// selfHealthCheckTimeout bounds one self-check when the caller's context
+// has no deadline (a variable for tests).
+var selfHealthCheckTimeout = 10 * time.Second
+
+// selfHealthCheck returns a check that GETs the agent's own /healthz. An
+// unspecified listen host (0.0.0.0, ::) is reached over loopback.
+func selfHealthCheck(listen string) func(context.Context) error {
+	url := localURL(listen, "/healthz")
+	client := localHTTPClient()
 	return func(ctx context.Context) error {
+		if _, ok := ctx.Deadline(); !ok {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, selfHealthCheckTimeout)
+			defer cancel()
+		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 		if err != nil {
 			return err
@@ -539,15 +597,29 @@ func healthcheck(ctx context.Context, listen string, live bool) error {
 
 func cmdStatus(args []string) error {
 	fs := flag.NewFlagSet("status", flag.ExitOnError)
-	listen := fs.String("listen", config.DefaultListen, "agent status address")
+	def := config.DefaultListen
+	if v := os.Getenv("NFSYNC_LISTEN"); v != "" {
+		def = v
+	}
+	listen := fs.String("listen", def, "agent status address (default: $NFSYNC_LISTEN, else "+config.DefaultListen+")")
 	fs.Parse(args)
-	c := &http.Client{Timeout: 5 * time.Second}
-	resp, err := c.Get("http://" + *listen + "/status")
+	return fetchStatus(*listen, os.Stdout)
+}
+
+// fetchStatus copies the local agent's /status to w (at most 16 MiB).
+func fetchStatus(listen string, w io.Writer) error {
+	c := localHTTPClient()
+	c.Timeout = 5 * time.Second
+	url := localURL(listen, "/status")
+	resp, err := c.Get(url)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
-	_, err = io.Copy(os.Stdout, resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		return &statusError{url: url, status: resp.Status}
+	}
+	_, err = io.Copy(w, io.LimitReader(resp.Body, 16<<20))
 	return err
 }
 

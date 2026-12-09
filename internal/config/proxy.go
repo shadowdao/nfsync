@@ -25,6 +25,11 @@ const (
 // hostnameRE matches a DNS name (RFC 1123 labels).
 var hostnameRE = regexp.MustCompile(`^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\.?$`)
 
+// ValidName reports whether s matches NamePattern. Renderers re-check
+// names they write into configuration text (defence in depth: a name that
+// bypassed validation must not be able to inject syntax).
+func ValidName(s string) bool { return nameRE.MatchString(s) }
+
 // udpHint explains the UDP strategy (spec 14) in validation errors.
 const udpHint = "UDP is not proxied by nfsync: put a UDP listener on the load balancer that sends straight to the " +
 	"backend hosts (filtered by nftables there, or by filter policies on this host); see docs/proxy-mode.md#udp"

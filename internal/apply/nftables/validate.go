@@ -235,8 +235,28 @@ func checkRule(r ir.Rule, fams map[string]ir.Family, chains map[string]*ir.Chain
 	}
 	if strings.ContainsRune(r.Comment, 0) {
 		add("comment contains a NUL byte")
+	} else if !textSafe(r.Comment) {
+		add("comment %q contains a quote, backslash or control character", r.Comment)
+	}
+	if !textSafe(m.IIF) {
+		add("interface name %q contains a quote, backslash or control character", m.IIF)
 	}
 	return errs
+}
+
+// textSafe reports whether s can be printed inside an nft double-quoted
+// string (render.Text, used for the `nft -c` check) without escaping: nft's
+// scanner has no escape sequences, so a quote ends the string and a newline
+// ends the command. Comments and interface names are built from validated
+// names; this check keeps a future source of such strings from injecting
+// nft commands into the text the check runs.
+func textSafe(s string) bool {
+	for _, r := range s {
+		if r == '"' || r == '\\' || r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
 }
 
 // checkLoops rejects jump cycles (the kernel would reject them with ELOOP).

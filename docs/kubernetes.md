@@ -187,6 +187,12 @@ exposed. The DaemonSet sets `NFSYNC_LISTEN`, which both the agent (it overrides 
 status`. To scrape `/metrics`, set `NFSYNC_LISTEN` to `0.0.0.0:9180` and add Prometheus to the
 safe list ([metrics](agent-config.md#scraping-from-a-prometheus-server)).
 
+`127.0.0.1` in the node's network namespace is still shared with every host process and every
+`hostNetwork` pod on the node: they can read `/status` and `/metrics` (versions, policy and list
+names, errors; no secrets, no list contents). A process that binds the port before the agent
+makes the agent's listener fail and the pod restart. Treat `hostNetwork` pods as node-level
+software, as for any other node agent.
+
 ## Rollout
 
 1. Build and publish the manifest as usual ([publishing](publishing.md)). Run `nfsync build
@@ -219,8 +225,9 @@ kubectl delete -k deploy/kubernetes/cleanup/
 kubectl delete -k deploy/kubernetes/                # namespace, service account, ConfigMap
 ```
 
-The cleanup DaemonSet runs `nfsync delete-table --table-name nfsync` (deletes only that table; a
-missing table is fine) and empties `/var/lib/nfsync` on every node, so a later install starts from
+The cleanup DaemonSet runs `nfsync delete-table --table-name nfsync` (deletes only that table, and
+only if it carries nfsync's `nfsync_meta` marker chain, so a mistyped name cannot delete another
+tool's table; `--force` skips the marker check; a missing table is fine) and empties `/var/lib/nfsync` on every node, so a later install starts from
 the baseline instead of an old last-known-good. On a single node by hand: `nft delete table inet
 nfsync` (or `nfsync delete-table`) and `rm -rf /var/lib/nfsync`.
 

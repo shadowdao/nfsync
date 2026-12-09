@@ -183,6 +183,9 @@ func Build(dir string, p *Project, o Options) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
+	if len(js) > config.MaxManifestSize {
+		return nil, fmt.Errorf("%s is %d bytes, over the agent's %d byte limit", ManifestName, len(js), config.MaxManifestSize)
+	}
 	res.Manifest, res.ManifestJSON = m, js
 	return res, nil
 }

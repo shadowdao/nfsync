@@ -33,7 +33,8 @@ GET https://config.example.com/nfsync/prod/config.json.sig
 GET https://config.example.com/nfsync/prod/lists/office-vpn.0c44...d2.txt   (only when not cached)
 ```
 
-Requests carry `User-Agent: nfsync/<version>`. Redirects are followed (up to 10). The standard proxy
+Requests carry `User-Agent: nfsync/<version>`. Redirects are followed (up to 10), to other hosts too, but
+never from `https://` to `http://` (D23). The standard proxy
 variables `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY` are honoured; set them in the service's
 environment (for example a systemd drop-in with `Environment=HTTPS_PROXY=...`).
 

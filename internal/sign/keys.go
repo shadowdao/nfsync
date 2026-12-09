@@ -148,7 +148,44 @@ func DecodePublicKey(s string) (ed25519.PublicKey, error) {
 	if len(raw) != ed25519.PublicKeySize {
 		return nil, fmt.Errorf("public key: %d bytes, want %d", len(raw), ed25519.PublicKeySize)
 	}
+	if IsWeakPublicKey(raw) {
+		return nil, ErrWeakKey
+	}
 	return ed25519.PublicKey(raw), nil
+}
+
+// ErrWeakKey is returned for a public key anyone can forge signatures for.
+var ErrWeakKey = errors.New("public key: weak key (a small-order point such as all zeros): anyone could forge signatures for it")
+
+// identityR is the encoding of the identity point (y = 1).
+var identityR = [32]byte{1}
+
+// weakKeyProbes is how many messages IsWeakPublicKey tries. A small-order
+// key of order n accepts the probe signature for a message with probability
+// 1/n (n <= 8), so all of them are caught with near certainty; the test
+// checks every small-order encoding explicitly.
+const weakKeyProbes = 64
+
+// IsWeakPublicKey reports whether pub is a small-order point (order 1, 2,
+// 4 or 8, e.g. 32 zero bytes, a likely placeholder). Signatures under such
+// a key can be forged without any private key: with A of small order,
+// [k]A is the identity whenever k = H(R||A||M) is a multiple of the order,
+// so the signature (R = identity, S = 0) verifies for about one message in
+// eight, and an attacker can vary a manifest until it does. The check uses
+// exactly that forgery: for a real key it never verifies.
+func IsWeakPublicKey(pub []byte) bool {
+	if len(pub) != ed25519.PublicKeySize {
+		return false
+	}
+	var sig [ed25519.SignatureSize]byte
+	copy(sig[:], identityR[:])
+	for i := range weakKeyProbes {
+		msg := fmt.Appendf(nil, "nfsync weak key probe %d", i)
+		if ed25519.Verify(ed25519.PublicKey(pub), msg, sig[:]) {
+			return true
+		}
+	}
+	return false
 }
 
 // ParseKey builds a trusted Key from a key ID and base64 public key, e.g.

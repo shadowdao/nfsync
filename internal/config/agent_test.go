@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-const testKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" // 32 zero bytes
+const testKey = "aGjDPV9rXjSHAPoTtWr0m343wGam9rknFB0nDaTgFXE=" // a real ed25519 public key (an all-zero key is weak and refused)
 
 func writeFile(t *testing.T, content string) string {
 	t.Helper()
@@ -555,5 +555,14 @@ func TestLoadAgentConfigRevocation(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "revocation") && !strings.Contains(err.Error(), "REVOCATION") {
 			t.Errorf("%v: err %v", bad, err)
 		}
+	}
+}
+
+// An all-zero (small-order) public key is refused at config validation:
+// anyone could forge signatures for it.
+func TestWeakPublicKeyRefused(t *testing.T) {
+	_, err := DecodePublicKey(PublicKey{KeyID: "k", PublicKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="})
+	if err == nil || !strings.Contains(err.Error(), "weak key") {
+		t.Fatalf("err = %v, want weak key", err)
 	}
 }

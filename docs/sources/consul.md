@@ -67,6 +67,11 @@ A token file is re-read on every request, so it can be rotated in place by Vault
 consul-template or similar, without restarting nfsync. An empty or unreadable token file is an
 error, not an anonymous request.
 
+The token travels in the `X-Consul-Token` header. With `consul://` (plain HTTP) it is sent in clear
+text, which is fine for a local Consul agent (`consul://127.0.0.1:8500/...`); for a remote server use
+`consul+https://`. nfsync never follows HTTP redirects from Consul, so the token is never sent to
+another host (D23).
+
 The CA bundle for `consul+https://` is `source.consul.ca_file`, else `CONSUL_CACERT`, else the system
 roots.
 

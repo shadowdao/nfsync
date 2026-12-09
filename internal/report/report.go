@@ -210,15 +210,25 @@ func (r *Reporter) Snapshot() Status {
 	s := r.st
 	s.SectionHashes = cloneMap(s.SectionHashes)
 	s.Policies = append([]PolicyStatus(nil), s.Policies...)
-	s.Warnings = append([]string(nil), s.Warnings...)
+	// Free-text fields can embed URLs (source errors): credentials in them
+	// are redacted here, so every path that sets them is covered.
+	s.LastError = redactError(s.LastError)
+	s.Warnings = redactAll(s.Warnings)
 	s.Lists = append([]ListStatus(nil), s.Lists...)
+	if s.LastRollback != nil {
+		lr := *s.LastRollback
+		lr.Reason = redactError(lr.Reason)
+		s.LastRollback = &lr
+	}
 	if s.Revocation != nil {
 		rv := *s.Revocation
 		rv.Methods = append([]string(nil), rv.Methods...)
+		rv.Conntrack.Detail = redactError(rv.Conntrack.Detail)
+		rv.Sockets.Detail = redactError(rv.Sockets.Detail)
 		if rv.LastRun != nil {
 			lr := *rv.LastRun
 			lr.Policies = append([]PolicyRevocation(nil), lr.Policies...)
-			lr.Errors = append([]string(nil), lr.Errors...)
+			lr.Errors = redactAll(lr.Errors)
 			rv.LastRun = &lr
 		}
 		s.Revocation = &rv
@@ -226,6 +236,7 @@ func (r *Reporter) Snapshot() Status {
 	if s.Proxy != nil {
 		p := *s.Proxy
 		p.Listeners = append([]ProxyListener(nil), p.Listeners...)
+		p.LastError = redactError(p.LastError)
 		s.Proxy = &p
 	}
 	if s.SourceLastSuccess != nil {
@@ -265,13 +276,24 @@ func (r *Reporter) Handler() http.Handler {
 		w.Write([]byte("ok\n"))
 	})
 	mux.HandleFunc("GET /status", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		enc := json.NewEncoder(w)
 		enc.SetIndent("", "  ")
 		enc.Encode(r.Snapshot())
 	})
 	mux.HandleFunc("GET /metrics", r.serveMetrics)
-	return mux
+	return secureHeaders(mux)
+}
+
+// secureHeaders sets headers common to every response: no MIME sniffing
+// and no caching of the (changing, possibly sensitive) state. The mux only
+// serves GET (and HEAD) on the three paths; anything else is 404 or 405.
+func secureHeaders(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Cache-Control", "no-store")
+		h.ServeHTTP(w, req)
+	})
 }
 
 func cloneMap(m map[string]string) map[string]string {

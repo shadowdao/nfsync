@@ -4,10 +4,13 @@ import (
 	"context"
 	"encoding/pem"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -317,5 +320,42 @@ func TestWatchWait(t *testing.T) {
 		if d := got - tc.want; d > 50*time.Millisecond || d < -50*time.Millisecond {
 			t.Errorf("left %v: wait %v, want ~%v", tc.left, got, tc.want)
 		}
+	}
+}
+
+// The Consul client never follows redirects: net/http would forward the
+// X-Consul-Token header to whatever host a redirect names.
+func TestNoRedirectTokenLeak(t *testing.T) {
+	var leaked atomic.Value
+	evil := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		leaked.Store(r.Header.Get("X-Consul-Token"))
+	}))
+	defer evil.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, evil.URL+r.URL.RequestURI(), http.StatusTemporaryRedirect)
+	}))
+	defer srv.Close()
+	s, err := consulsrc.New("consul://"+strings.TrimPrefix(srv.URL, "http://")+"/p/", consulsrc.Options{Token: "s3cr3t"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := s.Fetch(context.Background(), "config.json", ""); err == nil || !strings.Contains(err.Error(), "307") {
+		t.Fatalf("err = %v, want an HTTP 307 error", err)
+	}
+	if v := leaked.Load(); v != nil {
+		t.Fatalf("redirect followed; token sent to another host: %q", v)
+	}
+}
+
+// Response bodies echoed in errors cannot inject control characters
+// (forged log lines, terminal escapes).
+func TestStatusErrorSanitized(t *testing.T) {
+	body := []byte("denied\nlevel=INFO msg=\"applied config\"\x1b[2J" + strings.Repeat("x", 300))
+	msg := consulsrc.StatusError("GET", "k", &consulsrc.Response{Status: 500, Body: body}).Error()
+	if strings.ContainsAny(msg, "\n\x1b") {
+		t.Errorf("control characters in %q", msg)
+	}
+	if !strings.HasSuffix(msg, "...") || len(msg) > 300 {
+		t.Errorf("not truncated: %d bytes", len(msg))
 	}
 }

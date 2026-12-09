@@ -22,6 +22,7 @@ import (
 
 	"github.com/shadowdao/nfsync/internal/config"
 	"github.com/shadowdao/nfsync/internal/source/file"
+	"github.com/shadowdao/nfsync/internal/source/httpsrc"
 	"github.com/shadowdao/nfsync/internal/source/s3src"
 )
 
@@ -213,7 +214,9 @@ func NewHTTPUploader(dest string, o SourceOptions) (*HTTPUploader, error) {
 	if ua == "" {
 		ua = "nfsync"
 	}
-	return &HTTPUploader{base: u, client: &http.Client{Timeout: t}, ua: ua}, nil
+	// No https -> http redirects: the basic-auth credentials would follow
+	// in clear text to the same host.
+	return &HTTPUploader{base: u, client: &http.Client{Timeout: t, CheckRedirect: httpsrc.CheckRedirect}, ua: ua}, nil
 }
 
 // Location implements Uploader (without credentials).

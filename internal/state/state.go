@@ -31,6 +31,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -55,6 +56,9 @@ var (
 	ErrCorrupt = errors.New("state: stored data is corrupt")
 	// ErrRollback is wrapped by CheckVersion when a lower version is offered.
 	ErrRollback = errors.New("config version is lower than the last applied version")
+	// ErrVersionReused is wrapped by CheckVersion when the last applied
+	// version is offered again with different manifest bytes.
+	ErrVersionReused = errors.New("config version already applied with different content")
 )
 
 // Bundle is one applied configuration: the exact bytes that were verified
@@ -97,7 +101,8 @@ type Store struct {
 }
 
 // Open opens (creating with mode 0700 if missing) the state directory dir
-// and its lists/ subdirectory, and removes temp files left by an
+// and its lists/ subdirectory, checks that only root or the agent's user
+// can change them (see checkSecureDir), and removes temp files left by an
 // interrupted write.
 func Open(dir string) (*Store, error) {
 	if dir == "" {
@@ -108,6 +113,11 @@ func Open(dir string) (*Store, error) {
 			return nil, fmt.Errorf("state: %w", err)
 		}
 	}
+	for _, d := range []string{dir, filepath.Join(dir, listsDir)} {
+		if err := checkSecureDir(d); err != nil {
+			return nil, err
+		}
+	}
 	s := &Store{dir: dir}
 	for _, d := range []string{dir, filepath.Join(dir, listsDir)} {
 		if err := removeTemps(d); err != nil {
@@ -115,6 +125,65 @@ func Open(dir string) (*Store, error) {
 		}
 	}
 	return s, nil
+}
+
+// checkSecureDir refuses a state directory that someone other than root or
+// the agent's own user could change. Whoever can write it can delete or
+// replace state.json, which resets anti-rollback (an older, validly signed
+// manifest that has not expired would be accepted again) or removes the
+// last-known-good. dir, every ancestor and every symlink on the way (as
+// given and as resolved) must be owned by root or the effective user;
+// dir must not be writable by group or others, and an ancestor only if it
+// has the sticky bit (like /tmp, where an entry can only be replaced by its
+// owner).
+func checkSecureDir(dir string) error {
+	euid := uint32(os.Geteuid())
+	check := func(path string, fi fs.FileInfo, isDir bool) error {
+		st, ok := fi.Sys().(*syscall.Stat_t)
+		if !ok {
+			return fmt.Errorf("state: cannot read the owner of %s", path)
+		}
+		if st.Uid != 0 && st.Uid != euid {
+			return fmt.Errorf("state: %s is owned by uid %d; the state directory and its parents must be owned by root or the agent's user", path, st.Uid)
+		}
+		if fi.Mode()&fs.ModeSymlink != 0 {
+			return nil // a symlink's own mode bits are meaningless
+		}
+		if fi.Mode().Perm()&0o022 != 0 && (isDir || fi.Mode()&fs.ModeSticky == 0) {
+			return fmt.Errorf("state: %s is writable by group or others (mode %04o); the state directory must be writable only by its owner (chmod go-w)", path, fi.Mode().Perm())
+		}
+		return nil
+	}
+	walk := func(p string) error {
+		p = filepath.Clean(p)
+		for cur := p; ; cur = filepath.Dir(cur) {
+			fi, err := os.Lstat(cur)
+			if err != nil {
+				return fmt.Errorf("state: %w", err)
+			}
+			if err := check(cur, fi, cur == p); err != nil {
+				return err
+			}
+			if cur == filepath.Dir(cur) {
+				return nil
+			}
+		}
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return fmt.Errorf("state: %w", err)
+	}
+	if err := walk(abs); err != nil {
+		return err
+	}
+	real, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return fmt.Errorf("state: %w", err)
+	}
+	if real != abs {
+		return walk(real)
+	}
+	return nil
 }
 
 // Dir returns the state directory.
@@ -199,14 +268,22 @@ func (s *Store) Record() (Record, error) {
 // LastVersion returns the version of the committed bundle. ok is false (and
 // err nil) when nothing is stored.
 func (s *Store) LastVersion() (version uint64, ok bool, err error) {
+	last, ok, err := s.LastApplied()
+	return last.Version, ok, err
+}
+
+// LastApplied returns the version and manifest sha256 of the committed
+// bundle, for CheckVersion. ok is false (and err nil) when nothing is
+// stored.
+func (s *Store) LastApplied() (last Applied, ok bool, err error) {
 	rec, err := s.Record()
 	if errors.Is(err, ErrNotFound) {
-		return 0, false, nil
+		return Applied{}, false, nil
 	}
 	if err != nil {
-		return 0, false, err
+		return Applied{}, false, err
 	}
-	return rec.Version, true, nil
+	return Applied{Version: rec.Version, ManifestSHA256: rec.ManifestSHA256}, true, nil
 }
 
 // Load returns the committed bundle with every file re-verified against
@@ -324,15 +401,33 @@ func (s *Store) PruneLists(keep []string) error {
 	return syncDir(ld)
 }
 
-// CheckVersion implements anti-rollback (spec 9, D5): next may be applied if
-// nothing was applied before (haveLast false), if next >= last (equal
-// versions are re-applies and allowed), or if force is set by local
-// operator action. Otherwise it returns an error wrapping ErrRollback.
-func CheckVersion(last uint64, haveLast bool, next uint64, force bool) error {
-	if !haveLast || next >= last || force {
+// Applied identifies a manifest for CheckVersion: its version and the
+// lowercase hex sha256 of its bytes.
+type Applied struct {
+	Version        uint64
+	ManifestSHA256 string
+}
+
+// CheckVersion implements anti-rollback (spec 9, D5, D23): next may be
+// applied if nothing was applied before (haveLast false), if its version
+// is higher than last's, if it is the same version with the same manifest
+// bytes (a re-apply, e.g. after a restart or with a new signature), or if
+// force is set by local operator action. A lower version returns an error
+// wrapping ErrRollback; the same version with different bytes one wrapping
+// ErrVersionReused, so a version number names exactly one manifest. A last
+// record without a manifest hash accepts an equal version (the caller then
+// records the hash).
+func CheckVersion(last Applied, haveLast bool, next Applied, force bool) error {
+	switch {
+	case !haveLast || force || next.Version > last.Version:
+		return nil
+	case next.Version < last.Version:
+		return fmt.Errorf("%w: offered %d, last applied %d (use a local force to override)", ErrRollback, next.Version, last.Version)
+	case last.ManifestSHA256 == "" || strings.EqualFold(last.ManifestSHA256, next.ManifestSHA256):
 		return nil
 	}
-	return fmt.Errorf("%w: offered %d, last applied %d (use a local force to override)", ErrRollback, next, last)
+	return fmt.Errorf("%w: version %d was applied as manifest sha256 %s, offered sha256 %s; publish with a higher version (or use a local force to override)",
+		ErrVersionReused, next.Version, last.ManifestSHA256, next.ManifestSHA256)
 }
 
 // readRecord reads and validates state.json. Caller holds s.mu.

@@ -213,3 +213,45 @@ func TestHDur(t *testing.T) {
 		t.Errorf("default: %s", got)
 	}
 }
+
+// TestRenderRejectsInjection: manifest strings that bypassed validation
+// must not add HAProxy directives or escape the config directory.
+func TestRenderRejectsInjection(t *testing.T) {
+	inj := "x\n    external-check command /tmp/pwn"
+	srv := func(name, addr string) []config.Backend {
+		return []config.Backend{{Name: "b", Servers: []config.Server{{Name: name, Address: addr}}}}
+	}
+	ls := map[string]lists.List{"d": {}}
+	for _, tc := range []struct {
+		name string
+		p    *config.Proxy
+	}{
+		{"listener name", &config.Proxy{Listeners: []config.Listener{{Name: inj, Port: 1, Backend: "b"}}, Backends: srv("s", "127.0.0.1:2")}},
+		{"backend name", &config.Proxy{Listeners: []config.Listener{{Name: "l", Port: 1, Backend: inj}},
+			Backends: []config.Backend{{Name: inj, Servers: []config.Server{{Name: "s", Address: "127.0.0.1:2"}}}}}},
+		{"server name", &config.Proxy{Listeners: []config.Listener{{Name: "l", Port: 1, Backend: "b"}}, Backends: srv(inj, "127.0.0.1:2")}},
+		{"server address", &config.Proxy{Listeners: []config.Listener{{Name: "l", Port: 1, Backend: "b"}}, Backends: srv("s", "127.0.0.1:2\n    lua-load /tmp/x.lua")}},
+		{"server host", &config.Proxy{Listeners: []config.Listener{{Name: "l", Port: 1, Backend: "b"}}, Backends: srv("s", "a b:2")}},
+		{"balance", &config.Proxy{Listeners: []config.Listener{{Name: "l", Port: 1, Backend: "b"}},
+			Backends: []config.Backend{{Name: "b", Balance: "roundrobin\n    setenv X y", Servers: []config.Server{{Name: "s", Address: "127.0.0.1:2"}}}}}},
+		{"list path", &config.Proxy{Listeners: []config.Listener{{Name: "l", Port: 1, Backend: "b", Deny: []string{"../../etc/x"}}}, Backends: srv("s", "127.0.0.1:2")}},
+		{"list newline", &config.Proxy{Listeners: []config.Listener{{Name: "l", Port: 1, Backend: "b", Allow: []string{"d\n    lua-load /x"}}}, Backends: srv("s", "127.0.0.1:2")}},
+		{"address", &config.Proxy{Listeners: []config.Listener{{Name: "l", Port: 1, Address: "1.2.3.4 ssl crt /etc/shadow", Backend: "b"}}, Backends: srv("s", "127.0.0.1:2")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l := map[string]lists.List{}
+			for k, v := range ls {
+				l[k] = v
+			}
+			for _, li := range tc.p.Listeners {
+				for _, n := range li.Lists() {
+					l[n] = lists.List{}
+				}
+			}
+			c, err := Render(Input{Proxy: tc.p, Lists: l})
+			if err == nil {
+				t.Fatalf("rendered:\n%s", c.Files[ConfigFile])
+			}
+		})
+	}
+}

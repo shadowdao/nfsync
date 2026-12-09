@@ -36,11 +36,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
 	"strings"
 	"time"
 
+	"github.com/shadowdao/nfsync/internal/apply/cmdenv"
 	"github.com/shadowdao/nfsync/internal/config"
 	"github.com/shadowdao/nfsync/internal/ir"
 	"github.com/shadowdao/nfsync/internal/render"
@@ -52,6 +52,7 @@ const revertTimeout = 30 * time.Second
 
 type rejection struct {
 	version uint64
+	expires time.Time // the rejected manifest's expires
 	at      time.Time
 	reason  string
 }
@@ -238,7 +239,7 @@ func (a *Agent) runCommand(ctx context.Context, argv []string, version uint64) e
 	cctx, cancel := context.WithTimeout(ctx, a.commandTimeout())
 	defer cancel()
 	cmd := exec.CommandContext(cctx, argv[0], argv[1:]...)
-	cmd.Env = append(os.Environ(), fmt.Sprintf("NFSYNC_CONFIG_VERSION=%d", version))
+	cmd.Env = cmdenv.Env(fmt.Sprintf("NFSYNC_CONFIG_VERSION=%d", version))
 	cmd.WaitDelay = time.Second // don't hang on pipes held open by grandchildren
 	var out bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &out
@@ -317,8 +318,8 @@ func (a *Agent) rollbackLocked(ctx context.Context, prev saved, des *desired, sh
 		if a.rejected == nil {
 			a.rejected = map[string]rejection{}
 		}
-		a.rejected[sha] = rejection{version: version, at: now, reason: reason}
-		a.manifestETag = etag
+		a.rejected[sha] = rejection{version: version, expires: des.manifest.Expires, at: now, reason: reason}
+		a.setETag(etag, version, des.manifest.Expires)
 	}
 
 	err := fmt.Errorf("rollback: config version %d reverted: %s", version, reason)

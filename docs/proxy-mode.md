@@ -96,7 +96,15 @@ or safe-list rule on that port.
    `/etc/haproxy/nfsync` and makes it writable. If you change `proxy.config_dir`, change the
    drop-in's two paths too. Nothing else is needed for the default reload command: `systemctl`
    from the sandboxed service (root, only `CAP_NET_ADMIN`) can reload HAProxy. Tested on Amazon
-   Linux 2023, Ubuntu 24.04, Debian 12 and Rocky Linux 9.
+   Linux 2023, Ubuntu 24.04, Debian 12 and Rocky Linux 9. `haproxy -c` and a custom
+   `reload_command` inherit the sandbox (read-only file system except `state_dir` and
+   `config_dir`, `SystemCallFilter=@system-service`, `MemoryDenyWriteExecute=yes`, no other
+   capabilities): a command that needs more must go through systemd or get a drop-in that loosens
+   exactly that, and files HAProxy's config refers to must be readable by root without
+   `CAP_DAC_OVERRIDE`. If HAProxy's own unit is enabled before nfsync has written a config, its
+   restart loop can hit systemd's start limit and nfsync's first reload fails until the next pass;
+   add `ConditionPathExists=<config_dir>/current/haproxy.cfg` to `haproxy.service` (as the AMI does,
+   `packaging/packer/files/haproxy-ami.conf`) to avoid it.
 4. **SELinux** (enforcing by default on the RHEL family): the `haproxy_t` policy only lets HAProxy
    connect to a few known ports, so backends on other ports fail with "General socket error
    (Permission denied)" in HAProxy's health checks. Allow it with
@@ -108,8 +116,8 @@ or safe-list rule on that port.
 |---|---|---|---|
 | `mode` | `NFSYNC_MODE` / `--mode` | `filter` | `proxy` enables the HAProxy applier. |
 | `proxy.haproxy_bin` | `NFSYNC_PROXY_HAPROXY_BIN` / `--proxy-haproxy-bin` | `haproxy` | Used for `haproxy -c -f` before anything changes. |
-| `proxy.config_dir` | `NFSYNC_PROXY_CONFIG_DIR` / `--proxy-config-dir` | `/etc/haproxy/nfsync` | Directory nfsync owns (see [Files](#files)). |
-| `proxy.reload_command` | `NFSYNC_PROXY_RELOAD_COMMAND` / `--proxy-reload-command` (JSON array or words) | `["systemctl", "reload-or-restart", "haproxy"]` | Run without a shell after a new config is in place. It gets `NFSYNC_PROXY_CONFIG=<config_dir>/current/haproxy.cfg`. |
+| `proxy.config_dir` | `NFSYNC_PROXY_CONFIG_DIR` / `--proxy-config-dir` | `/etc/haproxy/nfsync` | Directory nfsync owns (see [Files](#files)). It and every parent must be owned by root and not writable by group or others, or nothing is applied (see [Security](#security)). |
+| `proxy.reload_command` | `NFSYNC_PROXY_RELOAD_COMMAND` / `--proxy-reload-command` (JSON array or words) | `["systemctl", "reload-or-restart", "haproxy"]` | Run without a shell after a new config is in place. It gets `NFSYNC_PROXY_CONFIG=<config_dir>/current/haproxy.cfg` and the agent's environment without source credentials (`CONSUL_HTTP_TOKEN`, `CONSUL_HTTP_AUTH`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_SECURITY_TOKEN`, `AWS_CONTAINER_AUTHORIZATION_TOKEN`). |
 | `proxy.check_timeout` | `NFSYNC_PROXY_CHECK_TIMEOUT` / `--proxy-check-timeout` | `10s` | Limit for `haproxy -c`, for each reload command, and for the listener check after a reload. |
 
 Reload command alternatives:
@@ -271,6 +279,25 @@ On every pass, after the nftables ruleset is rendered and validated:
 The rendered config sets `default-path config`, so the relative ACL paths resolve next to the
 `haproxy.cfg` that was loaded. Do not edit these files: the next apply replaces them (a changed
 `current` link is put back on the next pass).
+
+### Security
+
+- **`config_dir` must be writable only by root.** nfsync runs `haproxy -c` on these files as root,
+  and HAProxy loads them as root: whoever can write the directory, or swap it through a writable
+  parent, can make root run a config of their choosing (`lua-load`, `external-check command`).
+  Before writing anything, nfsync checks that `config_dir` and every parent (and every symlink on
+  the way) are owned by root and not writable by group or others; a world-writable parent is
+  accepted only with the sticky bit (like `/tmp`). Otherwise the proxy config is not applied and
+  the error is in `proxy.last_error`. `install -d -m 0755 /etc/haproxy/nfsync` (as in the systemd
+  drop-in) is what it expects.
+- The files are world-readable (`0644`, directories `0755`), so HAProxy can read them after it drops
+  privileges. The ACL files list the addresses a listener allows or denies; if local users must
+  not see them, put `config_dir` under a parent that only root and the `haproxy` group can enter
+  (e.g. `chgrp haproxy /etc/haproxy && chmod 0750 /etc/haproxy`).
+- Manifest strings never reach `haproxy.cfg` unchecked: names must match `^[a-z][a-z0-9_-]{0,31}$`,
+  addresses are parsed as IP addresses or DNS names, and the renderer re-checks all of them, so a
+  manifest cannot add HAProxy directives. Commands (`haproxy_bin`, `reload_command`) come only from
+  the local agent config.
 
 ## Failure behaviour
 

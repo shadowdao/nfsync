@@ -20,6 +20,16 @@ const DefaultMaxErrors = 20
 // almost certainly not a list file.
 const maxLineLen = 64 * 1024
 
+// MaxDecompressedSize bounds the decompressed size of a gzip list file, so
+// a small compressed file cannot expand without limit (a "zip bomb") in the
+// agent or in CI. It matches the default per-object fetch limit of the
+// sources: no plain list file can be larger either.
+const MaxDecompressedSize = 256 << 20
+
+// ErrTooLarge is wrapped by the error for a gzip list whose decompressed
+// size exceeds MaxDecompressedSize.
+var ErrTooLarge = errors.New("decompressed list too large")
+
 // ParseOptions controls Parse behavior.
 type ParseOptions struct {
 	// Strict makes non-canonical prefixes (host bits set, e.g. 10.0.0.1/8)
@@ -28,6 +38,9 @@ type ParseOptions struct {
 	// list was already validated at build time and masking is the safe,
 	// predictable interpretation.
 	Strict bool
+	// MaxDecompressedSize caps the decompressed size of gzip input. Zero
+	// means MaxDecompressedSize.
+	MaxDecompressedSize int64
 	// MaxErrors caps the number of malformed lines listed in a ParseError
 	// (all lines are still checked and counted). Zero means DefaultMaxErrors.
 	MaxErrors int
@@ -115,6 +128,11 @@ func ParseWithOptions(name string, r io.Reader, opts ParseOptions) (List, []Warn
 		maxErrs = DefaultMaxErrors
 	}
 
+	maxGz := opts.MaxDecompressedSize
+	if maxGz <= 0 {
+		maxGz = MaxDecompressedSize
+	}
+
 	br := bufio.NewReader(r)
 	var src io.Reader = br
 	if magic, err := br.Peek(2); err == nil && magic[0] == 0x1f && magic[1] == 0x8b {
@@ -123,7 +141,7 @@ func ParseWithOptions(name string, r io.Reader, opts ParseOptions) (List, []Warn
 			return List{}, nil, fmt.Errorf("%s: gzip: %w", name, err)
 		}
 		defer zr.Close()
-		src = zr
+		src = &capReader{r: zr, left: maxGz}
 	}
 
 	sc := bufio.NewScanner(src)
@@ -178,6 +196,9 @@ func ParseWithOptions(name string, r io.Reader, opts ParseOptions) (List, []Warn
 		entries = append(entries, Entry{Prefix: p, Expires: exp})
 	}
 	if err := sc.Err(); err != nil {
+		if errors.Is(err, ErrTooLarge) {
+			return List{}, warns, fmt.Errorf("%s: gzip: %w (more than %d bytes)", name, ErrTooLarge, maxGz)
+		}
 		if errors.Is(err, bufio.ErrTooLong) {
 			return List{}, warns, fmt.Errorf("%s:%d: line longer than %d bytes", name, lineNo+1, maxLineLen)
 		}
@@ -187,6 +208,28 @@ func ParseWithOptions(name string, r io.Reader, opts ParseOptions) (List, []Warn
 		return List{}, warns, perr
 	}
 	return NormalizeEntries(entries), warns, nil
+}
+
+// capReader reads from r and fails with ErrTooLarge once more than left
+// bytes have been read.
+type capReader struct {
+	r    io.Reader
+	left int64
+}
+
+func (c *capReader) Read(p []byte) (int, error) {
+	if c.left < 0 {
+		return 0, ErrTooLarge
+	}
+	if int64(len(p)) > c.left+1 {
+		p = p[:c.left+1]
+	}
+	n, err := c.r.Read(p)
+	c.left -= int64(n)
+	if c.left < 0 {
+		return n, ErrTooLarge
+	}
+	return n, err
 }
 
 const expiresKey = "expires="
