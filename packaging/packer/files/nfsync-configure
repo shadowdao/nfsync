@@ -1,0 +1,65 @@
+#!/bin/bash
+# nfsync-configure: install the agent config on an nfsync proxy AMI and start
+# the agent. Meant for user data; safe to run again (replaces the config and
+# restarts the agent).
+#
+#   nfsync-configure --file /path/agent.json
+#   nfsync-configure --stdin                     < agent.json
+#   nfsync-configure --ssm-parameter NAME [--region R]
+#
+# --ssm-parameter reads a (SecureString or String) parameter with the AWS CLI;
+# the instance role needs ssm:GetParameter (and kms:Decrypt for a customer
+# managed key) and, without a NAT gateway, an "ssm" interface VPC endpoint.
+set -euo pipefail
+
+dest=/etc/nfsync/agent.json
+src="" param="" region="" stdin=0
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--file) src=$2; shift 2 ;;
+	--stdin) stdin=1; shift ;;
+	--ssm-parameter) param=$2; shift 2 ;;
+	--region) region=$2; shift 2 ;;
+	-h|--help) sed -n '2,13p' "$0"; exit 0 ;;
+	*) echo "nfsync-configure: unknown argument $1" >&2; exit 2 ;;
+	esac
+done
+
+install -d -m 0700 /etc/nfsync
+tmp=$(mktemp /etc/nfsync/.agent.json.XXXXXX)
+trap 'rm -f "$tmp"' EXIT
+chmod 0600 "$tmp"
+
+if [ -n "$param" ]; then
+	if [ -z "$region" ]; then
+		tok=$(curl -fsS -m 5 -X PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 60')
+		region=$(curl -fsS -m 5 -H "X-aws-ec2-metadata-token: $tok" http://169.254.169.254/latest/meta-data/placement/region)
+	fi
+	# The endpoint or the role may not be ready the moment the instance boots.
+	for i in $(seq 1 30); do
+		if aws ssm get-parameter --region "$region" --name "$param" --with-decryption \
+			--query Parameter.Value --output text >"$tmp" 2>/tmp/nfsync-configure.err; then
+			break
+		fi
+		[ "$i" = 30 ] && { cat /tmp/nfsync-configure.err >&2; exit 1; }
+		sleep 10
+	done
+elif [ -n "$src" ]; then
+	cat -- "$src" >"$tmp"
+elif [ "$stdin" = 1 ]; then
+	cat >"$tmp"
+else
+	echo "nfsync-configure: need --file, --stdin or --ssm-parameter" >&2
+	exit 2
+fi
+
+python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$tmp" ||
+	{ echo "nfsync-configure: agent config is not valid JSON" >&2; exit 1; }
+mv -f "$tmp" "$dest"
+trap - EXIT
+
+# The units' ConditionPathExists is true now. The baseline runs first
+# (Requires=), then the agent fetches, applies nftables and starts HAProxy.
+systemctl restart nfsync-baseline.service
+systemctl restart nfsync.service
+echo "nfsync-configure: $dest installed; nfsync started"

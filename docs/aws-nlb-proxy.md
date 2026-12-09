@@ -14,11 +14,12 @@ Prices are **examples** for us-east-1, on-demand, as of that date.
 ## Contents
 
 - [Architecture](#architecture)
+- [Deploying: AMI + Terraform module](#deploying-ami--terraform-module)
 - [When to use this pattern](#when-to-use-this-pattern)
 - [Client IP: preservation or PROXY protocol](#client-ip-preservation-or-proxy-protocol)
 - [Security groups](#security-groups)
 - [Health checks](#health-checks)
-- [Example: Terraform](#example-terraform)
+- [Example: Terraform without the module (quick start)](#example-terraform-without-the-module-quick-start)
 - [IAM and the S3 source](#iam-and-the-s3-source)
 - [Sizing](#sizing)
 - [Keeping costs down](#keeping-costs-down)
@@ -52,6 +53,56 @@ Prices are **examples** for us-east-1, on-demand, as of that date.
 - Proxy hosts have no public IP and no NAT: they reach the config bucket through an S3 gateway VPC
   endpoint.
 - At least **two proxy hosts in two Availability Zones**, with the NLB enabled in the same AZs.
+
+## Deploying: AMI + Terraform module
+
+The repository ships the pieces this guide describes, ready to use:
+
+| | What it is |
+|---|---|
+| [`packaging/packer`](../packaging/packer/README.md) | Packer template for an **AL2023 proxy AMI** (arm64 or amd64): nfsync (release verified with the release key, or a local dev build), HAProxy pinned and version-locked, the units and drop-ins from `packaging/systemd`, the conntrack and file-descriptor tuning from [Sizing](#sizing), IMDSv2 required, encrypted gp3 root. **No agent config** in the image. |
+| [`deploy/terraform/modules/nfsync-proxy`](../deploy/terraform/modules/nfsync-proxy/README.md) | Terraform module: NLB with security group, one listener + target group per port, `/healthz` health check, host security group, launch template, ASG with rolling instance refresh, least-privilege instance role for the S3 source, optional S3 gateway endpoint. Renders `agent.json` from its inputs. |
+| [`deploy/terraform/examples/basic`](../deploy/terraform/examples/basic/README.md) | Runnable example: its own VPC (public NLB subnets, private host subnets, no NAT), config bucket, the module, a tiny test backend. |
+
+The usual flow:
+
+1. Build the AMI once per nfsync/HAProxy/AL2023 update:
+   `packer build -var nfsync_version=0.1.0 packaging/packer` (see its README for regions, sharing
+   and CI).
+2. Use the module with the AMI id, your subnets, listeners, client IP mode and the agent settings
+   (environment, bucket/prefix, signing keys). `terraform output -raw agent_config_json` is the
+   agents' config; give it to `nfsync build`/`publish --agent-config` in CI.
+3. Publish a signed manifest with a filter policy per listener port and a `proxy` stanza
+   ([publishing.md](publishing.md)). The hosts turn healthy within a pull interval.
+4. Roll out a new AMI or agent config by changing `ami_id` or the inputs: the launch template
+   changes and the ASG's instance refresh replaces the hosts one at a time, each new host passing
+   `/healthz` before an old one goes.
+
+**A host without agent config does nothing.** The AMI's `nfsync-baseline.service` and
+`nfsync.service` only start once `/etc/nfsync/agent.json` exists (`ConditionPathExists`), and
+HAProxy only once nfsync has rendered its config. An instance launched from the AMI without user
+data boots like plain AL2023 (no nftables table, reachable as its security groups allow, `/healthz`
+not served, so a load balancer never uses it); it can't lock itself out with a drop-all baseline.
+The module's user data runs `nfsync-configure`, which writes the config and starts the units; on
+later boots the baseline restores last-known-good early, as usual. Details:
+[packaging/packer](../packaging/packer/README.md#booting-without-a-config).
+
+**Agent config delivery.** By default the config travels in the launch template's user data (it
+holds only public keys and addresses). With `agent_config_delivery = "ssm_parameter"` it is stored
+in an SSM parameter instead, read at boot (needs an `ssm` interface endpoint or NAT). Either way a
+change creates a new launch template version and an instance refresh: the agent reads its config
+only at start.
+
+**Client IP mode.** The module's `client_ip_mode` sets the target group side of
+[option A or B](#client-ip-preservation-or-proxy-protocol) (`preserve` or `proxy_protocol_v2`);
+the manifest must match (filter policies with client lists for A; `accept_proxy` plus
+`allow`/`deny` on the listeners and a policy admitting only the module's `nlb_subnet_cidrs`
+output for B). Option B also needs `health_check = { on_traffic_port = true }`: the NLB sends the
+PROXY header on health checks too, which `/healthz` rejects (see
+[Option B](#option-b-proxy-protocol-v2)).
+
+The rest of this page explains the choices the module and the AMI make, and shows the same setup
+as plain Terraform and user data, for when you can't build an AMI.
 
 ## When to use this pattern
 
@@ -168,19 +219,29 @@ Put the NLB in **dedicated small subnets** (a /28 per AZ) so "the NLB's subnets"
 else. Internet-facing NLBs take their private node addresses from the subnet; internal NLBs can be
 given fixed private IPv4 addresses per subnet (`subnet_mapping.private_ipv4_address`).
 
-**Health checks with PROXY v2: check before you rely on `/healthz`.** AWS documents that "after
-you enable proxy protocol, the proxy protocol header is also included in health check connections
-from the load balancer" (without client information), and that targets that can't parse it fail with
-errors like `HTTP 400`
+**Health checks with PROXY v2: `/healthz` doesn't work, use a TCP check on the listener port.**
+AWS documents that "after you enable proxy protocol, the proxy protocol header is also included in
+health check connections from the load balancer" (without client information), and that targets
+that can't parse it fail with errors like `HTTP 400`
 ([target group attributes](https://docs.aws.amazon.com/elasticloadbalancing/latest/network/edit-target-group-attributes.html)).
-The docs don't say whether this also applies to an HTTP health check on a different port. nfsync's
-`/healthz` does not accept a PROXY header, so if the NLB sends one there, every host fails the check.
-Test it on a staging target group: if the targets stay unhealthy (a response code mismatch)
-while `curl http://<host>:9180/healthz` from inside the VPC returns `200`, the header is the cause.
-If so, the fallback is a TCP health check on the
-listener port (HAProxy accepts the header there), which loses the `/healthz` guarantee: a host
-counts as healthy as soon as HAProxy listens, possibly with a config from a previous boot (see
-[proxy-mode.md](proxy-mode.md#load-balancer-health-check-and-the-safe-list)). This is one more
+Tested on 2026-12-09 (us-east-1, instance targets, HTTP health check on port 9180 while the
+listener port is 80): **this applies to an HTTP health check on a different port too.** A packet
+capture on a proxy host showed each check connection to 9180 starting with the 23-byte PROXY v2
+header (`LOCAL` command) followed by `GET /healthz HTTP/1.1` from `ELB-HealthChecker/2.0`.
+nfsync's `/healthz` answers that with `400 Bad Request` (it does not accept a PROXY header), every
+target turned unhealthy within a minute of enabling PROXY v2 on the target group, and the Auto
+Scaling group (ELB health checks) started replacing hosts that were in fact serving traffic, while
+`curl http://<host>:9180/healthz` from the host itself returned `200`.
+
+The working setup is a **TCP health check on the listener port** (`port = "traffic-port"`):
+HAProxy accepts the header there (`accept_proxy`), the nftables policy on the port admits the NLB
+subnets, and the targets were healthy within about 40 s in the same test. It loses the `/healthz`
+guarantee: a host counts as healthy as soon as HAProxy listens, possibly with a config from a
+previous boot (see [proxy-mode.md](proxy-mode.md#load-balancer-health-check-and-the-safe-list)).
+On a fresh host HAProxy only starts once nfsync has applied a manifest (the AMI's HAProxy unit
+waits for the rendered config), which keeps most of the guarantee for new hosts. The Terraform
+module's `health_check = { on_traffic_port = true }` sets this up, and the module warns at plan time about
+an HTTP check together with `client_ip_mode = "proxy_protocol_v2"`. This is one more
 reason to prefer option A.
 
 If the service itself needs the client address, set `send_proxy_v2: true` on the backend (the
@@ -265,8 +326,11 @@ safe here: a host that answers `503` is either in the baseline, which drops ever
 list, or enforces its nftables config while HAProxy doesn't serve the agent's config, so clients are
 still filtered and their connections fail or reach whatever HAProxy runs.
 
-## Example: Terraform
+## Example: Terraform without the module (quick start)
 
+The [module](#deploying-ami--terraform-module) builds this for you. This section shows the same
+resources as plain Terraform, with the stock AL2023 AMI and a user-data script that installs
+everything at boot: a quick start with nothing to build, and a reference for what the module does.
 Illustrative, for the AWS provider v5 or later, AL2023 on Graviton (arm64). Variables such as the
 VPC, subnets and route tables are assumed to exist. It uses client IP preservation (option A),
 instance targets and one listener (PostgreSQL on 5432 to an RDS endpoint).
@@ -347,7 +411,9 @@ resource "aws_lb_listener" "pg" {
 ```
 
 For option B, use `target_type = "ip"`, `preserve_client_ip = false`, `proxy_protocol_v2 = true`,
-and `accept_proxy` on the listener (below).
+a TCP health check on the listener port (`protocol = "TCP"`, `port = "traffic-port"`, no `path` or
+`matcher`; see [Option B](#option-b-proxy-protocol-v2)), and `accept_proxy` on the listener
+(below).
 
 ### Proxy hosts
 
@@ -452,8 +518,8 @@ host. `dnf` reaches the Amazon Linux 2023 repositories through the S3 gateway en
 (the repositories are S3 buckets, `al2023-repos-<region>-...`; if the endpoint has a restrictive
 policy, allow them, see
 [updating without internet access](https://repost.aws/knowledge-center/ec2-al1-al2-update-yum-without-internet)).
-For production, bake an AMI with the same steps (EC2 Image Builder or Packer) so a host doesn't
-depend on downloads at boot.
+For production, use the [AMI](../packaging/packer/README.md) built with the same steps, so a host
+doesn't depend on downloads at boot.
 
 ```bash
 #!/bin/bash
@@ -468,8 +534,9 @@ for f in "nfsync_$${v}_linux_$${arch}.zip" "nfsync_$${v}_SHA256SUMS" "nfsync_$${
   aws s3 cp --only-show-errors "s3://${bucket}/releases/v$${v}/$f" .
 done
 export GNUPGHOME="$dir/gnupg" && install -d -m 0700 "$GNUPGHOME"
-gpg --batch --import release-signing-key.asc
-status=$(gpg --batch --status-fd 1 --verify "nfsync_$${v}_SHA256SUMS.sig" "nfsync_$${v}_SHA256SUMS")
+# --no-autostart: AL2023's gnupg2-minimal has no gpg-agent; without it --import exits 2.
+gpg --batch --no-autostart --import release-signing-key.asc
+status=$(gpg --batch --no-autostart --status-fd 1 --verify "nfsync_$${v}_SHA256SUMS.sig" "nfsync_$${v}_SHA256SUMS")
 grep -Eq '^\[GNUPG:\] VALIDSIG .*997F4330460FBB04B967FF0E5F4050088E1457E9' <<<"$status"  # README's key
 sha256sum --ignore-missing -c "nfsync_$${v}_SHA256SUMS"
 unzip -o "nfsync_$${v}_linux_$${arch}.zip" nfsync && install -m 0755 nfsync /usr/bin/nfsync

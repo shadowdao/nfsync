@@ -4,3 +4,9 @@
 *.test
 *.out
 coverage.*
+packer-manifest.json
+.terraform/
+.terraform.lock.hcl
+*.tfstate
+*.tfstate.*
+*.tfvars

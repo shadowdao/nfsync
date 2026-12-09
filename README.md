@@ -183,6 +183,7 @@ nfsync status                                               # what the running a
 - [Proxy mode](docs/proxy-mode.md): nfsync + HAProxy in front of services that can't run the agent
   (topology, PROXY protocol, the `proxy` stanza, failure behaviour, UDP).
   - [On AWS: NLB → proxy hosts → service](docs/aws-nlb-proxy.md): client IP, health checks, Terraform, sizing, costs, WAF
+    - [Proxy AMI (Packer)](packaging/packer/README.md) and [Terraform module](deploy/terraform/modules/nfsync-proxy/README.md) ([example](deploy/terraform/examples/basic/README.md))
 - [Kubernetes nodes](docs/kubernetes.md): the container image, DaemonSet, what is and isn't
   filtered on a node, safe list per CNI, rollout, removal.
 - [Design specification](nfsync-spec.md)
