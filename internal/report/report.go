@@ -9,6 +9,13 @@ import (
 	"time"
 )
 
+// DropLogStatus reports drop logging (log.drops).
+type DropLogStatus struct {
+	NFLOGGroup int    `json:"nflog_group"`
+	Listening  bool   `json:"listening"`
+	Error      string `json:"error,omitempty"`
+}
+
 // Enforcement values.
 const (
 	EnforcementBaseline = "baseline" // never configured: drop all except the safe list
@@ -41,6 +48,8 @@ type Status struct {
 	LastRollback      *RollbackEvent    `json:"last_rollback,omitempty"`
 	Lists             []ListStatus      `json:"lists,omitempty"`
 	LastApplyMode     string            `json:"last_apply_mode,omitempty"` // full | elements | noop
+	// DropLogging is set when log.drops is enabled.
+	DropLogging *DropLogStatus `json:"drop_logging,omitempty"`
 	// FlowsKilled and SocketsKilled are the totals of the last revocation
 	// run (spec section 8), i.e. of the last apply or staleness transition
 	// that newly blocked sources. Details are in Revocation.LastRun.

@@ -63,6 +63,8 @@ containers and Kubernetes NodePorts are therefore filtered on the port the clien
 
 ### Proxy mode
 
+> HAProxy will be replaced by a built-in proxy in 0.3.0 ([design note](docs/design/builtin-proxy.md)).
+
 For services that can't run the agent (managed databases, appliances), `mode: "proxy"` runs nfsync on
 a fleet of proxy hosts behind a load balancer: the same nftables filtering, plus an HAProxy config
 rendered from the manifest's `proxy` stanza, validated with `haproxy -c`, swapped in atomically and
@@ -183,6 +185,8 @@ nfsync status                                               # what the running a
   - [S3, Cloudflare R2, MinIO (`s3`)](docs/sources/s3.md)
   - [Consul KV (`consul`)](docs/sources/consul.md), with the `watch` trigger for near-instant updates
 - [Agent configuration reference](docs/agent-config.md): every setting, its env var and default.
+- [Logs and drop logging](docs/agent-config.md#logs): JSON events, logging blocked traffic, and
+  shipping logs to CloudWatch, Graylog or Datadog.
 - [Running in production](docs/operations.md): boot and config delivery, new instances during
   source outages, long-lived connections, safe lists for clustered services, conntrack, drift.
 - [Writing and publishing a config](docs/publishing.md): manifest, lists, signing, publish order.
@@ -192,7 +196,7 @@ nfsync status                                               # what the running a
     - [Proxy AMI (Packer)](packaging/packer/README.md) and [Terraform module](deploy/terraform/modules/nfsync-proxy/README.md) ([example](deploy/terraform/examples/basic/README.md))
 - [Kubernetes nodes](docs/kubernetes.md): the container image, DaemonSet, what is and isn't
   filtered on a node, safe list per CNI, rollout, removal.
-- [Design specification](nfsync-spec.md)
+- [Design specification](nfsync-spec.md); [built-in proxy design note](docs/design/builtin-proxy.md) (draft, replaces HAProxy in 0.3.0)
 
 ## Commands
 

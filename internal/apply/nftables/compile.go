@@ -348,6 +348,22 @@ func (c *compiler) rule(chain string, r ir.Rule) (ruleProgram, error) {
 	if r.Counter {
 		e = append(e, &expr.Counter{})
 	}
+	if l := r.Log; l != nil {
+		if l.Rate == 0 || l.Burst == 0 {
+			return rp, fmt.Errorf("log needs a rate and burst")
+		}
+		if len(l.Prefix) > ir.MaxLogPrefix {
+			return rp, fmt.Errorf("log prefix longer than %d bytes", ir.MaxLogPrefix)
+		}
+		e = append(e,
+			&expr.Limit{Type: expr.LimitTypePkts, Rate: uint64(l.Rate), Unit: expr.LimitTimeSecond, Burst: l.Burst},
+			&expr.Log{
+				Key:     1<<unix.NFTA_LOG_GROUP | 1<<unix.NFTA_LOG_PREFIX | 1<<unix.NFTA_LOG_SNAPLEN,
+				Group:   l.Group,
+				Data:    []byte(l.Prefix),
+				Snaplen: l.Snaplen,
+			})
+	}
 	switch r.Verdict {
 	case ir.Accept:
 		e = append(e, &expr.Verdict{Kind: expr.VerdictAccept})

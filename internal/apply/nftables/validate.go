@@ -230,6 +230,20 @@ func checkRule(r ir.Rule, fams map[string]ir.Family, chains map[string]*ir.Chain
 	default:
 		add("unknown verdict %q", r.Verdict)
 	}
+	if l := r.Log; l != nil {
+		if l.Rate == 0 || l.Burst == 0 {
+			add("log needs a rate and burst")
+		}
+		if len(l.Prefix) > ir.MaxLogPrefix {
+			add("log prefix longer than %d bytes", ir.MaxLogPrefix)
+		}
+		if strings.ContainsRune(l.Prefix, 0) || !textSafe(l.Prefix) {
+			add("log prefix %q contains a quote, backslash or control character", l.Prefix)
+		}
+		if r.Verdict != ir.None {
+			add("a log rule has no verdict")
+		}
+	}
 	if len(r.Comment) > maxCommentLen {
 		add("comment longer than %d bytes", maxCommentLen)
 	}

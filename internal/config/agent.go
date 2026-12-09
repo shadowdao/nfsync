@@ -32,6 +32,10 @@ const (
 	DefaultAllowlistShrinkPercent = 50
 	DefaultSourceTimeout          = 30 * time.Second
 	DefaultRollbackWindow         = 30 * time.Second
+	DefaultNFLOGGroup             = 2710
+	DefaultDropLogRate            = 5
+	DefaultDropLogBurst           = 10
+	DefaultDropLogMaxEvents       = 50
 	DefaultRollbackCheckInterval  = 5 * time.Second
 	DefaultRollbackCommandTimeout = 10 * time.Second
 	// DefaultMaxConntrackPercent is revocation.max_conntrack_percent.
@@ -103,6 +107,13 @@ type AgentFlags struct {
 	RollbackCheckInterval  *time.Duration // --rollback-check-interval
 	RollbackCommandTimeout *time.Duration // --rollback-command-timeout
 	RollbackOnListChanges  *bool          // --rollback-on-list-changes
+	LogFormat              string         // --log-format
+	LogDropsEnabled        *bool          // --log-drops-enabled
+	LogDropsNFLOGGroup     *int           // --log-drops-nflog-group
+	LogDropsRate           *int           // --log-drops-rate-per-second
+	LogDropsBurst          *int           // --log-drops-burst
+	LogDropsDefault        *bool          // --log-drops-default-inbound
+	LogDropsMaxEvents      *int           // --log-drops-max-events-per-second
 	// RollbackCommand: JSON array or space-separated words (--rollback-command).
 	RollbackCommand               string
 	RevocationEnabled             *bool  // --revocation-enabled
@@ -174,6 +185,14 @@ type AgentFlags struct {
 //	                                 or whitespace-separated words
 //	NFSYNC_ROLLBACK_COMMAND_TIMEOUT  rollback.command_timeout (Go duration)
 //	NFSYNC_ROLLBACK_ON_LIST_CHANGES  rollback.on_list_changes (true/false)
+//	NFSYNC_LOG_FORMAT                log.format ("text" or "json")
+//	NFSYNC_LOG_DROPS_ENABLED         log.drops.enabled (true/false)
+//	NFSYNC_LOG_DROPS_NFLOG_GROUP     log.drops.nflog_group (0-65535)
+//	NFSYNC_LOG_DROPS_RATE_PER_SECOND log.drops.rate_per_second (integer)
+//	NFSYNC_LOG_DROPS_BURST           log.drops.burst (integer)
+//	NFSYNC_LOG_DROPS_DEFAULT_INBOUND log.drops.default_inbound (true/false)
+//	NFSYNC_LOG_DROPS_MAX_EVENTS_PER_SECOND
+//	                                 log.drops.max_events_per_second (integer)
 //	NFSYNC_REVOCATION_ENABLED        revocation.enabled (true/false)
 //	NFSYNC_REVOCATION_METHODS        revocation.methods, comma-separated
 //	                                 ("rules,conntrack,sockets")
@@ -335,6 +354,13 @@ func applyEnv(c *AgentConfig, env map[string]string, errs *Errors) []safeOrigin 
 	dur("NFSYNC_ROLLBACK_CHECK_INTERVAL", &c.Rollback.CheckInterval)
 	dur("NFSYNC_ROLLBACK_COMMAND_TIMEOUT", &c.Rollback.CommandTimeout)
 	boolean("NFSYNC_ROLLBACK_ON_LIST_CHANGES", &c.Rollback.OnListChanges)
+	str("NFSYNC_LOG_FORMAT", &c.Log.Format)
+	boolean("NFSYNC_LOG_DROPS_ENABLED", &c.Log.Drops.Enabled)
+	integer("NFSYNC_LOG_DROPS_NFLOG_GROUP", &c.Log.Drops.NFLOGGroup)
+	integer("NFSYNC_LOG_DROPS_RATE_PER_SECOND", &c.Log.Drops.RatePerSecond)
+	integer("NFSYNC_LOG_DROPS_BURST", &c.Log.Drops.Burst)
+	boolean("NFSYNC_LOG_DROPS_DEFAULT_INBOUND", &c.Log.Drops.DefaultInbound)
+	integer("NFSYNC_LOG_DROPS_MAX_EVENTS_PER_SECOND", &c.Log.Drops.MaxEventsPerSecond)
 	if v, ok := get("NFSYNC_ROLLBACK_COMMAND"); ok {
 		argv, err := parseCommandSpec(v)
 		if err != nil {
@@ -445,6 +471,21 @@ func applyFlags(c *AgentConfig, f AgentFlags, errs *Errors) []safeOrigin {
 	}
 	if f.RollbackOnListChanges != nil {
 		c.Rollback.OnListChanges = *f.RollbackOnListChanges
+	}
+	str(f.LogFormat, &c.Log.Format)
+	if f.LogDropsEnabled != nil {
+		c.Log.Drops.Enabled = *f.LogDropsEnabled
+	}
+	if f.LogDropsDefault != nil {
+		c.Log.Drops.DefaultInbound = *f.LogDropsDefault
+	}
+	for _, p := range []struct{ src, dst **int }{
+		{&f.LogDropsNFLOGGroup, &c.Log.Drops.NFLOGGroup}, {&f.LogDropsRate, &c.Log.Drops.RatePerSecond},
+		{&f.LogDropsBurst, &c.Log.Drops.Burst}, {&f.LogDropsMaxEvents, &c.Log.Drops.MaxEventsPerSecond},
+	} {
+		if *p.src != nil {
+			*p.dst = new(**p.src)
+		}
 	}
 	dur(f.RollbackWindow, &c.Rollback.Window, "--rollback-window")
 	dur(f.RollbackCheckInterval, &c.Rollback.CheckInterval, "--rollback-check-interval")
@@ -705,6 +746,11 @@ func ApplyAgentDefaults(c *AgentConfig) {
 		c.Proxy.ReloadCommand = slices.Clone(DefaultProxyReloadCommand)
 	}
 	defDur(&c.Proxy.CheckTimeout, DefaultProxyCheckTimeout)
+	def(&c.Log.Format, LogFormatText)
+	defInt(&c.Log.Drops.NFLOGGroup, DefaultNFLOGGroup)
+	defInt(&c.Log.Drops.RatePerSecond, DefaultDropLogRate)
+	defInt(&c.Log.Drops.Burst, DefaultDropLogBurst)
+	defInt(&c.Log.Drops.MaxEventsPerSecond, DefaultDropLogMaxEvents)
 
 	if c.Source.Type == "" && c.Source.URL != "" {
 		u := strings.ToLower(c.Source.URL)
@@ -854,6 +900,23 @@ func ValidateAgentConfig(c *AgentConfig) error {
 	}
 	if s := c.AllowlistShrinkPercent; s != nil && (*s < 0 || *s > 100) {
 		errs.addf("allowlist_shrink_percent", nil, "must be 0-100 (0 disables the check), got %d", *s)
+	}
+	switch c.Log.Format {
+	case LogFormatText, LogFormatJSON:
+	default:
+		errs.addf("log.format", nil, "invalid value %q: must be %q or %q", c.Log.Format, LogFormatText, LogFormatJSON)
+	}
+	if g := c.Log.Drops.NFLOGGroup; g != nil && (*g < 0 || *g > 65535) {
+		errs.addf("log.drops.nflog_group", nil, "must be 0-65535, got %d", *g)
+	}
+	if r := c.Log.Drops.RatePerSecond; r != nil && (*r < 1 || *r > 10000) {
+		errs.addf("log.drops.rate_per_second", nil, "must be 1-10000, got %d", *r)
+	}
+	if b := c.Log.Drops.Burst; b != nil && (*b < 1 || *b > 100000) {
+		errs.addf("log.drops.burst", nil, "must be 1-100000, got %d", *b)
+	}
+	if m := c.Log.Drops.MaxEventsPerSecond; m != nil && *m < 1 {
+		errs.addf("log.drops.max_events_per_second", nil, "must be at least 1, got %d", *m)
 	}
 	if d := c.Rollback.CheckInterval; d != nil && d.Duration <= 0 {
 		errs.add("rollback.check_interval", "must be positive", nil)

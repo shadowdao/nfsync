@@ -41,4 +41,21 @@ type Input struct {
 	Policies       []PolicyInput
 	// Lists by name; every list named by an Enforcing policy must be present.
 	Lists map[string]lists.List
+	// DropLog, when set, logs dropped packets (see DropLog).
+	DropLog *DropLog
 }
+
+// DropLog configures drop logging: every drop rule gets a twin just before
+// it with the same match and a rate-limited NFLOG statement whose prefix is
+// the drop rule's comment (DropLogPrefix). The safe list and accept rules
+// are never logged.
+type DropLog struct {
+	Group          uint16
+	Rate, Burst    uint32
+	DefaultInbound bool // also log the final default_inbound drop
+}
+
+// DropLogSnaplen is the number of bytes of each logged packet copied to
+// the agent: enough for an IPv6 header, a few extension headers and the
+// TCP/UDP ports.
+const DropLogSnaplen = 128

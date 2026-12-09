@@ -36,6 +36,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/shadowdao/nfsync/internal/events"
 	"net/netip"
 	"os/exec"
 	"slices"
@@ -320,7 +321,7 @@ func (a *Agent) rollbackLocked(ctx context.Context, prev saved, des *desired, sh
 	if interrupted {
 		reason = "self-check interrupted (" + reason + ")"
 	}
-	a.d.Log.Error("ROLLBACK: restoring previous ruleset",
+	a.d.Log.Error("ROLLBACK: restoring previous ruleset", events.Attr(events.Rollback), "result", "rolled_back",
 		"version", version, "reason", reason, "previous_version", prev.status.ConfigVersion)
 
 	target := prev.applied
@@ -337,7 +338,7 @@ func (a *Agent) rollbackLocked(ctx context.Context, prev saved, des *desired, sh
 	// Proxy mode: put the previous HAProxy config back as well (a no-op
 	// when the applier already restored it after its own failure).
 	if err := a.restoreProxy(rctx, prev.current); err != nil {
-		a.d.Log.Error("rollback: restoring the previous proxy config failed; retried on the next pass", "err", err)
+		a.d.Log.Error("rollback: restoring the previous proxy config failed; retried on the next pass", events.Attr(events.ProxyFailed), "err", err)
 	}
 
 	a.current, a.lastSizes, a.listStatus = prev.current, prev.lastSizes, prev.listStatus

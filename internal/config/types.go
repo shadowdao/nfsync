@@ -190,6 +190,49 @@ type AgentConfig struct {
 	Revocation RevocationConfig `json:"revocation,omitempty"`
 	// Proxy configures the HAProxy applier. Used in mode "proxy" only.
 	Proxy ProxyConfig `json:"proxy,omitempty"`
+	// Log configures the agent's log output and drop logging.
+	Log LogConfig `json:"log,omitempty"`
+}
+
+// Log formats.
+const (
+	LogFormatText = "text"
+	LogFormatJSON = "json"
+)
+
+// LogConfig configures logging. Logs go to stderr (the journal under
+// systemd, the container log on Kubernetes); shipping them elsewhere is the
+// job of a log shipper (docs/agent-config.md#logs).
+type LogConfig struct {
+	// Format: "text" (default, logfmt-style) or "json" (one object per
+	// line). Every significant line carries an "event" attribute.
+	Format string `json:"format,omitempty"`
+	// Drops logs dropped packets (opt-in).
+	Drops DropLogConfig `json:"drops,omitempty"`
+}
+
+// DropLogConfig configures logging of dropped packets: each drop rule gets
+// a rate-limited nftables `log group` twin, and the agent turns the packets
+// it receives over NFLOG into "drop" events.
+type DropLogConfig struct {
+	// Enabled turns drop logging on. Default false.
+	Enabled bool `json:"enabled,omitempty"`
+	// NFLOGGroup is the netfilter log group (0-65535) the rules log to and
+	// the agent listens on. Default 2710. Only one process can listen on a
+	// group, so pick one no other tool (ulogd, another agent) uses.
+	NFLOGGroup *int `json:"nflog_group,omitempty"`
+	// RatePerSecond and Burst limit logged packets per rule, in the
+	// kernel (nftables `limit`). Defaults 5 and 10. Packets over the limit
+	// are still dropped, just not logged.
+	RatePerSecond *int `json:"rate_per_second,omitempty"`
+	Burst         *int `json:"burst,omitempty"`
+	// DefaultInbound also logs the final default_inbound drop (traffic to
+	// ports no policy or safe-list entry covers: mostly scans). Default false.
+	DefaultInbound bool `json:"default_inbound,omitempty"`
+	// MaxEventsPerSecond caps drop events across all rules in the agent;
+	// the excess is counted and reported in a "drops_suppressed" event.
+	// Default 50.
+	MaxEventsPerSecond *int `json:"max_events_per_second,omitempty"`
 }
 
 // ProxyConfig is the agent-local part of proxy mode (decision D18): where

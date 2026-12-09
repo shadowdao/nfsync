@@ -92,6 +92,7 @@ the baseline ruleset or the configuration errors. The JSON Schema is `nfsync sch
 | `proxy.config_dir` | `NFSYNC_PROXY_CONFIG_DIR` | `/etc/haproxy/nfsync` | Proxy mode: directory nfsync owns for rendered configs. Start HAProxy with `-f <config_dir>/current/haproxy.cfg`. |
 | `proxy.reload_command` | `NFSYNC_PROXY_RELOAD_COMMAND` (JSON array, or space-separated words) | `["systemctl","reload-or-restart","haproxy"]` | Proxy mode: argv run without a shell after a new config is in place (also starts HAProxy if it isn't running). Alternatives (master CLI, `kill -USR2`) in [proxy-mode.md](proxy-mode.md#local-settings). |
 | `proxy.check_timeout` | `NFSYNC_PROXY_CHECK_TIMEOUT` | `10s` | Proxy mode: limit for `haproxy -c`, each reload, and the check that every listener accepts connections after a reload. |
+| `log.format`, `log.drops.*` | `NFSYNC_LOG_FORMAT`, `NFSYNC_LOG_DROPS_*` | `text`, drop logging off | Log format and drop logging; see [Logs](#logs). |
 | `backend` | `NFSYNC_BACKEND` | `nftables` | `iptables` is reserved for a later milestone. |
 
 Durations use Go syntax: `90s`, `5m`, `24h`.
@@ -273,6 +274,133 @@ conntrack table size, per-policy candidates, kills and skipped limits, and error
 `proxy` (applied version and hash, listeners, last reload, last error; see
 [proxy-mode.md](proxy-mode.md#status-and-metrics)). If a load balancer must reach it, set `listen` to a
 reachable address **and** add the load balancer's source range to the safe list.
+
+## Logs
+
+The agent logs to stderr: the journal under systemd (`journalctl -u nfsync`), the container log on
+Kubernetes. `log.format` chooses `text` (default, `key=value`) or `json` (one object per line, best for
+log pipelines). Every significant line carries an `event` field with a stable name, so pipelines can
+filter and alert on events without parsing messages. Lines without `event` are diagnostics.
+
+| `event` | Level | Fields | When |
+|---|---|---|---|
+| `start` | INFO | `version`, `environment`, `mode`, `trigger`, `once`, `drop_logging` | `run` starts. |
+| `stop` | INFO | | `run` stops; kernel rules stay in place. |
+| `baseline_applied` | INFO | | Drop all inbound except the safe list. |
+| `lkg_applied` | INFO | `version` | Last-known-good restored. |
+| `lkg_unusable` | ERROR/WARN | `err` | Last-known-good failed verification. |
+| `kernel_kept` | WARN | | The enforced kernel ruleset is kept instead of the baseline. |
+| `state_seeded` | INFO | `version`, `state_dir` | `seed-state` wrote last-known-good. |
+| `config_applied` | INFO | `version`, `warnings` | A new manifest is enforced and persisted. |
+| `reconcile_failed` | ERROR | `err` (URLs redacted) | A pass failed: source, verification, validation or apply. Enforcement unchanged. |
+| `self_check` | INFO | `result` (`started`, `passed`), `version`, `window` | Rollback self-check. |
+| `rollback` | ERROR/INFO | `result` (`rolled_back`, `restored`, `revert_failed`), `version`, `reason`, `previous_version` | The self-check failed and the previous ruleset was restored. |
+| `policy_state` | INFO/WARN | `policy`, `from`, `to` (`enforcing`, `failed_closed`, `failed_closed_new`, `failed_open`) | A policy changed state (logged once per change). |
+| `drift_repaired` | WARN | `table_present` | The kernel table was changed or removed and was re-applied. |
+| `revocation` | INFO/ERROR | `trigger`, `flows_killed`, `sockets_killed`, `policies`, `duration_ms` (or `err`) | Established flows of newly blocked sources were killed. |
+| `revocation_skipped` | WARN | `policy`, `limit`, `max`, `flows`, `sockets` | A blast-radius limit stopped the kills (the block is in force). |
+| `capabilities` | INFO/ERROR | `conntrack`, `sockets`, ... (or `err`) | Revocation capabilities at start; drop logging unavailable. |
+| `proxy_applied` / `proxy_failed` | INFO/ERROR | `version`, `hash`, `listeners` / `err` | Proxy mode. |
+| `drop` | INFO | `rule`, `policy`, `reason`, `iif`, `src`, `dst`, `proto`, `sport`, `dport` | A packet was dropped ([drop logging](#drop-logging)). |
+| `drops_suppressed` | WARN | `count`, `max_per_second` | Drop events over `max_events_per_second` were counted, not logged. |
+
+Event names and their fields are a stable interface: new ones may be added; renaming or removing one
+is a breaking change listed in the changelog.
+
+### Drop logging
+
+Off by default. With `log.drops.enabled`, every drop rule in the agent's table gets a twin just before
+it with the same match and a rate-limited `log group` statement, and the agent turns the packets it
+receives into `drop` events:
+
+```json
+{"time":"2026-12-09T19:02:11Z","level":"INFO","msg":"packet dropped","event":"drop","rule":"policy:web deny abuse","policy":"web","reason":"deny abuse","iif":"eth0","src":"203.0.113.9","dst":"10.0.1.5","proto":"tcp","sport":51234,"dport":443}
+```
+
+| Setting | Env var | Default | Description |
+|---|---|---|---|
+| `log.format` | `NFSYNC_LOG_FORMAT` | `text` | `text` or `json`. |
+| `log.drops.enabled` | `NFSYNC_LOG_DROPS_ENABLED` | `false` | Log dropped packets. |
+| `log.drops.nflog_group` | `NFSYNC_LOG_DROPS_NFLOG_GROUP` | `2710` | Netfilter log group. Only one process can listen on a group: pick one that ulogd or other tools don't use. |
+| `log.drops.rate_per_second`, `.burst` | `NFSYNC_LOG_DROPS_RATE_PER_SECOND`, `NFSYNC_LOG_DROPS_BURST` | `5`, `10` | Logged packets per drop rule, limited in the kernel. Packets over the limit are still dropped, just not logged. |
+| `log.drops.default_inbound` | `NFSYNC_LOG_DROPS_DEFAULT_INBOUND` | `false` | Also log the final `default_inbound` drop: traffic to ports no policy or safe-list entry covers, mostly internet scans. |
+| `log.drops.max_events_per_second` | `NFSYNC_LOG_DROPS_MAX_EVENTS_PER_SECOND` | `50` | Cap across all rules in the agent; the excess is counted in a `drops_suppressed` event and `nfsync_drop_events_suppressed_total`. |
+
+What gets logged: drops by a policy's deny list, an `allow_listed` policy's default drop, a policy
+that failed closed, and (optionally) the final default drop. Accepted traffic and the safe list are
+never logged. Each logged packet is one sample, not a connection record: a blocked client retrying
+shows up several times, and a flood shows up at the rate limit, not at its real rate. The rule
+counters (`nft list table inet nfsync`) count every packet.
+
+Notes:
+
+- Like every agent setting, drop logging takes effect when the agent restarts; the rules are added
+  or removed then.
+- The agent needs `CAP_NET_ADMIN` to bind the group (the shipped units grant it). If the group is
+  taken, the agent logs `capabilities` with the error, shows it under `drop_logging` in `/status`,
+  and keeps enforcing; nothing is logged.
+- `/status` shows `drop_logging` (`nflog_group`, `listening`, `error`). Metrics:
+  `nfsync_drop_events_total{policy}`, `nfsync_drop_events_suppressed_total`,
+  `nfsync_drop_log_overruns_total` (packets the kernel could not deliver because the agent fell
+  behind).
+- In proxy mode, connections HAProxy refuses (source not allowed by a proxy listener) are not
+  logged by this feature; they never reach an nftables drop rule.
+
+### Shipping logs to CloudWatch, Graylog or Datadog
+
+nfsync does not ship logs itself: a firewall agent running as root should not hold cloud credentials
+or API keys, or stall when a log endpoint is slow. Use a log shipper that reads the journal (or the
+container log). Set `log.format: "json"` so the fields arrive as structured data. With
+[Fluent Bit](https://docs.fluentbit.io/):
+
+```ini
+[INPUT]
+    Name            systemd
+    Tag             nfsync
+    Systemd_Filter  _SYSTEMD_UNIT=nfsync.service
+    Read_From_Tail  On
+
+[FILTER]
+    Name            parser
+    Match           nfsync
+    Key_Name        MESSAGE
+    Parser          json
+    Reserve_Data    On
+
+# CloudWatch Logs (credentials from the instance role)
+[OUTPUT]
+    Name               cloudwatch_logs
+    Match              nfsync
+    region             us-east-1
+    log_group_name     /nfsync/agent
+    log_stream_prefix  host-
+    auto_create_group  On
+
+# Graylog (GELF)
+[OUTPUT]
+    Name                    gelf
+    Match                   nfsync
+    Host                    graylog.example.internal
+    Port                    12201
+    Mode                    tcp
+    Gelf_Short_Message_Key  msg
+
+# Datadog
+[OUTPUT]
+    Name        datadog
+    Match       nfsync
+    Host        http-intake.logs.datadoghq.com
+    TLS         On
+    apikey      ${DD_API_KEY}
+    dd_service  nfsync
+    dd_source   nfsync
+```
+
+Use the `[OUTPUT]` you need. Vector and the Datadog Agent's own journald input (`type: journald`,
+`include_units: [nfsync.service]`) work too. On Kubernetes, the cluster's log collector already reads the pod's stdout/stderr.
+
+For metrics, the existing `/metrics` endpoint can be scraped by the Datadog Agent (OpenMetrics check)
+and the CloudWatch agent (Prometheus scraping); see [Metrics](#metrics).
 
 ## Metrics
 

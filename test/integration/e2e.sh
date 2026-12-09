@@ -153,4 +153,21 @@ rm -rf "$src"
 nft delete table inet nfsync
 "$bin" apply-baseline --config "$w/seed.json"
 nftq '203.0.113.0/24' list set inet nfsync list_block_v4 || fail "seeded LKG not restored at boot"
+
+# 9. JSON logs with events, and drop logging: the daemon binds the NFLOG
+#    group, renders log rules and reports it in /status.
+NFSYNC_LOG_FORMAT=json NFSYNC_LOG_DROPS_ENABLED=true NFSYNC_LOG_DROPS_DEFAULT_INBOUND=true \
+	"$bin" run --config "$w/seed.json" 2>"$w/json.log" &
+pid=$!
+for _ in $(seq 50); do curl -fsS http://127.0.0.1:19180/status >/dev/null 2>&1 && break; sleep 0.1; done
+status=$(curl -fsS http://127.0.0.1:19180/status) || fail "status not served"
+grep -A3 '"drop_logging"' <<<"$status" | grep -q '"listening": true' || fail "drop logging not listening: $status"
+nftq 'log prefix "nfsync policy:web deny block" group 2710' list table inet nfsync || fail "no drop-log rule for the deny list"
+nftq 'log prefix "nfsync default_inbound:drop"' list table inet nfsync || fail "no drop-log rule for the default drop"
+head -1 "$w/json.log" | grep -q '"event":"start"' || fail "first log line is not a JSON start event: $(head -1 "$w/json.log")"
+grep -q '"event":"lkg_applied"' "$w/json.log" || fail "no lkg_applied event: $(cat "$w/json.log")"
+curl -fsS http://127.0.0.1:19180/metrics | grep -q '^nfsync_drop_events_suppressed_total 0' || fail "drop metrics missing"
+kill $pid
+wait $pid 2>/dev/null || true
+grep -q '"event":"stop"' "$w/json.log" || fail "no stop event"
 echo "E2E PASS"

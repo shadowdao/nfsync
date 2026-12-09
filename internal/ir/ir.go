@@ -198,4 +198,21 @@ type Rule struct {
 	Counter bool
 	// Comment is stored as the rule's userdata comment (max 128 bytes).
 	Comment string
+	// Log, when set, sends matching packets to an NFLOG group, rate-limited
+	// in the kernel: `limit rate R/second burst B packets log prefix "P"
+	// group G snaplen S`. The renderer puts such a rule, with no verdict,
+	// just before a drop rule with the same match (drop logging).
+	Log *Log
 }
+
+// Log is a rate-limited NFLOG statement.
+type Log struct {
+	Group   uint16
+	Prefix  string // at most MaxLogPrefix bytes
+	Snaplen uint32 // bytes of each packet copied to userspace
+	Rate    uint32 // packets per second (> 0)
+	Burst   uint32 // packets (> 0)
+}
+
+// MaxLogPrefix is the longest log prefix nftables accepts (NF_LOG_PREFIXLEN - 1).
+const MaxLogPrefix = 127

@@ -68,6 +68,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/shadowdao/nfsync/internal/events"
 	"log/slog"
 	"net/netip"
 	"slices"
@@ -222,7 +223,7 @@ func (r *Revoker) Probe() {
 	}
 	r.ctCap = check(config.RevokeConntrack, r.sys.ProbeConntrack)
 	r.sockCap = check(config.RevokeSockets, r.sys.ProbeSockets)
-	r.log.Info("revocation capabilities", "enabled", r.enabled, "methods", r.methods,
+	r.log.Info("revocation capabilities", events.Attr(events.Capabilities), "enabled", r.enabled, "methods", r.methods,
 		"conntrack", r.ctCap.Supported, "sockets", r.sockCap.Supported)
 	if slices.Contains(r.methods, config.RevokeConntrack) && !r.ctCap.Supported {
 		r.log.Warn("conntrack revocation unavailable; relying on rules", "reason", r.ctCap.Detail)
@@ -305,7 +306,7 @@ func (r *Revoker) Run(ctx context.Context, oldState, newState *View, trigger str
 	}
 	run := &report.RevocationRun{At: start, Trigger: trigger}
 	addErr := func(err error) {
-		r.log.Error("revocation", "err", err)
+		r.log.Error("revocation", events.Attr(events.Revocation), "err", err)
 		if len(run.Errors) < maxErrors {
 			run.Errors = append(run.Errors, err.Error())
 		}
@@ -330,7 +331,7 @@ func (r *Revoker) Run(ctx context.Context, oldState, newState *View, trigger str
 		run.SocketsKilled += p.killedSock
 	}
 	run.DurationMS = float64(time.Since(start).Microseconds()) / 1000
-	r.log.Info("revocation", "trigger", trigger, "flows_killed", run.FlowsKilled,
+	r.log.Info("revocation", events.Attr(events.Revocation), "trigger", trigger, "flows_killed", run.FlowsKilled,
 		"sockets_killed", run.SocketsKilled, "policies", len(run.Policies), "duration_ms", run.DurationMS)
 	return run
 }
@@ -412,7 +413,7 @@ func (r *Revoker) run(ctx context.Context, oldState, newState *View, plans []*po
 	}
 	for i, p := range plans {
 		if p.skipped != "" {
-			r.log.Warn("revocation skipped: blast-radius limit exceeded; the block is in force but established flows were not killed",
+			r.log.Warn("revocation skipped: blast-radius limit exceeded; the block is in force but established flows were not killed", events.Attr(events.RevocationSkip),
 				"policy", newState.Policies[i].Policy.Name, "limit", p.skipped, "max", p.limit,
 				"flows", len(p.flows), "sockets", len(p.socks))
 		}

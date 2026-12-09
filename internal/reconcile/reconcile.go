@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/shadowdao/nfsync/internal/events"
 	"log/slog"
 	"maps"
 	"net/netip"
@@ -94,6 +95,9 @@ type Agent struct {
 	rejected map[string]rejection
 	// revertTo is a rollback target whose apply failed; Reconcile retries it.
 	revertTo *ir.Ruleset
+	// policyStates is the last logged state per policy, so policy_state
+	// events are emitted on transitions only.
+	policyStates map[string]string
 }
 
 // desired is a verified, validated manifest with its list contents.
@@ -175,7 +179,7 @@ func (a *Agent) KeepKernelRuleset(ctx context.Context, cause error) (bool, error
 		return false, nil // already the baseline (e.g. from nfsync-baseline.service)
 	}
 	if !sameSafeList(base, cur) {
-		a.d.Log.Warn("kernel ruleset does not match the local safe list; not keeping it")
+		a.d.Log.Warn("kernel ruleset does not match the local safe list; not keeping it", events.Attr(events.LKGUnusable))
 		return false, nil
 	}
 	a.applied = cur
@@ -255,11 +259,11 @@ func (a *Agent) LoadLastKnownGood(ctx context.Context) error {
 			return fmt.Errorf("last-known-good: %w", err)
 		}
 		// The filter is enforced; HAProxy is retried on the next pass.
-		a.d.Log.Error("last-known-good: proxy config not applied", "err", err)
+		a.d.Log.Error("last-known-good: proxy config not applied", events.Attr(events.ProxyFailed), "err", err)
 		a.d.Reporter.SetError(err)
 	}
 	a.generation = b.Generation
-	a.d.Log.Info("applied last-known-good", "version", des.manifest.Version)
+	a.d.Log.Info("applied last-known-good", events.Attr(events.LKGApplied), "version", des.manifest.Version)
 	return nil
 }
 
@@ -285,17 +289,17 @@ func (a *Agent) reconcilePass(ctx context.Context) error {
 	if a.revertTo != nil {
 		if err := a.applyLocked(ctx, a.revertTo); err != nil {
 			err = fmt.Errorf("rollback: re-apply previous ruleset: %w", err)
-			a.d.Log.Error("reconcile failed", "err", err)
+			a.d.Log.Error("reconcile failed", events.Attr(events.Rollback), "result", "revert_failed", "err", err)
 			a.d.Reporter.SetError(err)
 			return err
 		}
 		a.revertTo = nil
-		a.d.Log.Info("rollback: previous ruleset restored")
+		a.d.Log.Info("rollback: previous ruleset restored", events.Attr(events.Rollback), "result", "restored")
 	}
 	err := a.reconcileLocked(ctx)
 	if err != nil {
 		// Fetch errors can embed source URLs (query strings, user names).
-		a.d.Log.Error("reconcile failed", "err", report.Redact(err.Error()))
+		a.d.Log.Error("reconcile failed", events.Attr(events.ReconcileFailed), "err", report.Redact(err.Error()))
 		a.d.Reporter.SetError(err)
 	}
 	// Staleness may have changed policy states even when nothing new arrived.
@@ -303,7 +307,7 @@ func (a *Agent) reconcilePass(ctx context.Context) error {
 	if a.current != nil && ctx.Err() == nil {
 		before := a.view
 		if serr := a.enforceLocked(ctx, a.current, false); serr != nil {
-			a.d.Log.Error("re-enforce failed", "err", serr)
+			a.d.Log.Error("re-enforce failed", events.Attr(events.ReconcileFailed), "err", serr)
 			a.d.Reporter.SetError(serr)
 			if err == nil {
 				err = serr
@@ -387,11 +391,11 @@ func (a *Agent) reconcileLocked(ctx context.Context) error {
 		return err
 	}
 	if w := a.rollbackWindow(); w > 0 && a.needsSelfCheck(prev.applied) {
-		a.d.Log.Info("change applied; running self-check", "version", des.manifest.Version, "window", w)
+		a.d.Log.Info("change applied; running self-check", events.Attr(events.SelfCheck), "result", "started", "version", des.manifest.Version, "window", w)
 		if err := a.selfCheck(ctx, des.manifest.Version, w); err != nil {
 			return a.rollbackLocked(ctx, prev, des, sha, etag, err)
 		}
-		a.d.Log.Info("self-check passed", "version", des.manifest.Version)
+		a.d.Log.Info("self-check passed", events.Attr(events.SelfCheck), "result", "passed", "version", des.manifest.Version)
 	}
 	// Revocation runs once the change is final: right after an element-only
 	// apply, after the rollback window for a structural one (spec 8, 9).
@@ -418,7 +422,7 @@ func (a *Agent) reconcileLocked(ctx context.Context) error {
 	}
 	a.setETag(etag, des.manifest.Version, des.manifest.Expires)
 	a.d.Reporter.Update(func(s *report.Status) { s.LastError = ""; s.LastErrorAt = nil })
-	a.d.Log.Info("applied config", "version", des.manifest.Version, "warnings", len(des.warnings))
+	a.d.Log.Info("applied config", events.Attr(events.ConfigApplied), "version", des.manifest.Version, "warnings", len(des.warnings))
 	return nil
 }
 
@@ -686,7 +690,35 @@ func (a *Agent) enforceLocked(ctx context.Context, des *desired, strict bool) er
 			s.LastApplyMode = mode
 		}
 	})
+	a.logPolicyTransitions(statuses)
 	return a.applyProxy(ctx, des, pc)
+}
+
+// logPolicyTransitions emits a policy_state event for each policy whose
+// state changed since the last enforced config (and for a new policy that
+// does not start out enforcing). A policy failing open is logged loudly.
+func (a *Agent) logPolicyTransitions(statuses []report.PolicyStatus) {
+	next := make(map[string]string, len(statuses))
+	for _, st := range statuses {
+		next[st.Name] = st.State
+		from, known := a.policyStates[st.Name]
+		if !known {
+			from = "enforcing"
+		}
+		if from == st.State {
+			continue
+		}
+		msg, level := "policy state changed", slog.LevelInfo
+		switch st.State {
+		case "failed_open":
+			msg, level = "POLICY FAILED OPEN: max_staleness exceeded", slog.LevelWarn
+		case "failed_closed", "failed_closed_new":
+			msg, level = "policy failed closed: max_staleness exceeded", slog.LevelWarn
+		}
+		a.d.Log.Log(context.Background(), level, msg, events.Attr(events.PolicyState),
+			"policy", st.Name, "from", from, "to", st.State)
+	}
+	a.policyStates = next
 }
 
 func (a *Agent) applyLocked(ctx context.Context, rs *ir.Ruleset) error {
@@ -729,6 +761,7 @@ func (a *Agent) renderInput(des *desired) (render.Input, []report.PolicyStatus, 
 		DefaultInbound: a.d.Config.DefaultInbound,
 		SafeList:       a.d.Config.SafeList,
 		Lists:          unexpiredLists(des.listsByName, now),
+		DropLog:        dropLog(a.d.Config),
 	}
 	enforcement := report.EnforcementClosed
 	var statuses []report.PolicyStatus
@@ -752,7 +785,6 @@ func (a *Agent) renderInput(des *desired) (render.Input, []report.PolicyStatus, 
 			if p.OnFailure == config.FailOpen && a.d.Config.AllowFailOpen {
 				st, label = render.FailedOpen, "failed_open"
 				enforcement = report.EnforcementOpen
-				a.d.Log.Warn("POLICY FAILED OPEN: max_staleness exceeded", "policy", p.Name)
 			} else if p.OnFailure == config.FailClosedNew {
 				st, label = render.FailedClosedNew, "failed_closed_new"
 			} else {
@@ -763,6 +795,27 @@ func (a *Agent) renderInput(des *desired) (render.Input, []report.PolicyStatus, 
 		statuses = append(statuses, report.PolicyStatus{Name: p.Name, State: label})
 	}
 	return in, statuses, enforcement
+}
+
+// dropLog returns the renderer's drop-log settings, or nil when drop
+// logging is off.
+func dropLog(c *config.AgentConfig) *render.DropLog {
+	d := c.Log.Drops
+	if !d.Enabled {
+		return nil
+	}
+	or := func(p *int, def int) int {
+		if p != nil {
+			return *p
+		}
+		return def
+	}
+	return &render.DropLog{
+		Group:          uint16(or(d.NFLOGGroup, config.DefaultNFLOGGroup)),
+		Rate:           uint32(or(d.RatePerSecond, config.DefaultDropLogRate)),
+		Burst:          uint32(or(d.Burst, config.DefaultDropLogBurst)),
+		DefaultInbound: d.DefaultInbound,
+	}
 }
 
 // unexpiredLists returns byName without the entries expired at now. The
@@ -822,7 +875,7 @@ func (a *Agent) CheckDrift(ctx context.Context) (bool, error) {
 			}
 		}
 	}
-	a.d.Log.Warn("ruleset drift detected; re-applying", "table_present", cur != nil)
+	a.d.Log.Warn("ruleset drift detected; re-applying", events.Attr(events.DriftRepaired), "table_present", cur != nil)
 	a.d.Reporter.Update(func(s *report.Status) { s.DriftEvents++ })
 	if f, ok := a.d.Applier.(interface{ ForgetState() }); ok {
 		f.ForgetState()

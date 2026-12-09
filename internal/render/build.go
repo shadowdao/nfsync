@@ -227,7 +227,7 @@ func Render(in Input) (*ir.Ruleset, error) {
 			Match:   ir.Match{FibDaddrLocal: true},
 			Verdict: ir.Drop,
 			Counter: true,
-			Comment: "default_inbound:drop",
+			Comment: DefaultInboundDropComment,
 		})
 	}
 
@@ -244,8 +244,42 @@ func Render(in Input) (*ir.Ruleset, error) {
 		}},
 	}, inbound)
 	rs.Chains = append(rs.Chains, polChains...)
+	if in.DropLog != nil {
+		addDropLog(rs, in.DropLog)
+	}
 	return rs, nil
 }
+
+// addDropLog inserts a log twin before every drop rule (see DropLog).
+func addDropLog(rs *ir.Ruleset, dl *DropLog) {
+	for ci := range rs.Chains {
+		c := &rs.Chains[ci]
+		var out []ir.Rule
+		for _, r := range c.Rules {
+			if r.Verdict == ir.Drop && (dl.DefaultInbound || r.Comment != DefaultInboundDropComment) {
+				prefix := DropLogPrefix + r.Comment
+				if len(prefix) > ir.MaxLogPrefix {
+					prefix = prefix[:ir.MaxLogPrefix]
+				}
+				out = append(out, ir.Rule{
+					Match: r.Match,
+					Log: &ir.Log{Group: dl.Group, Prefix: prefix, Snaplen: DropLogSnaplen,
+						Rate: dl.Rate, Burst: dl.Burst},
+					Comment: comment("log:" + r.Comment),
+				})
+			}
+			out = append(out, r)
+		}
+		c.Rules = out
+	}
+}
+
+// DropLogPrefix starts the NFLOG prefix of every drop-log rule; the rest is
+// the drop rule's comment ("policy:web deny abuse", "default_inbound:drop").
+const DropLogPrefix = "nfsync "
+
+// DefaultInboundDropComment is the comment of the final default drop.
+const DefaultInboundDropComment = "default_inbound:drop"
 
 func essentialRules() []ir.Rule {
 	return []ir.Rule{

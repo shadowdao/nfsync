@@ -50,6 +50,39 @@ type counters struct {
 	revocationRuns    uint64
 	proxyReloads      map[string]uint64
 	startTime         time.Time
+	dropEvents        map[string]uint64 // by policy ("" = not a policy rule)
+	dropSuppressed    uint64
+	dropLost          uint64
+}
+
+// ObserveDropEvent counts a drop event that was logged. policy is the
+// dropping policy, or "" for the default_inbound drop.
+func (r *Reporter) ObserveDropEvent(policy string) {
+	if policy == "" {
+		policy = "default_inbound"
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.c.dropEvents == nil {
+		r.c.dropEvents = map[string]uint64{}
+	}
+	r.c.dropEvents[policy]++
+}
+
+// ObserveDropsSuppressed counts drop events not logged because of the
+// agent-side cap (log.drops.max_events_per_second).
+func (r *Reporter) ObserveDropsSuppressed(n uint64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.c.dropSuppressed += n
+}
+
+// ObserveDropsLost counts NFLOG receive-buffer overruns (packets the
+// kernel could not deliver to the agent).
+func (r *Reporter) ObserveDropsLost() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.c.dropLost++
 }
 
 // Proxy reload results counted by ObserveProxyReloads.
@@ -258,6 +291,9 @@ func (r *Reporter) metricFamilies() []family {
 		revocationRuns:    r.c.revocationRuns,
 		proxyReloads:      cloneCounts(r.c.proxyReloads),
 		startTime:         r.c.startTime,
+		dropEvents:        cloneCounts(r.c.dropEvents),
+		dropSuppressed:    r.c.dropSuppressed,
+		dropLost:          r.c.dropLost,
 	}
 	r.mu.RUnlock()
 	s := r.Snapshot() // separate lock: counters and status may be one event apart
@@ -313,6 +349,12 @@ func (r *Reporter) metricFamilies() []family {
 		ctr("nfsync_revoked_sockets_total", "TCP sockets destroyed by revocation.", v(float64(c.revokedSockets))),
 		ctr("nfsync_revocation_skipped_total", "Revocation runs in which a policy's kills were skipped by a blast-radius limit.",
 			counts(c.revocationSkipped, "policy")...),
+		ctr("nfsync_drop_events_total", "Dropped packets logged as drop events (log.drops), by policy; default_inbound for the final drop.",
+			counts(c.dropEvents, "policy")...),
+		ctr("nfsync_drop_events_suppressed_total", "Drop events not logged because of log.drops.max_events_per_second.",
+			v(float64(c.dropSuppressed))),
+		ctr("nfsync_drop_log_overruns_total", "NFLOG receive-buffer overruns: logged packets the kernel could not deliver to the agent.",
+			v(float64(c.dropLost))),
 		g("nfsync_config_applied_timestamp_seconds", "When the current config version was first enforced (Unix time).",
 			opt(s.AppliedAt)...),
 		g("nfsync_source_last_success_timestamp_seconds", "Last successful contact with the config source (Unix time).",

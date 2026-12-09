@@ -34,6 +34,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/shadowdao/nfsync/internal/events"
 
 	"github.com/shadowdao/nfsync/internal/apply/haproxy"
 	"github.com/shadowdao/nfsync/internal/config"
@@ -126,7 +127,7 @@ func (a *Agent) prepareProxy(ctx context.Context, des *desired, ls map[string]li
 			return nil, err
 		}
 		a.recordProxyError(err)
-		a.d.Log.Error("proxy config not applied", "err", err)
+		a.d.Log.Error("proxy config not applied", events.Attr(events.ProxyFailed), "err", err)
 		return nil, nil
 	}
 	return pc, nil
@@ -181,7 +182,7 @@ func (a *Agent) applyProxy(ctx context.Context, des *desired, pc *haproxy.Config
 		p.Listeners = listeners
 	})
 	if res.Changed {
-		a.d.Log.Info("haproxy config applied", "version", des.manifest.Version, "hash", pc.Hash, "listeners", len(pc.Listeners))
+		a.d.Log.Info("haproxy config applied", events.Attr(events.ProxyApplied), "version", des.manifest.Version, "hash", pc.Hash, "listeners", len(pc.Listeners))
 	}
 	return nil
 }

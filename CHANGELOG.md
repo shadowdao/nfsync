@@ -10,7 +10,8 @@ manifest format, agent settings or command-line interface; such changes are list
 
 Planned as 0.2.0. Fixes and options from the pre-pilot code review in
 [issue #1](https://github.com/shadowdao/nfsync/issues/1) (Consul servers and Envoy gateways in AWS
-auto-scaling groups). New guide: [docs/operations.md](docs/operations.md).
+auto-scaling groups), structured log events and drop logging. New guide:
+[docs/operations.md](docs/operations.md).
 
 ### Fixed
 
@@ -30,6 +31,16 @@ auto-scaling groups). New guide: [docs/operations.md](docs/operations.md).
 
 ### Added
 
+- Structured log events: `log.format: "json"` (`NFSYNC_LOG_FORMAT`, `--log-format`) writes one JSON
+  object per line, and every significant line carries a stable `event` field (`config_applied`,
+  `reconcile_failed`, `rollback`, `policy_state`, `drift_repaired`, `revocation`, `drop`, ...).
+  Catalogue and log-shipping recipes (CloudWatch, Graylog, Datadog) in
+  [docs/agent-config.md](docs/agent-config.md#logs).
+- Drop logging (`log.drops`, off by default): each drop rule gets a rate-limited nftables
+  `log group` twin, and the agent turns the packets into `drop` events with the rule, policy,
+  addresses and ports, capped by `max_events_per_second`. `/status` `drop_logging`; metrics
+  `nfsync_drop_events_total`, `nfsync_drop_events_suppressed_total`,
+  `nfsync_drop_log_overruns_total`.
 - `on_failure: "closed_new"` for policies: after `max_staleness`, drop new connections to the
   policy's ports but keep established ones, instead of cutting every connection as `closed` does.
   New `/status` and metrics state `failed_closed_new`. (#1, item 3)
@@ -52,6 +63,14 @@ auto-scaling groups). New guide: [docs/operations.md](docs/operations.md).
 - Spec sections 6, 7, 9 and 13 updated to match the code (decision D25).
 - Log line "structural change applied; running self-check" is now "change applied; running
   self-check".
+- "POLICY FAILED OPEN" is logged once when a policy fails open (a `policy_state` event), not on
+  every pass; failing closed is now logged too.
+
+### Deprecated
+
+- Proxy mode's HAProxy integration. It will be replaced by a proxy built into nfsync
+  (`nfsync proxy`, a separate unprivileged service), planned for 0.3.0; HAProxy will then no longer
+  be needed or managed. Design: [docs/design/builtin-proxy.md](docs/design/builtin-proxy.md).
 
 ## [0.1.1] - 2026-12-09
 

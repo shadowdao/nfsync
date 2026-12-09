@@ -51,6 +51,8 @@ func TestLoadAgentConfigDefaults(t *testing.T) {
 			MaxConntrackPercent: new(20)},
 		Proxy: ProxyConfig{HAProxyBin: "haproxy", ConfigDir: "/etc/haproxy/nfsync",
 			ReloadCommand: []string{"systemctl", "reload-or-restart", "haproxy"}, CheckTimeout: &Duration{10 * time.Second}},
+		Log: LogConfig{Format: LogFormatText, Drops: DropLogConfig{NFLOGGroup: new(2710), RatePerSecond: new(5),
+			Burst: new(10), MaxEventsPerSecond: new(50)}},
 	}
 	if !reflect.DeepEqual(cfg, want) {
 		t.Errorf("got  %+v\nwant %+v", cfg, want)
@@ -564,5 +566,45 @@ func TestWeakPublicKeyRefused(t *testing.T) {
 	_, err := DecodePublicKey(PublicKey{KeyID: "k", PublicKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="})
 	if err == nil || !strings.Contains(err.Error(), "weak key") {
 		t.Fatalf("err = %v, want weak key", err)
+	}
+}
+
+func TestLoadAgentConfigLog(t *testing.T) {
+	base := map[string]string{
+		"NFSYNC_ENVIRONMENT": "prod",
+		"NFSYNC_SOURCE_URL":  "/srv",
+		"NFSYNC_PUBLIC_KEYS": "k:" + testKey,
+	}
+	// Defaults.
+	cfg, err := LoadAgentConfig(writeFile(t, `{}`), base, AgentFlags{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := cfg.Log.Drops
+	if cfg.Log.Format != LogFormatText || d.Enabled || *d.NFLOGGroup != 2710 || *d.RatePerSecond != 5 ||
+		*d.Burst != 10 || *d.MaxEventsPerSecond != 50 || d.DefaultInbound {
+		t.Fatalf("defaults: %+v %+v", cfg.Log, d)
+	}
+	// File, env and flags (flags win).
+	path := writeFile(t, `{"log": {"format": "json", "drops": {"enabled": true, "nflog_group": 7, "burst": 3}}}`)
+	env := map[string]string{"NFSYNC_LOG_DROPS_RATE_PER_SECOND": "9", "NFSYNC_LOG_DROPS_DEFAULT_INBOUND": "true"}
+	for k, v := range base {
+		env[k] = v
+	}
+	cfg, err = LoadAgentConfig(path, env, AgentFlags{LogDropsMaxEvents: new(11), LogDropsNFLOGGroup: new(8)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d = cfg.Log.Drops
+	if cfg.Log.Format != LogFormatJSON || !d.Enabled || *d.NFLOGGroup != 8 || *d.RatePerSecond != 9 ||
+		*d.Burst != 3 || *d.MaxEventsPerSecond != 11 || !d.DefaultInbound {
+		t.Fatalf("merged: %+v %+v", cfg.Log, d)
+	}
+	// Invalid values.
+	_, err = LoadAgentConfig(writeFile(t, `{"log": {"format": "xml", "drops": {"nflog_group": 70000, "rate_per_second": 0, "burst": 0, "max_events_per_second": 0}}}`), base, AgentFlags{})
+	for _, want := range []string{"log.format", "log.drops.nflog_group", "log.drops.rate_per_second", "log.drops.burst", "log.drops.max_events_per_second"} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("error %v does not mention %s", err, want)
+		}
 	}
 }

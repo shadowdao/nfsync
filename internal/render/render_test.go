@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -124,6 +125,15 @@ func goldenCases() []goldenCase {
 				{Policy: pol("dns", config.PolicyDenyListed, ports("53"), ports("53"), nil, []string{"blocklist-abuse"})},
 			},
 		}},
+		{name: "drop_log", in: Input{
+			Table: "nfsync", DefaultInbound: config.InboundDrop, SafeList: sshSafe, Lists: testLists,
+			DropLog: &DropLog{Group: 2710, Rate: 5, Burst: 10, DefaultInbound: true},
+			Policies: []PolicyInput{
+				{Policy: pol("web", config.PolicyDenyListed, ports("443"), nil, nil, []string{"blocklist-abuse"})},
+				{Policy: pol("admin", config.PolicyAllowListed, ports("8443"), nil, []string{"office"}, nil)},
+				{Policy: pol("stale", config.PolicyAllowListed, ports("5432"), nil, []string{"unused"}, nil), State: FailedClosed},
+			},
+		}},
 	}
 }
 
@@ -233,7 +243,8 @@ func checkPrecedence(t *testing.T, rs *ir.Ruleset) {
 			t.Errorf("drop rule %d is not last in inbound", i)
 		}
 	}
-	if last.Verdict == ir.Drop && established != len(in.Rules)-2 {
+	if last.Verdict == ir.Drop && established != len(in.Rules)-2 &&
+		!(established == len(in.Rules)-3 && in.Rules[len(in.Rules)-2].Log != nil) {
 		t.Errorf("final drop must directly follow established accept")
 	}
 	// Policy chains: all deny before all allow, default verdict last.
@@ -244,6 +255,14 @@ func checkPrecedence(t *testing.T, rs *ir.Ruleset) {
 		seenAllow := false
 		for i, r := range c.Rules {
 			isList := strings.HasPrefix(r.Match.SrcSet, "list_")
+			if r.Log != nil {
+				// drop-log twin: same match as the next rule, which drops
+				if i+1 >= len(c.Rules) || c.Rules[i+1].Verdict != ir.Drop ||
+					!reflect.DeepEqual(c.Rules[i+1].Match, r.Match) || r.Verdict != ir.None {
+					t.Errorf("%s: log rule %d is not a verdict-less twin of the drop rule after it", c.Name, i)
+				}
+				continue
+			}
 			switch {
 			case isList && r.Verdict == ir.Accept:
 				seenAllow = true

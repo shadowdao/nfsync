@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"slices"
+	"strings"
 
 	nft "github.com/google/nftables"
 	"github.com/google/nftables/binaryutil"
@@ -131,6 +132,14 @@ func decodeRule(exprs []expr.Any, ud []byte, anon map[string]anonContents) (ir.R
 		case *expr.Counter:
 			r.Counter = true
 			i++
+		case *expr.Limit:
+			lg, ok := at(i + 1).(*expr.Log)
+			if !ok || e.Type != expr.LimitTypePkts || e.Unit != expr.LimitTimeSecond || e.Over {
+				return r, fmt.Errorf("expression %d: unsupported limit", i)
+			}
+			r.Log = &ir.Log{Group: lg.Group, Prefix: strings.TrimRight(string(lg.Data), "\x00"),
+				Snaplen: lg.Snaplen, Rate: uint32(e.Rate), Burst: e.Burst}
+			i += 2
 		case *expr.Verdict:
 			switch e.Kind {
 			case expr.VerdictAccept:

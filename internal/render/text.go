@@ -184,6 +184,10 @@ func RuleText(r ir.Rule, fams map[string]ir.Family) string {
 	if r.Counter {
 		parts = append(parts, "counter")
 	}
+	if l := r.Log; l != nil {
+		parts = append(parts, fmt.Sprintf("limit rate %d/second burst %d packets log prefix %s group %d snaplen %d",
+			l.Rate, l.Burst, strconv.Quote(l.Prefix), l.Group, l.Snaplen))
+	}
 	switch r.Verdict {
 	case ir.Jump:
 		parts = append(parts, "jump "+r.Target)

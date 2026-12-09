@@ -8,6 +8,8 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/shadowdao/nfsync/internal/droplog"
+	"github.com/shadowdao/nfsync/internal/events"
 	"io"
 	"log/slog"
 	"net"
@@ -139,6 +141,15 @@ func agentFlags(fs *flag.FlagSet) (cfgPath *string, get func() config.AgentFlags
 	fs.StringVar(&f.Listen, "listen", "", "status listen address")
 	fs.StringVar(&f.RollbackCommand, "rollback-command", "", "self-check command after structural changes (JSON array or words)")
 	fs.StringVar(&f.RevocationMethods, "revocation-methods", "", "allowed revocation methods: rules,conntrack,sockets")
+	fs.StringVar(&f.LogFormat, "log-format", "", "log format: text or json (default text)")
+	var logDrops, logDropsDefault optBool
+	fs.Var(&logDrops, "log-drops-enabled", "log dropped packets as drop events (true|false)")
+	fs.Var(&logDropsDefault, "log-drops-default-inbound", "also log the final default_inbound drop (true|false)")
+	var nflogGroup, dropRate, dropBurst, dropMax optInt
+	fs.Var(&nflogGroup, "log-drops-nflog-group", "NFLOG group for drop logging (default 2710)")
+	fs.Var(&dropRate, "log-drops-rate-per-second", "logged packets per second per drop rule (default 5)")
+	fs.Var(&dropBurst, "log-drops-burst", "burst of logged packets per drop rule (default 10)")
+	fs.Var(&dropMax, "log-drops-max-events-per-second", "cap on drop events across all rules (default 50)")
 	fs.StringVar(&f.ProxyHAProxyBin, "proxy-haproxy-bin", "", "proxy mode: haproxy executable for config checks (default haproxy)")
 	fs.StringVar(&f.ProxyConfigDir, "proxy-config-dir", "", "proxy mode: directory for rendered HAProxy configs (default /etc/haproxy/nfsync)")
 	fs.StringVar(&f.ProxyReloadCommand, "proxy-reload-command", "", "proxy mode: HAProxy reload command (JSON array or words; default systemctl reload-or-restart haproxy)")
@@ -172,6 +183,8 @@ func agentFlags(fs *flag.FlagSet) (cfgPath *string, get func() config.AgentFlags
 		out.RevocationEnabled, out.RevocationMaxConntrackPercent = revoke.p, ctPercent.p
 		out.ProxyCheckTimeout = proxyTimeout.p
 		out.RollbackOnListChanges = rbLists.p
+		out.LogDropsEnabled, out.LogDropsDefault = logDrops.p, logDropsDefault.p
+		out.LogDropsNFLOGGroup, out.LogDropsRate, out.LogDropsBurst, out.LogDropsMaxEvents = nflogGroup.p, dropRate.p, dropBurst.p, dropMax.p
 		out.PublicKeys, out.SafeList = keys, safe
 		return out
 	}
@@ -256,8 +269,14 @@ func loadConfig(path string, flags config.AgentFlags) (*config.AgentConfig, erro
 	return config.LoadAgentConfig(path, environ(), flags)
 }
 
-func newLogger() *slog.Logger {
-	return slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+// newLogger returns the agent's logger in the configured format
+// (log.format: "text" or "json").
+func newLogger(cfg *config.AgentConfig) *slog.Logger {
+	o := &slog.HandlerOptions{Level: slog.LevelInfo}
+	if cfg != nil && cfg.Log.Format == config.LogFormatJSON {
+		return slog.New(slog.NewJSONHandler(os.Stderr, o))
+	}
+	return slog.New(slog.NewTextHandler(os.Stderr, o))
 }
 
 // buildAgent assembles the reconcile agent from the config.
@@ -336,7 +355,7 @@ func cmdApplyBaseline(args []string) error {
 	if err != nil {
 		return err
 	}
-	log := newLogger()
+	log := newLogger(cfg)
 	a, _, err := buildAgent(cfg, log, false)
 	if err != nil {
 		return err
@@ -348,13 +367,13 @@ func cmdApplyBaseline(args []string) error {
 			return nil
 		}
 		if !errors.Is(err, state.ErrNotFound) {
-			log.Error("last-known-good unusable; applying baseline", "err", err)
+			log.Error("last-known-good unusable; applying baseline", events.Attr(events.LKGUnusable), "err", err)
 		}
 	}
 	if err := a.ApplyBaseline(ctx); err != nil {
 		return err
 	}
-	log.Info("baseline applied (drop all inbound except the safe list)")
+	log.Info("baseline applied (drop all inbound except the safe list)", events.Attr(events.BaselineApplied))
 	return nil
 }
 
@@ -369,7 +388,7 @@ func cmdSeedState(args []string) error {
 	if err != nil {
 		return err
 	}
-	log := newLogger()
+	log := newLogger(cfg)
 	a, _, err := buildAgent(cfg, log, true)
 	if err != nil {
 		return err
@@ -378,8 +397,36 @@ func cmdSeedState(args []string) error {
 	if err != nil {
 		return err
 	}
-	log.Info("last-known-good seeded; the kernel was not changed", "version", v, "state_dir", cfg.StateDir)
+	log.Info("last-known-good seeded; the kernel was not changed", events.Attr(events.StateSeeded), "version", v, "state_dir", cfg.StateDir)
 	return nil
+}
+
+// startDropLog binds the NFLOG group of log.drops and logs dropped packets
+// as drop events until ctx is done. A failure to bind is logged and shown in
+// /status; enforcement does not depend on it.
+func startDropLog(ctx context.Context, cfg *config.AgentConfig, log *slog.Logger, rep *report.Reporter) {
+	group := *cfg.Log.Drops.NFLOGGroup
+	st := &report.DropLogStatus{NFLOGGroup: group}
+	l, err := droplog.Listen(droplog.Options{Group: uint16(group), Marker: render.DropLogPrefix, CopySize: render.DropLogSnaplen})
+	if err != nil {
+		st.Error = err.Error()
+		rep.Update(func(s *report.Status) { s.DropLogging = st })
+		log.Error("drop logging unavailable", events.Attr(events.Capabilities), "err", err)
+		return
+	}
+	st.Listening = true
+	rep.Update(func(s *report.Status) { s.DropLogging = st })
+	em := &droplog.Emitter{Log: log, MaxPerSecond: *cfg.Log.Drops.MaxEventsPerSecond, Counter: rep}
+	go em.FlushEvery(ctx, 5*time.Second)
+	go func() {
+		err := l.Run(ctx, em.Handle, func(error) { rep.ObserveDropsLost() })
+		if err != nil {
+			log.Error("drop logging stopped", events.Attr(events.Capabilities), "err", err)
+			rep.Update(func(s *report.Status) {
+				s.DropLogging = &report.DropLogStatus{NFLOGGroup: group, Error: err.Error()}
+			})
+		}
+	}()
 }
 
 func cmdRun(args []string) error {
@@ -391,7 +438,9 @@ func cmdRun(args []string) error {
 	if err != nil {
 		return err
 	}
-	log := newLogger()
+	log := newLogger(cfg)
+	log.Info("starting", events.Attr(events.Start), "version", version, "environment", cfg.Environment,
+		"mode", cfg.Mode, "trigger", cfg.Trigger.Type, "once", *once, "drop_logging", cfg.Log.Drops.Enabled)
 	// The rollback self-check (spec 9) includes our own /healthz, except
 	// with --once where nothing serves it.
 	// Revocation (spec 8): probe the kill layers once at startup.
@@ -425,24 +474,28 @@ func cmdRun(args []string) error {
 	if err := a.LoadLastKnownGood(ctx); err != nil {
 		kept := false
 		if !errors.Is(err, state.ErrNotFound) {
-			log.Error("last-known-good unusable", "err", err)
+			log.Error("last-known-good unusable", events.Attr(events.LKGUnusable), "err", err)
 			// A restart must not replace enforced rules with the baseline
 			// (issue #1); at boot the table is empty and this keeps nothing.
 			var kerr error
 			if kept, kerr = a.KeepKernelRuleset(ctx, err); kerr != nil {
 				log.Error("cannot read the kernel ruleset; applying baseline", "err", kerr)
 			} else if kept {
-				log.Warn("keeping the ruleset already in the kernel until a valid manifest arrives")
+				log.Warn("keeping the ruleset already in the kernel until a valid manifest arrives", events.Attr(events.KernelKept))
 			}
 		}
 		if !kept {
 			if err := a.ApplyBaseline(ctx); err != nil {
 				return err
 			}
+			log.Info("baseline applied (drop all inbound except the safe list)", events.Attr(events.BaselineApplied))
 		}
 	}
 	if *once {
 		return a.Reconcile(ctx)
+	}
+	if cfg.Log.Drops.Enabled {
+		startDropLog(ctx, cfg, log, rep)
 	}
 
 	srv := newStatusServer(cfg.Listen, rep.Handler())
@@ -510,7 +563,7 @@ func cmdRun(args []string) error {
 	default:
 		return fmt.Errorf("trigger %q: %w", cfg.Trigger.Type, config.ErrNotImplemented)
 	}
-	log.Info("shutting down; kernel rules stay in place")
+	log.Info("shutting down; kernel rules stay in place", events.Attr(events.Stop))
 	return nil
 }
 

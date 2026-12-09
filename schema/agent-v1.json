@@ -17,6 +17,42 @@
       "additionalProperties": false,
       "type": "object"
     },
+    "DropLogConfig": {
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "nflog_group": {
+          "type": "integer"
+        },
+        "rate_per_second": {
+          "type": "integer"
+        },
+        "burst": {
+          "type": "integer"
+        },
+        "default_inbound": {
+          "type": "boolean"
+        },
+        "max_events_per_second": {
+          "type": "integer"
+        }
+      },
+      "additionalProperties": false,
+      "type": "object"
+    },
+    "LogConfig": {
+      "properties": {
+        "format": {
+          "type": "string"
+        },
+        "drops": {
+          "$ref": "#/$defs/DropLogConfig"
+        }
+      },
+      "additionalProperties": false,
+      "type": "object"
+    },
     "ProxyConfig": {
       "properties": {
         "haproxy_bin": {
@@ -307,6 +343,9 @@
     },
     "proxy": {
       "$ref": "#/$defs/ProxyConfig"
+    },
+    "log": {
+      "$ref": "#/$defs/LogConfig"
     }
   },
   "additionalProperties": false,
