@@ -156,7 +156,7 @@ of interruption).
 | `safe_list_extra` | `[]` | More safe-list entries. |
 | `agent_config_overrides` | `{}` | Merged into `agent.json`. |
 | `agent_config_delivery` | `user_data` | or `ssm_parameter`. |
-| `create_ssm_endpoint` | `false` | `ssm` interface endpoint for `ssm_parameter` without NAT. |
+| `create_ssm_endpoint` | `false` | `ssm` interface endpoint for `ssm_parameter` without NAT. Its security group admits only the proxy hosts, but its private DNS name applies to the whole VPC: every other instance in the VPC that uses SSM (Session Manager, Run Command, parameters) then needs a 443 ingress rule on output `ssm_endpoint_security_group_id`. |
 | `create_s3_gateway_endpoint`, `s3_endpoint_route_table_ids` | `false`, `[]` | |
 | `tags` | `{}` | |
 
@@ -164,7 +164,8 @@ of interruption).
 
 `nlb_dns_name`, `nlb_arn`, `nlb_zone_id`, `nlb_security_group_id`, `proxy_security_group_id`,
 `nlb_subnet_cidrs`, `target_group_arns`, `asg_name`, `launch_template_id`, `iam_role_arn`,
-`iam_role_name`, `agent_config_json`, `agent_config_ssm_parameter`, `s3_gateway_endpoint_id`.
+`iam_role_name`, `agent_config_json`, `agent_config_ssm_parameter`, `s3_gateway_endpoint_id`,
+`ssm_endpoint_security_group_id`.
 
 ## Operations
 

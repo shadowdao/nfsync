@@ -6,6 +6,18 @@ All notable changes to nfsync are recorded here. The format follows
 manifest format, agent settings or command-line interface; such changes are listed under
 **Changed** with migration notes.
 
+## [Unreleased]
+
+### Fixed
+
+- Packer: intermittent AMI build failure (exit 141: SIGPIPE from `haproxy -vv | head`).
+- Terraform module: new output `ssm_endpoint_security_group_id`. With `create_ssm_endpoint`, the
+  endpoint's private DNS applies to the whole VPC but its security group admits only the proxy
+  hosts; other instances that use SSM need a 443 rule on it.
+- Proxy mode docs: stop a distribution-started HAProxy (Debian/Ubuntu) before nfsync takes over.
+- Container image: the index carries `org.opencontainers.image.source`, so GHCR links the package
+  to the repository.
+
 ## [0.1.0] - 2026-12-09
 
 First public release.

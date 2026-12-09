@@ -316,7 +316,7 @@ variable "agent_config_delivery" {
 variable "create_ssm_endpoint" {
   type        = bool
   default     = false
-  description = "With agent_config_delivery = ssm_parameter and no NAT: create an ssm interface endpoint in the proxy subnets (billed per hour and AZ)."
+  description = "With agent_config_delivery = ssm_parameter and no NAT: create an ssm interface endpoint in the proxy subnets (billed per hour and AZ). Its private DNS applies VPC-wide but its security group admits only the proxy hosts: other SSM users in the VPC need a 443 rule on output ssm_endpoint_security_group_id."
 }
 
 # ---------------------------------------------------------------------------

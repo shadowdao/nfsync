@@ -119,6 +119,8 @@ systemctl enable haproxy.service nfsync-baseline.service nfsync.service
 systemctl is-active nfsync.service nfsync-baseline.service haproxy.service || true
 
 # --- Show what was baked (build log) ------------------------------------------
-haproxy -vv | head -1
+# Not "haproxy -vv | head -1": head exits after one line, haproxy gets
+# SIGPIPE, and with pipefail the build fails (exit 141) depending on timing.
+haproxy -v
 nfsync version
 systemctl cat haproxy.service nfsync.service nfsync-baseline.service

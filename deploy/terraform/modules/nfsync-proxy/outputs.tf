@@ -56,3 +56,8 @@ output "agent_config_ssm_parameter" {
 output "s3_gateway_endpoint_id" {
   value = var.create_s3_gateway_endpoint ? aws_vpc_endpoint.s3[0].id : null
 }
+
+output "ssm_endpoint_security_group_id" {
+  description = "Security group of the ssm interface endpoint (create_ssm_endpoint). It admits only the proxy hosts; its private DNS name applies to the whole VPC, so add ingress rules (443) for any other instance in the VPC that uses SSM."
+  value       = var.create_ssm_endpoint ? aws_security_group.ssm_endpoint[0].id : null
+}
