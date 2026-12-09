@@ -75,3 +75,31 @@ jobs:
         with:
           name: nfsync-dist
           path: dist/
+
+  # Tagged releases (v*): both architectures' tests must pass. Publishes to
+  # Gitea, then to GitHub (code and tags arrive there via the push mirror).
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, test-arm64]
+    runs-on: ephemeral
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+      - name: build, sign and publish
+        env:
+          TAG: ${{ github.ref_name }}
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+          GITEA_API: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}
+          GITEA_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPO: shadowdao/nfsync
+          GH_RELEASE_TOKEN: ${{ secrets.GH_RELEASE_TOKEN }}
+        run: ./scripts/release.sh

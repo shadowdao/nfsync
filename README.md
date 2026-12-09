@@ -74,10 +74,19 @@ nfsync ships like Terraform: a single statically linked binary with no runtime d
 to the kernel over netlink, so even the `nft` tool is optional. Supported: Ubuntu 20.04+, Debian 11+,
 Amazon Linux 2023+, AlmaLinux 8+, Rocky Linux 8+, on `amd64` and `arm64`. It needs `CAP_NET_ADMIN`.
 
+Download from the [GitHub releases](https://github.com/shadowdao/nfsync/releases) and verify the
+checksums' signature with the release signing key
+([`docs/release-signing-key.asc`](docs/release-signing-key.asc), fingerprint
+`997F 4330 460F BB04 B967  FF0E 5F40 5008 8E14 57E9`):
+
 ```sh
 v=0.1.0 arch=amd64                                       # or arm64
-curl -fLO "https://.../nfsync_${v}_linux_${arch}.zip"
-curl -fLO "https://.../nfsync_${v}_SHA256SUMS"
+base=https://github.com/shadowdao/nfsync/releases/download/v$v
+curl -fLO "$base/nfsync_${v}_linux_${arch}.zip"
+curl -fLO "$base/nfsync_${v}_SHA256SUMS"
+curl -fLO "$base/nfsync_${v}_SHA256SUMS.sig"
+gpg --import docs/release-signing-key.asc                # once
+gpg --verify "nfsync_${v}_SHA256SUMS.sig" "nfsync_${v}_SHA256SUMS"
 sha256sum --ignore-missing -c "nfsync_${v}_SHA256SUMS"
 unzip "nfsync_${v}_linux_${arch}.zip" nfsync && install -m 0755 nfsync /usr/bin/nfsync
 ```
