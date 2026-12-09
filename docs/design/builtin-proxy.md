@@ -1,6 +1,6 @@
 # Design note: a built-in TCP proxy replaces HAProxy in proxy mode
 
-- **Status:** Draft, for review
+- **Status:** Accepted with the decisions below; implementation in progress on branch `builtin-proxy`
 - **Date:** 2026-12-09
 - **Target release:** 0.3.0 (see [Migration and removal](#9-migration-and-removal-plan))
 - **Decided by the project owner:** HAProxy is dropped entirely. There is no `proxy.engine`
@@ -10,6 +10,23 @@
   [aws-nlb-proxy.md](../aws-nlb-proxy.md).
 
 Line numbers below refer to the tree as of this date.
+
+## Decisions (2026-12-09)
+
+Taken by the project owner after review. They override anything below that says otherwise.
+
+1. **No migration period.** Nobody runs proxy mode in production yet, so 0.3.0 removes HAProxy
+   outright: the HAProxy agent settings are rejected in 0.3.0 (no warn-then-reject cycle), and
+   there are no upgrade steps for existing HAProxy hosts.
+2. **Binary upgrades restart the service** (`systemctl restart nfsync-proxy`): drain, then start
+   the new binary. No `SO_REUSEPORT` handoff, no control socket, no `nfsync proxy upgrade`
+   (section 5.3). Zero-downtime upgrades can be added later if needed.
+3. **Staleness keeps counting while the agent is down** (section 5.6). Only listeners that set
+   `max_staleness` are affected.
+4. **Connection logging defaults to `all`**, with the rate limits in section 3.7.
+5. **`CAP_NET_BIND_SERVICE` is on by default**; operators who only use high ports can remove it
+   with a drop-in.
+6. Open questions 1, 5, 7 and 9 in section 10 are resolved by the above.
 
 ## Summary
 
@@ -21,8 +38,7 @@ contents to a root-owned handoff directory. The proxy picks the file up and appl
 without a restart. It reports the result back through a status file that the proxy owns. The
 proxy keeps serving its last config while the agent is down. It enforces list expiry, staleness
 and revocation itself. It never serves before it has a config from the agent in the current
-boot. Upgrades use an `SO_REUSEPORT` handoff between the old and the new process, followed by a
-drain.
+boot. Binary upgrades are a service restart with a drain.
 
 ## 1. Context and the decision
 
@@ -68,7 +84,7 @@ path.
 |---|---|---|
 | A proxy hardened by twenty years of internet exposure. | **High.** New internet-facing parsing and connection-handling code is the main risk of this change. | The internet-facing surface is small: the PROXY header parser and a byte copy. Strict parser with hard limits (section 7). Continuous fuzzing, plus differential fuzzing against a second implementation. The process is unprivileged and sandboxed and cannot reach the agent's credentials or nftables. Section 8 defines acceptance gates. |
 | HAProxy's efficiency: a C event loop, a few KiB per idle connection. | **Medium.** Go uses two goroutines per connection. Idle memory per connection is several times higher (section 4.5). | Load test against HAProxy before removal, with hard pass criteria (section 8.4). Two copy engines are benchmarked (section 4.3). Sizing guidance is updated from measurements, not estimates. |
-| Master-worker hitless reloads, refined over many releases. | Medium. | Config changes no longer need a process change at all (in-place swap). Binary upgrades use `SO_REUSEPORT` + drain (section 5.3). |
+| Master-worker hitless reloads, refined over many releases. | Medium. | Config changes no longer need a process change at all (in-place swap). Binary upgrades are a drained restart, a few seconds without new connections on that host while the load balancer sends them elsewhere (section 5.3). |
 | CVE response by the distribution's HAProxy package. | Medium. The project now owns security fixes in the data path, including Go standard library CVEs in `net`. | Release process: track Go security releases and rebuild within the SECURITY.md response window. The SECURITY.md scope gains the proxy (it excludes HAProxy today, `SECURITY.md:36`). |
 | Operator familiarity and tooling: stats socket, `show sess`, HAProxy log formats, `-n maxconn` tuning in unit drop-ins. | Low. nfsync never exposed these (`docs/aws-nlb-proxy.md:1058-1059`), but some operators may rely on local drop-ins. | `/status` with per-listener counts, Prometheus metrics, one structured event per connection. Release notes list what disappears. |
 | A path to HTTP mode, TLS termination and L7 rules "for free". | Low. These were never offered (`internal/config/proxy.go:167-170`). | Out of scope. If they are ever needed, they need a new design anyway. |
@@ -100,7 +116,7 @@ Derived from `internal/apply/haproxy/render.go`, `applier.go`, the systemd drop-
 | # | HAProxy feature (where) | Built-in proxy |
 |---|---|---|
 | 1 | `mode tcp` (render.go:95) | The only mode. Byte-stream copy, TLS passes through untouched. |
-| 2 | `bind *:<port>`, `bind <addr>:<port>`, `bind :::<port> v4v6` (render.go:123-124, 287-309) | `net.ListenConfig` with `SO_REUSEPORT`. No `address`: `tcp4` on `0.0.0.0` (same as `*` today). `"::"`: dual-stack `tcp` socket (`IPV6_V6ONLY=0`). Other addresses as given. Same validation (`internal/config/proxy.go:175-197`). |
+| 2 | `bind *:<port>`, `bind <addr>:<port>`, `bind :::<port> v4v6` (render.go:123-124, 287-309) | `net.ListenConfig`. No `address`: `tcp4` on `0.0.0.0` (same as `*` today). `"::"`: dual-stack `tcp` socket (`IPV6_V6ONLY=0`). Other addresses as given. Same validation (`internal/config/proxy.go:175-197`). |
 | 3 | `accept-proxy` (render.go:125-127) | PROXY v1 and v2 parser (section 2.2). Required on every connection of an `accept_proxy` listener. |
 | 4 | `acl ... src -f lists/<name>.acl` + `tcp-request session reject` (render.go:136-143, 273-285) | In-memory immutable interval sets per listener (deny union, allow union), swapped atomically. Same order: deny, then allow if any allow list exists. Evaluated on the PROXY source address, or on the TCP peer without `accept_proxy`. The client is rejected **before** a backend connection is opened, as today. **New:** per-entry expiry enforced by the proxy itself; revocation (section 5.2); staleness (section 6). |
 | 5 | `default_backend` (render.go:144) | Listener → backend reference. |
@@ -209,8 +225,8 @@ state, which only checks change. This avoids flapping on one client's bad luck.
   applies only to a server that has passed at least one check). This is close to HAProxy's
   default start-up behaviour and avoids sending traffic nowhere for `rise × interval` after a
   boot.
-- State carries over across config updates and binary upgrades for every server whose identity
-  is unchanged. Identity is (backend name, server name, resolved address, `send_proxy_v2`). A
+- State carries over across config updates for every server whose identity is unchanged (a
+  restart starts fresh). Identity is (backend name, server name, resolved address, `send_proxy_v2`). A
   changed address starts fresh.
 - Checks are deduplicated by (address, `send_proxy_v2`) across backends.
 - `enabled: false`: always eligible (connect errors still fail over, section 2.4).
@@ -263,8 +279,6 @@ these defaults; `docs/aws-nlb-proxy.md` already covers this.
   dropped or answered with syncookies. This is HAProxy's behaviour at `maxconn`. Accept-and-close
   would turn a load spike into a reset storm. Each limit hit counts in
   `nfsync_proxy_limit_reached_total{listener,scope}` and logs a rate-limited event.
-- During a binary upgrade the old and new processes have separate counters, so up to twice the
-  limit can be open for the drain period. This is documented.
 - Accept errors such as `EMFILE` back off with an exponential delay from 5 ms to 1 s, as
   `net/http` does.
 
@@ -341,7 +355,7 @@ Agent config `proxy` block (local):
 
 | Setting | Change |
 |---|---|
-| `proxy.haproxy_bin`, `proxy.reload_command`, `proxy.config_dir` (and `--proxy-haproxy-bin`, `--proxy-reload-command`, `--proxy-config-dir`, `NFSYNC_PROXY_HAPROXY_BIN`, `NFSYNC_PROXY_RELOAD_COMMAND`, `NFSYNC_PROXY_CONFIG_DIR`) | **Removed.** 0.3.x accepts and ignores them with a startup warning. 0.4.0 rejects them. |
+| `proxy.haproxy_bin`, `proxy.reload_command`, `proxy.config_dir` (and `--proxy-haproxy-bin`, `--proxy-reload-command`, `--proxy-config-dir`, `NFSYNC_PROXY_HAPROXY_BIN`, `NFSYNC_PROXY_RELOAD_COMMAND`, `NFSYNC_PROXY_CONFIG_DIR`) | **Removed.** Rejected from 0.3.0 with an error that says HAProxy is gone (decision 1). |
 | `proxy.check_timeout` | Kept. Now: how long the agent waits for the proxy's acknowledgement (default `10s`). |
 | `proxy.handoff_dir` | **New**, default `/run/nfsync/proxy`. |
 | `proxy.status_dir` | **New**, default `/run/nfsync-proxy` (written by the proxy, read by the agent). |
@@ -484,7 +498,6 @@ root, and root can replace the binary anyway.
     freshness.json            0640
 /run/nfsync-proxy/            0755 nfsync-proxy        written by the proxy (RuntimeDirectory)
     status.json               0644
-    control.sock              0600   upgrade/status control socket (section 5.3)
 /usr/lib/sysusers.d/nfsync-proxy.conf    creates the nfsync-proxy system user and group
 /usr/lib/systemd/system/nfsync-proxy.service
 /etc/systemd/system/nfsync.service.d/proxy.conf   (rewritten, see below)
@@ -519,13 +532,11 @@ After=network-online.target
 Type=notify
 NotifyAccess=all
 ExecStart=/usr/bin/nfsync proxy
-ExecReload=/usr/bin/nfsync proxy upgrade --pid $MAINPID --timeout 60s
 Restart=always
 RestartSec=1s
-KillMode=mixed
 KillSignal=SIGTERM
-# drain timeout (default 120s) + margin
-TimeoutStopSec=150s
+# stop grace + drain timeout (default 120s) + margin
+TimeoutStopSec=180s
 User=nfsync-proxy
 Group=nfsync-proxy
 RuntimeDirectory=nfsync-proxy
@@ -570,7 +581,7 @@ Notes:
   and a missing capability shows up only as a bind failure and a rollback when someone first
   publishes port 443. The capability only allows binding ports below 1024. Operators with only
   high ports can remove it with a drop-in (`AmbientCapabilities=` and
-  `CapabilityBoundingSet=` empty). See open question 5.
+  `CapabilityBoundingSet=` empty). Decision 5.
 - `GOMEMLIMIT` (and optionally `MemoryMax=`) is set per instance type by a drop-in from the AMI
   or the sizing guide, for example 75 % of RAM. It is deliberately not in the shipped unit.
 - `ProtectProc=` and `ProcSubset=` need systemd 247 or later. Older systemd (EL8 ships 239)
@@ -641,7 +652,7 @@ event schema settles differently, the proxy follows it.
 Other events: `proxy_config` (applied or rejected, hash, version, listener changes),
 `proxy_server_state` (up/down, reason), `proxy_revoke` (per list change: candidates, closed,
 skipped over `max_kills`), `proxy_stale` (per listener transitions), `proxy_limit`,
-`proxy_suppressed` (dropped events by reason, every 10 s), `proxy_upgrade`, `proxy_drain`.
+`proxy_suppressed` (dropped events by reason, every 10 s), `proxy_drain`.
 
 **Rate limiting.** One token bucket per listener for denies and header errors (10/s, burst 50),
 and a global bucket of `proxy.log_rate` (1000/s) for all `proxy_conn` events. Dropped events are
@@ -692,7 +703,7 @@ becomes `listeners[].proxy_filtering`, `config_path` becomes `handoff_path`, and
 | `internal/proxy/proxyproto` | PROXY v1/v2 parser and v2 encoder. No I/O, fuzzed. |
 | `internal/proxy/handoff` | `config.json`/`freshness.json`/`status.json` types, deterministic encoder (agent), strict reader with directory checks (proxy). |
 | `internal/proxy/ipset` | Immutable IPv4/IPv6 interval sets with expiry, built from `lists.List`. |
-| `internal/proxy` | Runtime: listeners, connection handler, balancer, health checker, resolver, limits, revocation, events, metrics, HTTP endpoint, upgrade/drain. |
+| `internal/proxy` | Runtime: listeners, connection handler, balancer, health checker, resolver, limits, revocation, events, metrics, HTTP endpoint, drain. |
 | `internal/apply/proxyhandoff` | Agent-side `reconcile.ProxyApplier`: compile, write, wait for the acknowledgement. Replaces `internal/apply/haproxy`. |
 | `internal/securedir` | Directory ownership checks, moved from `internal/apply/haproxy/securedir.go` and shared with `state`. |
 
@@ -873,51 +884,26 @@ per-change `proxy_revoke` summary. Revocation runs right after the swap. There i
 timer for list-only changes on the proxy side (the agent's rollback, if any, sends a new
 handoff, and closed connections are not resurrected, as in spec 8).
 
-### 5.3 Binary upgrade (SO_REUSEPORT handoff + drain)
+### 5.3 Binary upgrade (restart)
 
-All listening sockets, data listeners and `:9181`, are created with `SO_REUSEPORT`. The kernel
-lets a second socket bind the same address and port only when both have `SO_REUSEPORT` set and
-the same effective uid. Both processes run as `nfsync-proxy`, so that holds.
+Decision 2: replace `/usr/bin/nfsync` (package, AMI or copy), then
+`systemctl restart nfsync-proxy`. The old process stops as in section 5.4 (health 503, grace,
+close listeners, drain) and systemd starts the new binary, which reads `config.json` from `/run`
+and binds again. Health-check state and DNS results start fresh, as after a crash.
 
-Sequence, started by `systemctl reload nfsync-proxy` after the package or AMI has replaced
-`/usr/bin/nfsync`:
+- **Behind a load balancer**, set `--stop-grace` to at least the time the load balancer needs to
+  mark the host unhealthy (NLB: `interval × unhealthy_threshold`, 20 s with the Terraform
+  module's defaults, plus a margin). The module and the AMI set it; the shipped default is `0`
+  for hosts without a load balancer. New connections then go to other hosts while this one
+  drains, and no client sees a refused connection.
+- Long-lived connections (database sessions) still open when `--drain-timeout` ends are closed
+  and must reconnect. With several proxy hosts, upgrade them one at a time (the instance refresh
+  does this).
+- If the new binary fails to start, systemd retries every second and `/healthz` stays 503; the
+  load balancer keeps traffic on the other hosts. Roll back by restoring the old binary.
 
-1. `ExecReload` runs `nfsync proxy upgrade --pid $MAINPID`. It sends `SIGUSR2` to the old
-   process (P1) and waits for the outcome on P1's control socket
-   (`/run/nfsync-proxy/control.sock`, mode `0600`, peer uid checked with `SO_PEERCRED`), up to
-   `--timeout`.
-2. P1 starts P2 = `/usr/bin/nfsync proxy --upgrade-from <P1 pid>` (the binary on disk, which
-   is the new version) with an inherited pipe. Over the pipe P1 sends its health and DNS state
-   (JSON), so P2 does not start with optimistic health states.
-3. P2 loads `config.json`, binds every listener with `SO_REUSEPORT` (it joins P1's reuseport
-   groups), opens `:9181`, applies the inherited health state, and starts checks and resolvers.
-   From this moment the kernel spreads new connections over both processes.
-4. P2 reports ready on the pipe and sends `MAINPID=<P2>` and `READY=1` to systemd
-   (`NotifyAccess=all` allows the switch).
-5. P1 closes all its listening sockets. On kernels with `net.ipv4.tcp_migrate_req=1` (Linux
-   5.14+), connections already in P1's accept queues are migrated to P2's sockets in the same
-   group instead of being reset. P1 then drains: established connections continue for up to
-   `--drain-timeout`, with revocation still active from P1's last snapshot until P1 exits, then
-   the rest are closed (`close: drain`). P1 exits 0.
-6. `upgrade` returns success when P2 is main and P1 has closed its listeners. It does not wait
-   for the drain.
-
-If P2 fails at any step (exit, bind error, no ready signal within 30 s), P1 kills it, keeps
-serving, and `upgrade` exits non-zero, so `systemctl reload` fails visibly. The old binary keeps
-running.
-
-Kernel support. `tcp_migrate_req` exists from 5.14 (AL2023, EL9, Debian 12, Ubuntu 22.04 and
-later). The AMI and the docs set it in a sysctl drop-in. On older supported kernels (EL8 4.18,
-Ubuntu 20.04 5.4, Debian 11 5.10), connections that completed the handshake into P1's queue
-but were not yet accepted when P1 closed are reset. The window is the accept-queue content at
-that instant, normally near zero because P1 keeps accepting until it closes. The integration
-test measures it. Passing the listening fds themselves (`SCM_RIGHTS`) avoids the window on every
-kernel and is open question 1.
-
-Systemd mechanics. `KillMode=mixed`: on `stop`, `SIGTERM` goes to the main process only.
-Anything else in the cgroup, such as a P1 still draining, gets `SIGKILL` when the stop completes
-or `TimeoutStopSec` expires. `TimeoutStopSec` must exceed `--drain-timeout`. An upgrade during a
-drain is refused (one upgrade at a time).
+A seamless handoff (passing the listening sockets to the new process) is not planned. It can be
+added later without changing the handoff or the manifest.
 
 ### 5.4 Stop and drain
 
@@ -967,7 +953,7 @@ unavailable, which is why the NLB should check `:9181`.
 | Agent down | The proxy keeps serving its last config. Staleness counts from the last `staleness_reference`, so a long agent outage leads listeners with `max_staleness` into their `on_failure` state. Without `max_staleness`, nothing changes. |
 | Agent restart | Same `config.json` bytes, no change at the proxy, no connection affected. |
 | Proxy crash | All proxied connections on the host are lost. Restart after 1 s from `config.json`. `/healthz` 503 meanwhile. |
-| Proxy upgrade, new binary fails | The old process keeps serving. `systemctl reload` fails. |
+| Proxy upgrade, new binary fails to start | The host serves nothing; `/healthz` is unavailable, so the load balancer uses other hosts. systemd keeps retrying. |
 | Reboot | `/run` is empty. nftables last-known-good is restored early (`apply-baseline`). The proxy waits until `nfsync run` writes `config.json`. It never serves a config from a previous boot. |
 | All servers of a backend down or unresolved | New connections closed at once (`verdict: no_server`). `/healthz` stays 200 (as today; open question 4). |
 | Backend connect fails | Up to 3 attempts on different servers, then close (`verdict: connect_failed`). |
@@ -996,7 +982,6 @@ unavailable, which is why the NLB should check `:9181`.
 | Health checks and backend connections | Backends' responses | Health checks read nothing. Backend bytes are copied, not parsed. |
 | DNS responses | Resolvers in `resolv.conf` | Go's resolver. A spoofed answer can redirect a backend, the same exposure as HAProxy's libc resolution. DNSSEC is not validated (unchanged). |
 | Handoff files | root only | Strictly decoded and validated again. |
-| Control socket | `nfsync-proxy` user only | `SO_PEERCRED` uid check. Only `upgrade` and `status`. |
 
 Unchanged: on `accept_proxy` ports the nftables policy must admit only the load balancer,
 because anything that can connect directly can forge a header (`docs/aws-nlb-proxy.md`, Option
@@ -1092,8 +1077,9 @@ backends) but runs only the nfsync image, with no HAProxy image. `reload.sh` is 
 3. **Agent restart and agent stop**: 200 long-lived connections keep transferring.
 4. **Proxy restart with the agent stopped**: the proxy serves from `config.json`.
 5. **Reboot simulation**: clear `/run`, start only the proxy, verify nothing binds.
-6. **Upgrade**: `nfsync proxy upgrade` under a constant connection rate. Zero failed connections
-   on a kernel with `tcp_migrate_req=1`; failures recorded (not failed) with it off.
+6. **Upgrade by restart**: `systemctl restart` under a constant connection rate with a stop grace:
+   no refused new connections once health is 503 before listeners close; long connections end
+   with `close: drain` at the drain timeout.
 7. **Drain on stop**: connections finish within the drain timeout and are closed after it.
 8. **Staleness**: a fake source outage with a short `max_staleness` on a listener, for each of
    `closed`, `closed_new` and `open` (with and without `allow_fail_open`).
@@ -1127,7 +1113,7 @@ rendered config and `LimitNOFILE=1048576`; `nfsync proxy` with each copy engine)
 | L3 | Added latency: persistent connections, 64-byte echo at 1k and 10k req/s | p50/p99/p99.9 RTT minus the direct-to-backend RTT |
 | L4 | 50k concurrent connections (49k idle, 1k echoing at 1 req/s) for 30 min | Proxy RSS, kernel memory (`Slab`, `sockstat`, pipe count), fds, CPU at rest, GC pause p99 |
 | L5 | L4 plus a list update (50k entries, 10 % changed) every 10 s | Latency impact during swaps; RSS growth over 30 min |
-| L6 | L1 at 50 % of the HAProxy maximum during a binary upgrade (nfsync) / `systemctl reload` (HAProxy) | Failed connections |
+| L6 | L1 at 50 % of the HAProxy maximum through an NLB with two hosts, one restarted (nfsync) / restarted (HAProxy) | Failed new connections |
 | L7 | 1-hour soak at 70 % of L1 with 10k concurrent connections | RSS and fd drift (leaks) |
 
 **Pass criteria** (all required, per instance type; ratios against HAProxy on the same run day):
@@ -1141,7 +1127,7 @@ rendered config and `LimitNOFILE=1048576`; `nfsync proxy` with each copy engine)
 | L4 memory (RSS + attributable kernel memory) | ≤ 2.5 × HAProxy, and fits in 50 % of instance RAM on `c7g.large`; on `t4g.small` either fits or the sizing guide states the lower connection count |
 | L4 fds | Fit under `LimitNOFILE` with 2× headroom |
 | L5 | No p99 regression > 20 % during swaps; RSS stable (< 5 % growth after warm-up) |
-| L6 | 0 failed connections with `tcp_migrate_req=1` |
+| L6 | 0 failed new connections with the stop grace set as in section 5.3 |
 | L7 | No upward trend in RSS, goroutines or fds |
 
 If a criterion fails, HAProxy is not removed. The options are, in order: optimise (copy engine,
@@ -1156,69 +1142,28 @@ instance details) are committed under `test/load/` and summarised in the release
 
 | Release | Content |
 |---|---|
-| **0.2.0** (in preparation) | No code change for this. Changelog **Deprecated**: "Proxy mode's HAProxy integration will be replaced by a built-in proxy in 0.3.0; HAProxy will no longer be needed or managed." |
-| 0.3.0-rc.N | Built-in proxy and the new handoff. HAProxy code still in the tree **only** for the load-test comparison (section 8.4); not built into release artifacts. Pilot on non-critical proxy fleets. |
-| **0.3.0** | Load test passed. HAProxy code, units, AMI parts and docs removed. Removed agent settings accepted with warnings. |
-| 0.3.x | Fixes. Fuzz corpus growth. |
-| 0.4.0 | Removed agent settings (`haproxy_bin`, `reload_command`, `config_dir`) become errors. |
+| **0.2.0** (released) | Changelog **Deprecated** notice for the HAProxy integration. |
+| 0.3.0-rc.N | Built-in proxy and the new handoff. HAProxy code still in the tree **only** for the load-test comparison (section 8.4); not built into release artifacts. |
+| **0.3.0** | Load test passed. HAProxy code, units, AMI parts and docs removed; the HAProxy agent settings are errors (decision 1). |
 
 ### 9.2 What is removed or changed
 
 | Area | Files |
 |---|---|
 | Go code removed | `internal/apply/haproxy/` (`render.go`, `applier.go`, `securedir.go` moves to `internal/securedir`, tests, `testdata/*.golden`) |
-| Go code changed | `cmd/nfsync/main.go` (imports, `newProxyApplier`, flags `--proxy-haproxy-bin`/`--proxy-config-dir`/`--proxy-reload-command`, `render --proxy` prints `config.json`, new `proxy` and `proxy upgrade` subcommands, usage text); `internal/config/types.go` (`ProxyConfig`, new stanza fields), `agent.go` (defaults, env, flags), `proxy.go` (new fields' validation, messages that mention HAProxy, `udpHint`), `manifest.go:337-392` (messages), `schema.go:125`; `schema/agent-v1.json` and the manifest schema; `internal/reconcile/proxy.go`, `reconcile.go`, `rollback.go`; `internal/report/report.go`, `metrics.go`, `redact.go` (comment), `proxy_test.go`; `internal/build/project.go`, `diff_proxy.go` (new fields); `internal/apply/cmdenv/cmdenv.go` (comment) |
+| Go code changed | `cmd/nfsync/main.go` (imports, `newProxyApplier`, flags `--proxy-haproxy-bin`/`--proxy-config-dir`/`--proxy-reload-command`, `render --proxy` prints `config.json`, new `proxy` subcommand, usage text); `internal/config/types.go` (`ProxyConfig`, new stanza fields), `agent.go` (defaults, env, flags), `proxy.go` (new fields' validation, messages that mention HAProxy, `udpHint`), `manifest.go:337-392` (messages), `schema.go:125`; `schema/agent-v1.json` and the manifest schema; `internal/reconcile/proxy.go`, `reconcile.go`, `rollback.go`; `internal/report/report.go`, `metrics.go`, `redact.go` (comment), `proxy_test.go`; `internal/build/project.go`, `diff_proxy.go` (new fields); `internal/apply/cmdenv/cmdenv.go` (comment) |
 | systemd | Delete `packaging/systemd/haproxy.service.d/`. Rewrite `packaging/systemd/nfsync.service.d/proxy.conf`. Update comments in `packaging/systemd/nfsync.service:26-30`. Add `packaging/systemd/nfsync-proxy.service` and `packaging/sysusers.d/nfsync-proxy.conf`. |
-| Packer AMI | `nfsync-proxy.pkr.hcl`: drop `haproxy_version`, `haproxy_nofile`, the `haproxy` tag and the HAProxy part of the description. `scripts/install.sh`: no `dnf install haproxy`/versionlock, no SELinux boolean, no `/etc/haproxy`; install and enable `nfsync-proxy.service` and sysusers; add `net.ipv4.tcp_migrate_req = 1` to `90-nfsync-proxy.conf`. `files/haproxy-ami.conf` is replaced by `files/nfsync-proxy-ami.conf` (`ConditionPathExists`, `LimitNOFILE`, `GOMEMLIMIT`). `scripts/cleanup.sh`: remove `/etc/haproxy/nfsync/*`. `files/nfsync-configure`: start `nfsync-proxy.service`; comment at line 67. README. |
+| Packer AMI | `nfsync-proxy.pkr.hcl`: drop `haproxy_version`, `haproxy_nofile`, the `haproxy` tag and the HAProxy part of the description. `scripts/install.sh`: no `dnf install haproxy`/versionlock, no SELinux boolean, no `/etc/haproxy`; install and enable `nfsync-proxy.service` and sysusers; `files/haproxy-ami.conf` is replaced by `files/nfsync-proxy-ami.conf` (`ConditionPathExists`, `LimitNOFILE`, `GOMEMLIMIT`). `scripts/cleanup.sh`: remove `/etc/haproxy/nfsync/*`. `files/nfsync-configure`: start `nfsync-proxy.service`; comment at line 67. README. |
 | Terraform module | `main.tf:43-50`: the agent config `proxy` block (no `config_dir`/`reload_command`; `proxy.max_connections` etc. as inputs). Health check default port 9181. Remove the PROXY v2 `check` block (`main.tf:211-215`) and deprecate `on_traffic_port` (kept for one release, warns). Add the safe-list entry for 9181 from the NLB subnets. `variables.tf:58-59` (reserve 9181 as well as 9180), descriptions at 54, 71, 116-140, 153. README. `examples/basic` README and `backend.tf` comments. |
 | Tests | `test/proxy/run.sh`, `publish.sh`, `ithelper`; delete `reload.sh`; `Makefile` `proxy-integration` comment; new `test/fuzz/`, `test/load/`. |
 | Docs | `README.md` (Proxy mode section lines 64-70, setup note 126-127, docs index 189-192, `render` row 208, Known limitations 234-239, `make proxy-integration` 267); `docs/proxy-mode.md` (rewrite); `docs/aws-nlb-proxy.md` (architecture, Option B health checks, "HAProxy version" section removed, Sizing, Operations, Limitations); `docs/agent-config.md:90-104, 257, 302`; `docs/operations.md:67`; `docs/publishing.md:380, 428-454`; `SECURITY.md:36` (scope now includes the proxy data path); `CONTRIBUTING.md:30`; `nfsync-spec.md` section 14 and a new decision D26 that supersedes the HAProxy parts of D18 and D24. |
 
 ### 9.3 Upgrade steps for existing proxy-mode users
 
-**AMI + Terraform module (recommended path).**
-
-1. Build the 0.3.0 AMI (`packer build -var nfsync_version=0.3.0 packaging/packer`). The
-   `haproxy_*` variables are gone; remove them from your var files.
-2. Update the module. The health check moves to port 9181 automatically. If you set
-   `health_check = { on_traffic_port = true }` for PROXY v2, remove it: the default HTTP check
-   now works with PROXY v2.
-3. Run `terraform apply`. The launch template changes and the instance refresh replaces the hosts
-   one by one, each passing the new health check first. Old and new hosts serve side by side
-   during the refresh. Clients see the normal effects of host replacement (connections on
-   replaced hosts end after the deregistration delay).
-4. Keep manifests free of the new fields until the refresh has finished (section 2.11).
-
-**Hosts managed without the AMI.**
-
-1. Install the 0.3.0 binary, `nfsync-proxy.service`, the sysusers file
-   (`systemd-sysusers`), and the new `nfsync.service.d/proxy.conf`.
-2. Optionally remove `proxy.haproxy_bin`, `reload_command` and `config_dir` from `agent.json`
-   (ignored with a warning in 0.3.x).
-3. Add `NFSYNC_PROXY_LISTEN=0.0.0.0:9181` (drop-in) and a safe-list entry for 9181 if a load
-   balancer checks the host. Point the LB health check at `:9181/healthz`.
-4. **Take the host out of the load balancer first.** HAProxy and the built-in proxy cannot hold
-   the same ports at the same time (`SO_REUSEPORT` requires the same uid, and HAProxy binds as
-   root), so the switch has a gap.
-5. `systemctl daemon-reload && systemctl disable --now haproxy && systemctl restart nfsync &&
-   systemctl enable --now nfsync-proxy`. Check `nfsync status` (`proxy.applied: true`) and
-   `curl :9181/healthz`.
-6. Put the host back. Remove `/etc/systemd/system/haproxy.service.d/nfsync.conf`, the
-   `/etc/haproxy/nfsync` directory, and the HAProxy package if nothing else uses it.
-
-**Behaviour changes to review before upgrading** (also in the changelog):
-
-- Option B listeners now revoke established connections on list changes (default
-  `drop_established: true`).
-- An unresolvable backend name no longer rejects the manifest.
-- `balance: source` assignments change once.
-- The PROXY header must arrive within 3 s.
-- Connection events appear in the journal (`log_connections: all` by default).
-- Metric and `/status` renames (section 3.7).
-- The proxy does not serve after a reboot until the agent has restored last-known-good (seconds,
-  no network needed).
-- New hosts no longer need SELinux changes or HAProxy 2.4+, so EL8 proxy hosts become possible
-  (with the `tcp_migrate_req` caveat for upgrades).
+None (decision 1): there are no production proxy-mode deployments. Test hosts are rebuilt from
+the 0.3.0 AMI. The behaviour differences from the HAProxy implementation (revocation on option B
+listeners, DNS re-resolution, `balance: source` hashing, the 3 s PROXY header deadline,
+connection events, metric and `/status` renames) go in the changelog as plain descriptions.
 
 ### 9.4 Changelog notes (0.3.0)
 
@@ -1226,7 +1171,7 @@ Under **Changed** (each with its migration note from sections 2.11 and 9.3):
 
 - Proxy mode no longer uses HAProxy: `nfsync proxy` runs as `nfsync-proxy.service` (user
   `nfsync-proxy`) and gets its config from the agent through `/run/nfsync/proxy`. Config and list
-  changes apply in place. Binary upgrades use `systemctl reload nfsync-proxy`. Existing manifests
+  changes apply in place. Binary upgrades restart the service with a drain. Existing manifests
   keep working. Link to the upgrade steps.
 - Listeners with lists now revoke established connections of newly denied clients.
 - Backend DNS names are re-resolved; an unresolvable name marks the server down instead of
@@ -1240,12 +1185,12 @@ Under **Added**: the new listener and stanza fields (with the warning that older
 manifests using them), connection events, proxy metrics on `:9181/metrics`.
 
 Under **Removed**: `proxy.haproxy_bin`, `proxy.reload_command`, `proxy.config_dir` and their flags
-and environment variables (ignored with a warning in 0.3.x, rejected from 0.4.0);
+and environment variables (rejected);
 `packaging/systemd/haproxy.service.d/`; HAProxy in the AMI (`haproxy_version`, `haproxy_nofile`).
 
 ## 10. Open questions
 
-1. **Listener fd passing instead of `SO_REUSEPORT` for upgrades.** Passing the listening sockets
+1. **Resolved (decision 2): upgrades restart the service.** Original question: **Listener fd passing instead of `SO_REUSEPORT` for upgrades.** Passing the listening sockets
    to P2 over `SCM_RIGHTS` avoids the accept-queue reset window on kernels before 5.14 (EL8,
    Ubuntu 20.04, Debian 11) and keeps one socket per port. It costs a little more code. Should it
    replace `SO_REUSEPORT`, or only serve as the pre-5.14 path?
@@ -1259,20 +1204,20 @@ and environment variables (ignored with a warning in 0.3.x, rejected from 0.4.0)
    every backend is down? Today it does not (`docs/aws-nlb-proxy.md:1067-1068`), and doing it
    fleet-wide would trigger the NLB's fail-open, but per-host differences (for example a host whose
    security group or route is broken) would be caught.
-5. **`CAP_NET_BIND_SERVICE` by default.** On by default for usability (the manifest decides
+5. **Resolved (decision 5): on by default.** Original question: **`CAP_NET_BIND_SERVICE` by default.** On by default for usability (the manifest decides
    ports), or off by default with a documented drop-in, accepting a rollback when someone first
    publishes a low port?
 6. **Multi-address DNS names.** Use only the first address (as proposed), or treat every resolved
    address as a server with its own health state (useful for names that front several
    instances)?
-7. **Staleness evaluated by the proxy while the agent is down.** This is stricter than nftables,
+7. **Resolved (decision 3): staleness keeps counting.** Original question: **Staleness evaluated by the proxy while the agent is down.** This is stricter than nftables,
    which keeps its last state when the agent is down. Is a long agent outage leading listeners
    with `max_staleness` into `on_failure` the intended semantics, or should the proxy freeze
    staleness while the agent is not running?
 8. **Forwarding the AWS VPC endpoint TLV** (`PP2_TYPE_AWS`) to backends with `send_proxy_v2`, and
    matching on it in lists (allowing a PrivateLink endpoint rather than an address). Useful for
    PrivateLink setups, where the source address is always the NLB's.
-9. **Connection events by default.** `log_connections: all` at 1000 events/s can be a large
+9. **Resolved (decision 4): `all`.** Original question: **Connection events by default.** `log_connections: all` at 1000 events/s can be a large
    journal volume on busy hosts. Should the default be `denied`?
 10. **SELinux.** Ship a minimal policy module for `nfsync proxy` on the RHEL family, or document
     running unconfined like the agent?
