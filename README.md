@@ -5,8 +5,12 @@ You author policies and IP lists in git, sign them, and publish them to a file s
 an S3 bucket or Consul KV. An agent on each host pulls the published config, checks it, and applies it to the
 kernel atomically. Nothing is redeployed and no cloud firewall API is involved.
 
-> **Status:** under active development (milestone M2 of 6). Interfaces may still change. The design is
-> in [`nfsync-spec.md`](nfsync-spec.md); section 18 records the decisions made so far.
+> **Status: 0.x, early release.** nfsync is tested on real hosts across 4.18–7.x kernels (see
+> [Supported platforms](#install)), but it is young: until 1.0, a minor release (0.x.0) may change the
+> manifest format, agent settings or command line, with migration notes in the
+> [changelog](CHANGELOG.md). Patch releases (0.x.y) don't. Read [Known limitations](#known-limitations)
+> before relying on it, and roll out to a canary group first. The design is in
+> [`nfsync-spec.md`](nfsync-spec.md); section 18 records the decisions.
 
 ## Why
 
@@ -129,7 +133,7 @@ distroless, for filter mode on Kubernetes nodes (a DaemonSet with host networkin
 host (`--network host --cap-add NET_ADMIN`):
 
 ```sh
-docker pull repo.anhonesthost.net/cloud-hosting-platform/nfsync:0.1.0   # or ghcr.io/shadowdao/nfsync:0.1.0
+docker pull ghcr.io/shadowdao/nfsync:0.1.0
 kubectl apply -k deploy/kubernetes/       # after editing deploy/kubernetes/agent.json, see below
 ```
 
@@ -207,6 +211,45 @@ nfsync status                                               # what the running a
 
 See [publishing.md](docs/publishing.md#building-a-release) for the project format and a CI example.
 
+## Known limitations
+
+- **Pre-1.0 interfaces.** The manifest (`schema_version: 1`), agent settings and CLI may still change
+  in a minor release; pin a version and read the changelog before upgrading.
+- **What is filtered.** Traffic addressed to the host itself (`fib daddr type local`: host services,
+  NodePorts, hostPorts, hostNetwork pods). Forwarded and routed traffic, including traffic to pod IPs
+  on Kubernetes nodes, is not filtered. On Kubernetes, eBPF datapaths (Cilium, Calico eBPF) may handle
+  NodePort traffic before nfsync sees it; this is untested.
+- **Update cost on some changes.** Small list changes are applied as element deltas (~20 ms for a
+  50k-entry list). A change that reshapes the range covering an address that stays listed (renewing
+  an expiry, two neighbouring entries merging into one prefix), and every list change on kernels
+  before 5.0 (EL8), rebuilds the set instead (~130–160 ms for 50k + 10k entries) and resets its rule
+  counters. This avoids kernel bugs that otherwise let packets through during the update (decisions
+  D19–D22). During a rebuild, external readers such as `nft list ruleset` can see intermediate
+  states; each still enforces either the old or the new policy.
+- **EL8 (kernel 4.18).** Expiring entries are removed by the kernel's garbage collector up to about
+  a second late, and rejected rulesets report an errno without the kernel's message.
+- **Proxy mode** is TCP only: no HTTP mode, no UDP, no HAProxy logging or tuning settings in the
+  manifest, and backend host names are resolved only when HAProxy reloads. It needs HAProxy 2.4 or
+  newer (EL8 ships 1.8), and `setsebool -P haproxy_connect_any 1` on SELinux-enforcing hosts. With
+  PROXY protocol v2 on an AWS NLB target group, use a TCP health check on the traffic port: the NLB
+  also sends the PROXY header to the `/healthz` port, which then answers 400
+  ([docs/aws-nlb-proxy.md](docs/aws-nlb-proxy.md)).
+- **Agent config changes** (`agent.json`) take effect on restart and don't go through the rollback
+  self-check; roll them out to a canary group first. Manifest changes do get the self-check.
+- **Field experience.** Tests ran on fresh cloud instances, CI runners and a kind cluster, not yet on
+  long-running production fleets. Reports are welcome.
+
+## Security
+
+nfsync runs as root and decides what reaches your hosts. The threat model and what the signature
+covers are in [docs/security-model.md](docs/security-model.md). Report vulnerabilities privately as
+described in [SECURITY.md](SECURITY.md), never in a public issue.
+
+## Contributing
+
+Issues and pull requests are welcome on GitHub; see [CONTRIBUTING.md](CONTRIBUTING.md) for how changes
+are tested and merged, and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
+
 ## Development
 
 ```sh
@@ -216,7 +259,8 @@ make s3-integration  # S3 source against MinIO in Docker
 make proxy-integration  # proxy mode: nfsync + HAProxy + nftables in Docker
 ```
 
-CI runs on Gitea Actions for `amd64` and `arm64`.
+CI runs the unit and integration tests on `amd64` and `arm64`, plus `govulncheck` on every change
+and weekly.
 
 ## Licence
 

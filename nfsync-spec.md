@@ -477,7 +477,7 @@ These were settled after the first review. Where they conflict with earlier sect
 **D9. Drift detection.** In every trigger mode, the agent periodically (default 30s) checks that `table inet nfsync` exists and matches the last applied generation, and re-applies last-known-good if not (another tool may have run `nft flush ruleset`). Report drift events in `/status`.
 
 **D10. Repository, licence, CI.**
-- Source of truth: `repo.anhonesthost.net/cloud-hosting-platform/nfsync` (private until publication); later mirrored to GitHub.
+- Source of truth: a private Gitea instance; `github.com/shadowdao/nfsync` is a push mirror (public from v0.1.0). Contributions arrive as GitHub pull requests and are merged through the Gitea repository (CONTRIBUTING.md).
 - Go module path: `github.com/shadowdao/nfsync` (resolves open item 5's module path).
 - Licence: Apache-2.0.
 - CI on Gitea Actions: `runs-on: ephemeral` (amd64 LXC runners, Docker available) and `runs-on: arm64` (Raspberry Pi 4 runner). Unit tests on both. Integration tests run inside a disposable Docker container with `CAP_NET_ADMIN` (+ `CAP_SYS_ADMIN` for extra network namespaces), skipped when unavailable.

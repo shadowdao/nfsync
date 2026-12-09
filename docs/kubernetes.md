@@ -10,12 +10,11 @@ It is not a replacement for NetworkPolicy: traffic to pod IPs is not filtered (s
 ## The image
 
 ```
-repo.anhonesthost.net/cloud-hosting-platform/nfsync:<version>
 ghcr.io/shadowdao/nfsync:<version>
 ```
 
 Tags: `<version>` (e.g. `0.1.0`), `<major>.<minor>` and `latest` (the last two only for releases
-without a pre-release suffix). Both registries hold the same image with the same digest; the digests
+without a pre-release suffix). The digests
 are in the release notes. Pin the digest in production.
 
 - `linux/amd64` and `linux/arm64`.
@@ -43,7 +42,7 @@ gpg --verify nfsync_${v}_SHA256SUMS.sig nfsync_${v}_SHA256SUMS
 sha256sum --ignore-missing -c nfsync_${v}_SHA256SUMS            # the zip is the released one
 unzip -p nfsync_${v}_linux_${arch}.zip nfsync | sha256sum        # its binary
 
-img=repo.anhonesthost.net/cloud-hosting-platform/nfsync:$v       # or @sha256:<digest>
+img=ghcr.io/shadowdao/nfsync:$v       # or @sha256:<digest>
 cid=$(docker create --platform linux/$arch "$img")
 docker cp "$cid:/usr/bin/nfsync" - | tar -xO | sha256sum         # the image's binary: same hash
 docker rm "$cid"

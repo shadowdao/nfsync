@@ -31,7 +31,7 @@ spec:
           type: RuntimeDefault
       initContainers:
         - name: delete-table
-          image: repo.anhonesthost.net/cloud-hosting-platform/nfsync:latest
+          image: ghcr.io/shadowdao/nfsync:latest
           args: ["delete-table", "--table-name", "nfsync"]
           securityContext:
             runAsUser: 0

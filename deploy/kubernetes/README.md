@@ -35,7 +35,7 @@ configMapGenerator:
     files:
       - agent.json
 images:
-  - name: repo.anhonesthost.net/cloud-hosting-platform/nfsync   # or ghcr.io/shadowdao/nfsync
+  - name: ghcr.io/shadowdao/nfsync
     newTag: 0.1.0                                                # better: digest: sha256:...
 # Canary first: only nodes labelled nfsync=canary (remove the patch afterwards).
 patches:

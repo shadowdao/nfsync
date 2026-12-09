@@ -19,13 +19,15 @@
 # buildx builder, removed on exit.
 #
 # Environment for push:
-#   GITEA_IMAGE     default repo.anhonesthost.net/cloud-hosting-platform/nfsync
-#   REGISTRY_USER   Gitea user (default: $GITHUB_ACTOR)
-#   REGISTRY_TOKEN  Gitea token with write:package (default: $GITEA_TOKEN, the job token)
-#   GHCR_IMAGE      default ghcr.io/shadowdao/nfsync
+#   GHCR_IMAGE      default ghcr.io/shadowdao/nfsync (the public image)
 #   GHCR_USER       default shadowdao
 #   GHCR_TOKEN      classic PAT with write:packages; GHCR is skipped with a
 #                   warning when unset
+#   GITEA_IMAGE     optional second registry (e.g. a private Gitea mirror);
+#                   skipped when unset
+#   REGISTRY_USER   its user (default: $GITHUB_ACTOR)
+#   REGISTRY_TOKEN  its token with write:package (default: $GITEA_TOKEN)
+# At least one registry must be configured.
 #   EXTRA_TAGS      optional space-separated extra tags (tests)
 #
 # Tags: VERSION always; MAJOR.MINOR and latest only for releases without a
@@ -76,11 +78,8 @@ build)
 	;;
 push)
 	notes=${3:-/dev/null}
-	gitea_image=${GITEA_IMAGE:-repo.anhonesthost.net/cloud-hosting-platform/nfsync}
+	gitea_image=${GITEA_IMAGE:-}
 	ghcr_image=${GHCR_IMAGE:-ghcr.io/shadowdao/nfsync}
-	user=${REGISTRY_USER:-${GITHUB_ACTOR:-}}
-	token=${REGISTRY_TOKEN:-${GITEA_TOKEN:-}}
-	[ -n "$user" ] && [ -n "$token" ] || { echo "::error::REGISTRY_USER/REGISTRY_TOKEN (or GITHUB_ACTOR/GITEA_TOKEN) needed to push to ${gitea_image%%/*}"; exit 1; }
 
 	# Credentials go to a throwaway docker config, never the user's.
 	DOCKER_CONFIG_TMP=$(mktemp -d)
@@ -88,14 +87,21 @@ push)
 		ln -s "${DOCKER_CONFIG:-$HOME/.docker}/cli-plugins" "$DOCKER_CONFIG_TMP/cli-plugins"
 	fi
 	export DOCKER_CONFIG=$DOCKER_CONFIG_TMP
-	printf '%s' "$token" | docker login "${gitea_image%%/*}" -u "$user" --password-stdin >/dev/null
-	images=("$gitea_image")
+	images=()
 	if [ -n "${GHCR_TOKEN:-}" ]; then
 		printf '%s' "$GHCR_TOKEN" | docker login "${ghcr_image%%/*}" -u "${GHCR_USER:-shadowdao}" --password-stdin >/dev/null
 		images+=("$ghcr_image")
 	else
 		echo "::warning::GHCR_TOKEN not set; image not pushed to $ghcr_image"
 	fi
+	if [ -n "$gitea_image" ]; then
+		user=${REGISTRY_USER:-${GITHUB_ACTOR:-}}
+		token=${REGISTRY_TOKEN:-${GITEA_TOKEN:-}}
+		[ -n "$user" ] && [ -n "$token" ] || { echo "::error::REGISTRY_USER/REGISTRY_TOKEN (or GITHUB_ACTOR/GITEA_TOKEN) needed to push to ${gitea_image%%/*}"; exit 1; }
+		printf '%s' "$token" | docker login "${gitea_image%%/*}" -u "$user" --password-stdin >/dev/null
+		images+=("$gitea_image")
+	fi
+	[ ${#images[@]} -gt 0 ] || { echo "::error::no registry configured (GHCR_TOKEN and/or GITEA_IMAGE)"; exit 1; }
 
 	tags=("$version")
 	case "$version" in
@@ -127,7 +133,7 @@ push)
 		echo "pushed $img:{$(IFS=,; echo "${tags[*]}")} = $digest"
 	done
 
-	platforms=$(docker buildx imagetools inspect --builder "$builder" "$gitea_image@$digest" --raw |
+	platforms=$(docker buildx imagetools inspect --builder "$builder" "${images[0]}@$digest" --raw |
 		python3 -c 'import json,sys
 for m in json.load(sys.stdin)["manifests"]:
     p = m["platform"]
@@ -142,7 +148,7 @@ for m in json.load(sys.stdin)["manifests"]:
 		echo "$platforms"
 		echo '```'
 		echo
-		echo "Pin by digest, e.g. \`$gitea_image@$digest\`. The binary in the image is the one in the zips above; see [docs/kubernetes.md](https://github.com/${GITHUB_REPO:-shadowdao/nfsync}/blob/v${version}/docs/kubernetes.md#verifying-the-image) to check it against SHA256SUMS."
+		echo "Pin by digest, e.g. \`${images[0]}@$digest\`. The binary in the image is the one in the zips above; see [docs/kubernetes.md](https://github.com/${GITHUB_REPO:-shadowdao/nfsync}/blob/v${version}/docs/kubernetes.md#verifying-the-image) to check it against SHA256SUMS."
 	} > "$notes"
 	;;
 *)

@@ -52,7 +52,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: nfsync
-          image: repo.anhonesthost.net/cloud-hosting-platform/nfsync:latest
+          image: ghcr.io/shadowdao/nfsync:latest
           imagePullPolicy: IfNotPresent
           args: ["run", "--config", "/etc/nfsync/agent.json"]
           securityContext:

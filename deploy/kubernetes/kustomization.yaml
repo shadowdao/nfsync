@@ -20,5 +20,5 @@ configMapGenerator:
     files:
       - agent.json
 images:
-  - name: repo.anhonesthost.net/cloud-hosting-platform/nfsync
+  - name: ghcr.io/shadowdao/nfsync
     newTag: latest

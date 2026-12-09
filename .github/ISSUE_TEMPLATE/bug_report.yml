@@ -1,0 +1,52 @@
+name: Bug report
+description: Something doesn't work as documented.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Security problem? Don't file it here: use **Report a vulnerability** on the Security tab (see SECURITY.md).
+        Please redact real IP addresses, keys and tokens from everything you paste.
+  - type: input
+    id: version
+    attributes:
+      label: nfsync version
+      description: Output of `nfsync --version`.
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Distribution, kernel and architecture
+      description: e.g. "Rocky Linux 9.5, 5.14.0-503, arm64" (`uname -rm`).
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Mode
+      options: [filter, proxy, Kubernetes DaemonSet, CLI only (build/sign/publish)]
+    validations:
+      required: true
+  - type: dropdown
+    id: source
+    attributes:
+      label: Source type
+      options: [file, HTTPS, S3, Consul, not relevant]
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Minimal agent config and manifest if possible.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs and /status
+      description: Agent log lines (`journalctl -u nfsync`) and `nfsync status` output around the problem.
+      render: text
