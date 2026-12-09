@@ -135,10 +135,12 @@ more bytes", or an error.
 - **Header deadline.** The whole header must arrive within `timeouts.proxy_header` (new, default
   `3s`). This is an absolute deadline from accept, not an inactivity timer, so trickling bytes
   does not extend it.
-- **v1.** At most 107 bytes including CRLF (specification maximum). Grammar enforced exactly:
+- **v1.** At most 107 bytes including CRLF (the specification's stated maximum; IPv6 written with an embedded
+  IPv4 part could be longer and is rejected as `too_long`). Grammar enforced exactly:
   single spaces; `TCP4` with dotted-quad addresses, `TCP6` with IPv6 addresses (`netip.ParseAddr`,
   no zones); ports decimal 0-65535 without sign or leading zeros; `UNKNOWN` accepted and treated
-  like v2 `LOCAL`. No CR or LF elsewhere. The proxy reads up to 107 bytes in one read. Bytes after
+  like v2 `LOCAL`. No CR or LF elsewhere. The proxy never reads more than `Parse` asks for (first 16 bytes, enough to tell v1 from v2), so
+  no read ever passes the end of a v2 header. A v1 line is then read up to its CRLF. Bytes after
   the CRLF are client payload. They are kept and written to the backend before the copy starts
   (after the outgoing PROXY header, if any).
 - **v2.** Read exactly 16 bytes, then exactly `len` more. Nothing beyond the header is ever read.
@@ -153,7 +155,7 @@ more bytes", or an error.
     `PP2_TYPE_AWS` (0xEA, subtype 0x01 VPC endpoint ID) goes into the connection event.
     `PP2_TYPE_CRC32C` (0x03) is verified when present (stdlib `hash/crc32`, Castagnoli); a
     mismatch rejects. `PP2_TYPE_NOOP` is skipped. Unknown types are ignored. At most 32 TLVs.
-- **Addresses.** The source is normalised with `Unmap()`, so a v4-mapped IPv6 source matches
+- **Addresses.** The source and destination are normalised with `Unmap()`, so a v4-mapped IPv6 source matches
   IPv4 list entries. With `LOCAL`/`UNKNOWN` the client address is the TCP peer (in practice an
   NLB node, typically the NLB's own health checks on the traffic port). It is evaluated against
   the lists like any other address and logged with `proxy_header: "local"`.
@@ -1019,8 +1021,9 @@ but are no longer world-readable files (today `0644`, D24).
 
 - **Native Go fuzz targets** (`go test -fuzz`) in `internal/proxy/proxyproto`:
   - `FuzzParse`: arbitrary bytes in. Invariants: no panic; it never reports consuming more
-    bytes than it was given or more than the header length; on success, `Encode(Parse(x))`
-    re-parses to the same header (round trip); v1 results contain only valid `netip.Addr`s and
+    bytes than it was given or more than the header length; on success, encoding the
+    parsed command and addresses as v2 and parsing again gives the same command and addresses
+    (TLVs and the version are not carried over); v1 results contain only valid `netip.Addr`s and
     ports in range; a reported "need N more bytes" is consistent with the input.
   - `FuzzParseChunked`: the same input split at fuzzer-chosen boundaries and fed incrementally,
     which must give the same result as one shot (TCP segmentation).

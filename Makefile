@@ -3,7 +3,7 @@ VERSION   ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo de
 LDFLAGS   := -s -w -X main.version=$(VERSION)
 export CGO_ENABLED=0
 
-.PHONY: build build-all dist test vet integration s3-integration consul-integration proxy-integration schema clean packer-validate tf-validate
+.PHONY: race build build-all dist test vet integration s3-integration consul-integration proxy-integration schema clean packer-validate tf-validate
 
 build:
 	$(GO) build -trimpath -ldflags '$(LDFLAGS)' -o bin/nfsync ./cmd/nfsync
@@ -27,6 +27,10 @@ vet:
 
 test:
 	$(GO) test ./...
+
+# The race detector needs cgo; only the test binary uses it, the shipped binary stays static.
+race:
+	CGO_ENABLED=1 $(GO) test -race ./...
 
 # Integration tests need CAP_NET_ADMIN; run them in a throwaway container.
 integration:
