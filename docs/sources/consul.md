@@ -85,7 +85,9 @@ Environment=CONSUL_HTTP_TOKEN_FILE=/etc/nfsync/consul-token
 # Environment=CONSUL_CACERT=/etc/consul.d/ca.pem    (with a consul+https:// URL)
 ```
 
-Keep the token file `root` `0600`.
+Keep the token file `root` `0600`. It must be owned by root (or readable through its group): the
+agent runs as root but with only `CAP_NET_ADMIN`, so it can't read a `0600` file owned by another
+user, such as the user Vault Agent or consul-template runs as.
 
 ### ACL policies
 
@@ -130,6 +132,7 @@ only fetched when their sha256 isn't in the local cache.
 | `200`, new index | Fetch the signature, verify, apply. |
 | `404` | Not found (error in `/status`, enforcement unchanged). |
 | `403` | Token or policy problem. |
+| `5xx` (for example `No cluster leader`) | Retried once with `?stale`, so any server can answer while the cluster has no leader. Stale data is safe: the manifest is signed and carries its own expiry and version. Reads use default consistency whenever the leader answers. |
 
 ## Watch trigger
 

@@ -338,11 +338,11 @@ func (r *Reporter) metricFamilies() []family {
 
 	var pol []sample
 	for _, p := range s.Policies {
-		for _, st := range []string{"enforcing", "failed_closed", "failed_open"} {
+		for _, st := range []string{"enforcing", "failed_closed", "failed_closed_new", "failed_open"} {
 			pol = append(pol, v(b2f(p.State == st), "policy", p.Name, "state", st))
 		}
 	}
-	fams = append(fams, g("nfsync_policy_state", "Per-policy state, one-hot: enforcing, failed_closed, failed_open.", pol...))
+	fams = append(fams, g("nfsync_policy_state", "Per-policy state, one-hot: enforcing, failed_closed, failed_closed_new, failed_open.", pol...))
 
 	var lp []sample
 	for _, l := range s.Lists {

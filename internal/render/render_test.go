@@ -109,6 +109,7 @@ func goldenCases() []goldenCase {
 			Policies: []PolicyInput{
 				{Policy: pol("closed", config.PolicyAllowListed, ports("5432"), nil, []string{"unused"}, nil), State: FailedClosed},
 				{Policy: pol("open", config.PolicyDenyListed, ports("8080"), nil, nil, []string{"unused"}), State: FailedOpen},
+				{Policy: pol("closed-new", config.PolicyAllowListed, ports("8300"), nil, []string{"unused"}, nil), State: FailedClosedNew},
 				{Policy: pol("web", config.PolicyDenyListed, ports("443"), nil, nil, []string{"blocklist-abuse"})},
 			},
 		}},
@@ -248,6 +249,8 @@ func checkPrecedence(t *testing.T, rs *ir.Ruleset) {
 				seenAllow = true
 			case isList && r.Verdict == ir.Drop && seenAllow:
 				t.Errorf("%s: deny rule %d after an allow rule", c.Name, i)
+			case !isList && len(r.Match.CtStates) > 0 && r.Verdict == ir.Accept:
+				// failed closed (new only): established flows first
 			case !isList && i != len(c.Rules)-1:
 				t.Errorf("%s: unconditional rule %d is not last", c.Name, i)
 			}

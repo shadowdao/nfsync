@@ -48,7 +48,9 @@ most cause a download or delay one), object names and the source's listing.
 - **Replay of old manifests**: a new manifest must not be past its `expires` (default 7 days after
   build). After a loss of `state_dir` (a tmpfs on reboot, a re-provisioned host), anti-rollback starts
   over, and any validly signed manifest for the environment that has not expired can be applied once.
-  Keep `expires` short if that matters; a higher version published afterwards supersedes it.
+  The same holds for a new instance with an empty `state_dir`. Keep `expires` short if that matters;
+  a higher version published afterwards supersedes it. An image built with `nfsync seed-state` starts
+  with the version current at build time ([operations.md](operations.md#baking-last-known-good-into-an-image)).
 - **Last-known-good at boot** is re-verified (signature, environment, list hashes) before use, but its
   expiry is not enforced (D8): enforcing an old config beats falling back to the baseline.
   `max_staleness` and `on_failure` handle a config that is no longer refreshed: with no source contact
@@ -87,10 +89,14 @@ enough to freeze or replay.
 The key decides what agents enforce, within local limits: it cannot remove or override the safe list,
 grant fail-open (`allow_fail_open` is local), change `default_inbound`, the table name, revocation
 capabilities beyond the local ones, or anti-rollback. It *can* block or allow any other traffic,
-including an allow list of `0.0.0.0/0` (intended: allow everyone on that port) or a deny list of
-`0.0.0.0/0` (warned about at build time; the safe list still wins), kill connections within
-`max_kills`, and point list downloads at arbitrary `http(s)://` or `s3://` URLs (the agent issues a
-GET; the response is discarded unless its hash matches). Protect the key like any production
+including on ports that the local config alone would drop: a `deny_listed` policy accepts every
+source not on its deny list, and an allow list of `0.0.0.0/0` accepts everyone on that port. **The
+signing key is therefore a fleet-wide firewall key for every port outside the safe list.** The local
+config guarantees only what the safe list allows and that fail-open needs local consent; there is no
+local per-port ceiling yet (a candidate for a later release). The key can also deny `0.0.0.0/0`
+(warned about at build time; the safe list still wins), kill connections within `max_kills`, and
+point list downloads at arbitrary `http(s)://` or `s3://` URLs (the agent issues a GET; the response
+is discarded unless its hash matches). Protect the key like any production
 credential: generate it with `nfsync keygen` (written `0600`, never overwritten), keep it in the CI
 secret store, use one key per environment, and rotate by listing two keys in `signing.public_keys`.
 

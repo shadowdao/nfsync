@@ -401,6 +401,13 @@ func policy(pi PolicyInput, ls map[string]lists.List) (ir.Chain, []ir.Rule, []st
 	case FailedOpen:
 		chain.Rules = []ir.Rule{{Verdict: ir.Accept, Counter: true, Comment: comment("policy:" + p.Name + " failed open")}}
 		return chain, jumps, nil, nil
+	case FailedClosedNew:
+		chain.Rules = []ir.Rule{
+			{Match: ir.Match{CtStates: []string{"established", "related"}}, Verdict: ir.Accept, Counter: true,
+				Comment: comment("policy:" + p.Name + " failed closed (established kept)")},
+			{Verdict: ir.Drop, Counter: true, Comment: comment("policy:" + p.Name + " failed closed (new)")},
+		}
+		return chain, jumps, nil, nil
 	case Enforcing:
 	default:
 		return chain, nil, nil, fmt.Errorf("invalid policy state %d", pi.State)

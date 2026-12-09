@@ -328,6 +328,25 @@ func New(rawURL string, o Options) (*Source, error) {
 // Client returns the underlying client.
 func (s *Source) Client() *Client { return s.c }
 
+// getKV reads key with Consul's default consistency and, if that fails with
+// a server error (typically "No cluster leader"), once more with ?stale, so
+// any server can answer while the cluster has no leader (issue #1). A stale
+// value is safe here: the manifest is signature-checked and carries its own
+// expiry and anti-rollback version, and list hashes are pinned by it. The
+// stale retry happens only on failure, so a lagging follower is never read
+// while the leader answers.
+func (s *Source) getKV(ctx context.Context, key string, q url.Values, max int64) (*Response, error) {
+	r, err := s.c.Do(ctx, http.MethodGet, "/v1/kv/"+key, q, nil, max)
+	if err != nil || r.Status < 500 || ctx.Err() != nil {
+		return r, err
+	}
+	q.Set("stale", "")
+	if r2, err2 := s.c.Do(ctx, http.MethodGet, "/v1/kv/"+key, q, nil, max); err2 == nil {
+		return r2, nil
+	}
+	return r, nil
+}
+
 // Fetch implements source.Source. The ETag is the key's ModifyIndex; when
 // it equals lastETag the value is not returned (changed == false).
 func (s *Source) Fetch(ctx context.Context, p, lastETag string) ([]byte, string, bool, error) {
@@ -343,7 +362,7 @@ func (s *Source) FetchLimit(ctx context.Context, p, lastETag string, maxBytes in
 	}
 	ctx, cancel := context.WithTimeout(ctx, s.c.timeout)
 	defer cancel()
-	r, err := s.c.Do(ctx, http.MethodGet, "/v1/kv/"+key, url.Values{"raw": {""}}, nil, max)
+	r, err := s.getKV(ctx, key, url.Values{"raw": {""}}, max)
 	if err != nil {
 		if errors.Is(err, ErrTooLarge) {
 			return nil, "", false, fmt.Errorf("source: %s exceeds %d bytes", key, max)
@@ -402,7 +421,7 @@ func (s *Source) Watch(ctx context.Context, p, lastIndex string) (string, error)
 		defer cancel()
 	}
 	// Only the index matters; the body is the (small) manifest.
-	r, err := s.c.Do(ctx, http.MethodGet, "/v1/kv/"+key, q, nil, DefaultKVMaxValueSize*4)
+	r, err := s.getKV(ctx, key, q, DefaultKVMaxValueSize*4)
 	if err != nil {
 		return "", fmt.Errorf("watch: %w", err)
 	}

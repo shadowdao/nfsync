@@ -102,6 +102,7 @@ type AgentFlags struct {
 	RollbackWindow         *time.Duration // --rollback-window
 	RollbackCheckInterval  *time.Duration // --rollback-check-interval
 	RollbackCommandTimeout *time.Duration // --rollback-command-timeout
+	RollbackOnListChanges  *bool          // --rollback-on-list-changes
 	// RollbackCommand: JSON array or space-separated words (--rollback-command).
 	RollbackCommand               string
 	RevocationEnabled             *bool  // --revocation-enabled
@@ -172,6 +173,7 @@ type AgentFlags struct {
 //	                                 ('["/usr/bin/curl","-fsS","http://..."]'),
 //	                                 or whitespace-separated words
 //	NFSYNC_ROLLBACK_COMMAND_TIMEOUT  rollback.command_timeout (Go duration)
+//	NFSYNC_ROLLBACK_ON_LIST_CHANGES  rollback.on_list_changes (true/false)
 //	NFSYNC_REVOCATION_ENABLED        revocation.enabled (true/false)
 //	NFSYNC_REVOCATION_METHODS        revocation.methods, comma-separated
 //	                                 ("rules,conntrack,sockets")
@@ -332,6 +334,7 @@ func applyEnv(c *AgentConfig, env map[string]string, errs *Errors) []safeOrigin 
 	dur("NFSYNC_ROLLBACK_WINDOW", &c.Rollback.Window)
 	dur("NFSYNC_ROLLBACK_CHECK_INTERVAL", &c.Rollback.CheckInterval)
 	dur("NFSYNC_ROLLBACK_COMMAND_TIMEOUT", &c.Rollback.CommandTimeout)
+	boolean("NFSYNC_ROLLBACK_ON_LIST_CHANGES", &c.Rollback.OnListChanges)
 	if v, ok := get("NFSYNC_ROLLBACK_COMMAND"); ok {
 		argv, err := parseCommandSpec(v)
 		if err != nil {
@@ -439,6 +442,9 @@ func applyFlags(c *AgentConfig, f AgentFlags, errs *Errors) []safeOrigin {
 	}
 	if f.ForceVersion != nil {
 		c.ForceVersion = *f.ForceVersion
+	}
+	if f.RollbackOnListChanges != nil {
+		c.Rollback.OnListChanges = *f.RollbackOnListChanges
 	}
 	dur(f.RollbackWindow, &c.Rollback.Window, "--rollback-window")
 	dur(f.RollbackCheckInterval, &c.Rollback.CheckInterval, "--rollback-check-interval")

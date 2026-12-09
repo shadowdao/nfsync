@@ -3,7 +3,11 @@ Description=nfsync agent (sync nftables IP filtering from a signed source)
 Documentation=https://github.com/shadowdao/nfsync
 Wants=network-online.target
 After=network-online.target nfsync-baseline.service
-Requires=nfsync-baseline.service
+# Wants, not Requires: if the baseline unit was skipped (no config at boot)
+# or failed, the agent must still start; it applies last-known-good or the
+# baseline itself before anything else. Restart=always retries every 5s, so
+# a config written after boot is picked up without manual intervention.
+Wants=nfsync-baseline.service
 
 [Service]
 Type=simple

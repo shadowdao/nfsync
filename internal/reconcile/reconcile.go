@@ -148,6 +148,92 @@ func (a *Agent) ApplyBaseline(ctx context.Context) error {
 	return nil
 }
 
+// KeepKernelRuleset adopts the ruleset already in the kernel instead of the
+// baseline, for a daemon restart that finds last-known-good unusable (issue
+// #1): replacing enforced rules with the baseline would cut traffic the
+// running config allows. It does so only if the configured table exists and
+// carries exactly the safe list of the current local config (which may have
+// changed since the table was written); otherwise it returns false and the
+// caller applies the baseline. The kept ruleset is guarded against drift
+// like any other; the agent reports itself unconfigured (no verified
+// manifest) until a valid manifest arrives.
+func (a *Agent) KeepKernelRuleset(ctx context.Context, cause error) (bool, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	cur, err := a.d.Applier.Current(ctx)
+	if err != nil {
+		return false, fmt.Errorf("read current ruleset: %w", err)
+	}
+	if cur == nil {
+		return false, nil
+	}
+	base, err := render.Baseline(a.d.Config.TableName, a.d.Config.SafeList)
+	if err != nil {
+		return false, fmt.Errorf("render baseline: %w", err)
+	}
+	if fingerprint(cur) == fingerprint(base) {
+		return false, nil // already the baseline (e.g. from nfsync-baseline.service)
+	}
+	if !sameSafeList(base, cur) {
+		a.d.Log.Warn("kernel ruleset does not match the local safe list; not keeping it")
+		return false, nil
+	}
+	a.applied = cur
+	a.current = nil
+	a.view = nil
+	a.d.Reporter.Update(func(s *report.Status) {
+		s.Configured = false
+		s.Enforcement = report.EnforcementClosed
+	})
+	a.d.Reporter.SetError(fmt.Errorf("%w; keeping the ruleset already in the kernel until a valid manifest arrives", cause))
+	return true, nil
+}
+
+// SeedState fetches and fully verifies the current manifest and its lists
+// (signature, hashes, environment, expiry, validation) and saves them as
+// the last-known-good bundle, without touching the kernel or HAProxy
+// (`nfsync seed-state`, issue #1). Baking the result into a machine image
+// lets a new instance boot into the published policy, and gives its
+// anti-rollback state a starting version, even if the source is down when
+// it starts. It refuses to overwrite a stored bundle with a lower version.
+func (a *Agent) SeedState(ctx context.Context) (uint64, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.d.Source == nil {
+		return 0, errors.New("no source configured")
+	}
+	name := a.manifestName()
+	data, _, _, err := source.FetchMax(ctx, a.d.Source, name, "", config.MaxManifestSize)
+	if err != nil {
+		return 0, fmt.Errorf("fetch %s: %w", name, err)
+	}
+	sig, _, _, err := source.FetchMax(ctx, a.d.Source, name+SignatureSuffix, "", sign.MaxSignatureFileSize)
+	if err != nil {
+		return 0, fmt.Errorf("fetch %s%s: %w", name, SignatureSuffix, err)
+	}
+	des, err := a.verifyNew(ctx, data, sig)
+	if err != nil {
+		return 0, err
+	}
+	// The rendered ruleset must be valid too (the kernel is not touched).
+	in, _, _ := a.renderInput(des)
+	if _, err := render.Render(in); err != nil {
+		return 0, fmt.Errorf("render: %w", err)
+	}
+	if err := a.d.Store.Save(state.Bundle{
+		Manifest:    des.manifestRaw,
+		Signature:   des.sigRaw,
+		Lists:       des.listsBySHA,
+		Version:     des.manifest.Version,
+		Environment: des.manifest.Environment,
+		Generation:  1,
+		AppliedAt:   a.d.Now(),
+	}); err != nil {
+		return 0, fmt.Errorf("save: %w", err)
+	}
+	return des.manifest.Version, nil
+}
+
 // LoadLastKnownGood applies the persisted bundle, if any (decision D8).
 // The signature, list hashes and environment are re-verified; expiry is not
 // enforced (staleness is handled by max_staleness). The version is accepted
@@ -255,6 +341,17 @@ func (a *Agent) reconcileLocked(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("fetch %s%s: %w", name, SignatureSuffix, err)
 	}
+	if _, verr := a.d.Verifier.Verify(data, sig); verr != nil {
+		// The manifest and signature are two reads: a publish between them
+		// (a torn read) pairs one version's manifest with another's
+		// signature. Read both once more before reporting a bad signature;
+		// verifyNew below checks whatever this ends with.
+		if d2, e2, _, err := source.FetchMax(ctx, a.d.Source, name, "", config.MaxManifestSize); err == nil {
+			if s2, _, _, err := source.FetchMax(ctx, a.d.Source, name+SignatureSuffix, "", sign.MaxSignatureFileSize); err == nil {
+				data, etag, sig = d2, e2, s2
+			}
+		}
+	}
 	if a.current != nil && bytes.Equal(data, a.current.manifestRaw) && bytes.Equal(sig, a.current.sigRaw) {
 		m := a.current.manifest
 		a.setETag(etag, m.Version, m.Expires)
@@ -289,8 +386,8 @@ func (a *Agent) reconcileLocked(ctx context.Context) error {
 		}
 		return err
 	}
-	if w := a.rollbackWindow(); w > 0 && a.structuralChange(prev.applied) {
-		a.d.Log.Info("structural change applied; running self-check", "version", des.manifest.Version, "window", w)
+	if w := a.rollbackWindow(); w > 0 && a.needsSelfCheck(prev.applied) {
+		a.d.Log.Info("change applied; running self-check", "version", des.manifest.Version, "window", w)
 		if err := a.selfCheck(ctx, des.manifest.Version, w); err != nil {
 			return a.rollbackLocked(ctx, prev, des, sha, etag, err)
 		}
@@ -656,6 +753,8 @@ func (a *Agent) renderInput(des *desired) (render.Input, []report.PolicyStatus, 
 				st, label = render.FailedOpen, "failed_open"
 				enforcement = report.EnforcementOpen
 				a.d.Log.Warn("POLICY FAILED OPEN: max_staleness exceeded", "policy", p.Name)
+			} else if p.OnFailure == config.FailClosedNew {
+				st, label = render.FailedClosedNew, "failed_closed_new"
 			} else {
 				st, label = render.FailedClosed, "failed_closed"
 			}

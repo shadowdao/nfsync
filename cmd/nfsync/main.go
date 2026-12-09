@@ -43,6 +43,7 @@ const usage = `nfsync - sync nftables IP filtering from a signed source
 Agent:
   nfsync run [--once] [--config /etc/nfsync/agent.json]   daemon (or one reconcile)
   nfsync apply-baseline [--config ...]                    last-known-good, else baseline + safe list
+  nfsync seed-state [--config ...]                        fetch + verify into state_dir only (image builds)
   nfsync status [--listen 127.0.0.1:9180]                 query the local agent
   nfsync healthcheck [--live] [--listen 127.0.0.1:9180]   exit 0 iff /healthz is 200 (--live: agent answers)
   nfsync delete-table [--table-name nfsync] [--force]     remove the agent's table (uninstall; stop the agent first)
@@ -74,6 +75,8 @@ func main() {
 		err = cmdRun(args)
 	case "apply-baseline":
 		err = cmdApplyBaseline(args)
+	case "seed-state":
+		err = cmdSeedState(args)
 	case "status":
 		err = cmdStatus(args)
 	case "healthcheck":
@@ -139,7 +142,8 @@ func agentFlags(fs *flag.FlagSet) (cfgPath *string, get func() config.AgentFlags
 	fs.StringVar(&f.ProxyHAProxyBin, "proxy-haproxy-bin", "", "proxy mode: haproxy executable for config checks (default haproxy)")
 	fs.StringVar(&f.ProxyConfigDir, "proxy-config-dir", "", "proxy mode: directory for rendered HAProxy configs (default /etc/haproxy/nfsync)")
 	fs.StringVar(&f.ProxyReloadCommand, "proxy-reload-command", "", "proxy mode: HAProxy reload command (JSON array or words; default systemctl reload-or-restart haproxy)")
-	var pathStyle, failOpen, force, revoke optBool
+	var pathStyle, failOpen, force, revoke, rbLists optBool
+	fs.Var(&rbLists, "rollback-on-list-changes", "also self-check (and roll back) list-only changes (true|false)")
 	fs.Var(&revoke, "revocation-enabled", "kill established flows of newly blocked addresses (true|false)")
 	fs.Var(&pathStyle, "source-path-style", "s3 path-style addressing (true|false)")
 	fs.Var(&failOpen, "allow-fail-open", "honor on_failure: open from the manifest (true|false)")
@@ -167,6 +171,7 @@ func agentFlags(fs *flag.FlagSet) (cfgPath *string, get func() config.AgentFlags
 		out.JitterPercent, out.AllowlistShrinkPercent = jitter.p, shrink.p
 		out.RevocationEnabled, out.RevocationMaxConntrackPercent = revoke.p, ctPercent.p
 		out.ProxyCheckTimeout = proxyTimeout.p
+		out.RollbackOnListChanges = rbLists.p
 		out.PublicKeys, out.SafeList = keys, safe
 		return out
 	}
@@ -353,6 +358,30 @@ func cmdApplyBaseline(args []string) error {
 	return nil
 }
 
+// cmdSeedState fills state_dir with the verified current manifest and lists
+// without touching nftables or HAProxy, for baking last-known-good into a
+// machine image (issue #1).
+func cmdSeedState(args []string) error {
+	fs := flag.NewFlagSet("seed-state", flag.ExitOnError)
+	cfgPath, get := agentFlags(fs)
+	fs.Parse(args)
+	cfg, err := loadConfig(*cfgPath, get())
+	if err != nil {
+		return err
+	}
+	log := newLogger()
+	a, _, err := buildAgent(cfg, log, true)
+	if err != nil {
+		return err
+	}
+	v, err := a.SeedState(context.Background())
+	if err != nil {
+		return err
+	}
+	log.Info("last-known-good seeded; the kernel was not changed", "version", v, "state_dir", cfg.StateDir)
+	return nil
+}
+
 func cmdRun(args []string) error {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
 	cfgPath, get := agentFlags(fs)
@@ -394,11 +423,22 @@ func cmdRun(args []string) error {
 
 	// Startup (spec section 7): baseline first, then last-known-good, then fetch.
 	if err := a.LoadLastKnownGood(ctx); err != nil {
+		kept := false
 		if !errors.Is(err, state.ErrNotFound) {
 			log.Error("last-known-good unusable", "err", err)
+			// A restart must not replace enforced rules with the baseline
+			// (issue #1); at boot the table is empty and this keeps nothing.
+			var kerr error
+			if kept, kerr = a.KeepKernelRuleset(ctx, err); kerr != nil {
+				log.Error("cannot read the kernel ruleset; applying baseline", "err", kerr)
+			} else if kept {
+				log.Warn("keeping the ruleset already in the kernel until a valid manifest arrives")
+			}
 		}
-		if err := a.ApplyBaseline(ctx); err != nil {
-			return err
+		if !kept {
+			if err := a.ApplyBaseline(ctx); err != nil {
+				return err
+			}
 		}
 	}
 	if *once {

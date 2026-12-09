@@ -255,7 +255,7 @@ func ValidateManifest(m *Manifest, opts ValidateOptions) (warnings []string, err
 		}
 
 		switch p.OnFailure {
-		case "", FailClosed:
+		case "", FailClosed, FailClosedNew:
 		case FailOpen:
 			if opts.AllowFailOpen {
 				warnings = append(warnings, pp+".on_failure: fail-open requested; honored only by agents with allow_fail_open: true")
@@ -263,7 +263,7 @@ func ValidateManifest(m *Manifest, opts ValidateOptions) (warnings []string, err
 				errs.add(pp+".on_failure", `"open" requested but the agent does not permit fail-open (local allow_fail_open is false)`, ErrLocalOnly)
 			}
 		default:
-			errs.addf(pp+".on_failure", nil, "invalid value %q: must be %q or %q", p.OnFailure, FailClosed, FailOpen)
+			errs.addf(pp+".on_failure", nil, "invalid value %q: must be %q, %q or %q", p.OnFailure, FailClosed, FailClosedNew, FailOpen)
 		}
 
 		if p.MaxStaleness != nil && p.MaxStaleness.Duration <= 0 {

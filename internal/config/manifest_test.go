@@ -330,6 +330,10 @@ func TestValidateManifest(t *testing.T) {
 			sentinel: ErrLocalOnly,
 		},
 		{
+			name: "closed_new needs no local permission",
+			in:   manifestJSON(`{"name":"w","ports":{"tcp":[1]},"mode":"deny_listed","deny":["a"],"on_failure":"closed_new","max_staleness":"1h"}`, listA),
+		},
+		{
 			name:      "fail-open permitted is a warning",
 			in:        manifestJSON(`{"name":"w","ports":{"tcp":[1]},"mode":"deny_listed","deny":["a"],"on_failure":"open"}`, listA),
 			opts:      ValidateOptions{AllowFailOpen: true},

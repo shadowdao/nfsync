@@ -323,6 +323,32 @@ func TestWatchWait(t *testing.T) {
 	}
 }
 
+// Without a cluster leader, reads fall back to ?stale (issue #1); with a
+// leader they never use it.
+func TestNoLeaderStaleFallback(t *testing.T) {
+	srv := consultest.New()
+	defer srv.Close()
+	srv.Set("nfsync/prod/config.json", []byte(`{"v":1}`))
+	s := newSource(t, srv, "nfsync/prod/", consulsrc.Options{})
+	ctx := context.Background()
+	if _, _, _, err := s.Fetch(ctx, "config.json", ""); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range srv.Requests() {
+		if strings.Contains(r, "stale") {
+			t.Fatalf("stale read with a leader: %s", r)
+		}
+	}
+	srv.NoLeader(true)
+	data, etag, changed, err := s.Fetch(ctx, "config.json", "")
+	if err != nil || !changed || string(data) != `{"v":1}` || etag == "" {
+		t.Fatalf("Fetch without leader = %q %q %v %v", data, etag, changed, err)
+	}
+	if _, err := s.Watch(ctx, "config.json", ""); err != nil {
+		t.Fatalf("Watch without leader: %v", err)
+	}
+}
+
 // The Consul client never follows redirects: net/http would forward the
 // X-Consul-Token header to whatever host a redirect names.
 func TestNoRedirectTokenLeak(t *testing.T) {

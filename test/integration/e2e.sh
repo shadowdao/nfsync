@@ -125,4 +125,32 @@ grep -q '^nfsync_build_info{version=' "$w/metrics" || fail "metrics: no build_in
 kill $pid
 wait $pid 2>/dev/null || true
 nft list table inet nfsync >/dev/null || fail "table removed on shutdown"
+
+# 7. Restart with an unusable last-known-good keeps the enforced ruleset
+#    instead of replacing it with the baseline (issue #1).
+for f in "$w"/state/*.sig; do printf 'garbage' >"$f"; done
+"$bin" run --once --config "$w/agent.json" 2>"$w/err" && fail "run --once succeeded without source or LKG"
+grep -q 'keeping the ruleset already in the kernel' "$w/err" || fail "kernel ruleset not kept: $(cat "$w/err")"
+nftq '198.51.100.0/24' list set inet nfsync list_block_v4 || fail "enforced ruleset replaced after a corrupt LKG"
+nftq '8443' list table inet nfsync || fail "enforced policy lost after a corrupt LKG"
+#    ...but not when the local safe list changed since the table was written.
+sed 's|"10.0.0.0/8"|"10.1.0.0/16"|' "$w/agent.json" >"$w/agent2.json"
+"$bin" run --once --config "$w/agent2.json" 2>"$w/err" && fail "run --once succeeded without source or LKG"
+nftq 'pol_' list table inet nfsync && fail "ruleset with a different safe list kept"
+nftq '10.1.0.0/16' list table inet nfsync || fail "baseline with the new safe list not applied"
+
+# 8. seed-state fills a state dir without touching the kernel; a "new
+#    instance" with that state dir boots into the published policy with the
+#    source down (issue #1).
+mkdir -p "$src/lists" "$w/seed"
+publish 6 "203.0.113.0/24"
+sed "s|\"state_dir\": \"$w/state\"|\"state_dir\": \"$w/seed\"|" "$w/agent.json" >"$w/seed.json"
+grep -q "$w/seed" "$w/seed.json" || fail "seed config not written"
+before=$(nft list ruleset)
+"$bin" seed-state --config "$w/seed.json"
+[ "$(nft list ruleset)" = "$before" ] || fail "seed-state changed the kernel"
+rm -rf "$src"
+nft delete table inet nfsync
+"$bin" apply-baseline --config "$w/seed.json"
+nftq '203.0.113.0/24' list set inet nfsync list_block_v4 || fail "seeded LKG not restored at boot"
 echo "E2E PASS"

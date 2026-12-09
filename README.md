@@ -73,12 +73,12 @@ host only when it filters and proxies. See [docs/proxy-mode.md](docs/proxy-mode.
 
 | Situation | What happens |
 |---|---|
-| First boot, nothing applied yet | Baseline: drop all inbound except the safe list. `/healthz` returns 503. |
+| First boot, nothing applied yet | Baseline: drop all inbound except the safe list. `/healthz` returns 503 until a valid manifest arrives, so instances launched during a source outage stay out of service; see [operations.md](docs/operations.md#new-instances-and-source-outages). |
 | Config source unreachable | Keep enforcing last-known-good. Healthy, but `/status` reports `stale_seconds`. |
 | New config is invalid, badly signed or tampered | Rejected; running rules unchanged; error in `/status`. |
-| Agent crashes or restarts | Kernel rules stay in place. |
+| Agent crashes or restarts | Kernel rules stay in place. A restart that finds last-known-good unusable keeps the rules in the kernel (if they carry the current safe list) rather than falling back to the baseline. |
 | Host reboots | `nfsync-baseline.service` restores last-known-good early in boot (re-verified), otherwise the baseline. |
-| A policy's `max_staleness` is exceeded | That policy fails closed (or open, only if the local config allows it). |
+| A policy's `max_staleness` is exceeded | That policy fails closed, dropping established connections too; `closed_new` drops only new ones; `open` only if the local config allows it. |
 
 ## Install
 
@@ -183,6 +183,8 @@ nfsync status                                               # what the running a
   - [S3, Cloudflare R2, MinIO (`s3`)](docs/sources/s3.md)
   - [Consul KV (`consul`)](docs/sources/consul.md), with the `watch` trigger for near-instant updates
 - [Agent configuration reference](docs/agent-config.md): every setting, its env var and default.
+- [Running in production](docs/operations.md): boot and config delivery, new instances during
+  source outages, long-lived connections, safe lists for clustered services, conntrack, drift.
 - [Writing and publishing a config](docs/publishing.md): manifest, lists, signing, publish order.
 - [Proxy mode](docs/proxy-mode.md): nfsync + HAProxy in front of services that can't run the agent
   (topology, PROXY protocol, the `proxy` stanza, failure behaviour, UDP).
@@ -198,6 +200,7 @@ nfsync status                                               # what the running a
 |---|---|
 | `nfsync run [--once]` | The agent: reconcile on a timer (or once), serve `/healthz` and `/status`, repair drift. |
 | `nfsync apply-baseline` | Early-boot oneshot: last-known-good if valid, otherwise drop-all plus the safe list. |
+| `nfsync seed-state` | Fetch and verify the current manifest into `state_dir` without touching the firewall, to bake last-known-good into a machine image. |
 | `nfsync status` | Print the local agent's `/status` (from `$NFSYNC_LISTEN`, default `127.0.0.1:9180`). |
 | `nfsync healthcheck [--live]` | Container probes: exit 0 iff `/healthz` is 200 (`--live`: the agent answers at all). |
 | `nfsync delete-table` | Uninstall: delete the agent's table (`--table-name`, default `nfsync`) and nothing else. Stop the agent first. Refuses a table without nfsync's marker chain unless `--force` is given. |
@@ -236,6 +239,11 @@ See [publishing.md](docs/publishing.md#building-a-release) for the project forma
   ([docs/aws-nlb-proxy.md](docs/aws-nlb-proxy.md)).
 - **Agent config changes** (`agent.json`) take effect on restart and don't go through the rollback
   self-check; roll them out to a canary group first. Manifest changes do get the self-check.
+- **The signing key controls every port outside the safe list.** A signed manifest can open a port
+  the local config would drop (a `deny_listed` policy accepts everyone not denied); there is no local
+  per-port ceiling yet. See [docs/security-model.md](docs/security-model.md#signing-key-holder).
+- **Drift repair is periodic.** Something that flushes the whole ruleset (a restart of
+  `nftables.service`) leaves the host unfiltered until the next drift check (`30s` by default).
 - **Field experience.** Tests ran on fresh cloud instances, CI runners and a kind cluster, not yet on
   long-running production fleets. Reports are welcome.
 

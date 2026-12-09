@@ -266,6 +266,12 @@ type RollbackConfig struct {
 	// CommandTimeout bounds each run of Command (and of the /healthz
 	// request). Default 10s.
 	CommandTimeout *Duration `json:"command_timeout,omitempty"`
+	// OnListChanges also runs the self-check (and rolls back on failure)
+	// after a change that only touches list contents, such as a new allow
+	// list that would drop the load balancer's health checks. Default
+	// false: list-only changes are applied without a self-check, guarded
+	// only by allowlist_shrink_percent.
+	OnListChanges bool `json:"on_list_changes,omitempty"`
 }
 
 // SourceConfig says where to fetch the remote manifest from.
@@ -397,7 +403,11 @@ const (
 // on_failure values.
 const (
 	FailClosed = "closed"
-	FailOpen   = "open"
+	// FailClosedNew drops new connections to the policy's ports but lets
+	// established ones continue (issue #1): for services whose long-lived
+	// connections must survive a config-source outage.
+	FailClosedNew = "closed_new"
+	FailOpen      = "open"
 )
 
 // Policy is one per-port filtering policy (spec section 5).
@@ -407,7 +417,7 @@ type Policy struct {
 	Mode         string      `json:"mode"`
 	Allow        []string    `json:"allow,omitempty"`
 	Deny         []string    `json:"deny,omitempty"`
-	OnFailure    string      `json:"on_failure,omitempty"` // default "closed"
+	OnFailure    string      `json:"on_failure,omitempty"` // "closed" (default), "closed_new" or "open"
 	MaxStaleness *Duration   `json:"max_staleness,omitempty"`
 	Revocation   *Revocation `json:"revocation,omitempty"`
 }

@@ -45,6 +45,7 @@ table inet nfsync {
 		ip6 saddr @safe_ssh_mgmt_v6 tcp dport 22 counter accept comment "safe:ssh-mgmt"
 		ct direction original tcp dport 5432 jump pol_closed comment "policy:closed"
 		ct direction original tcp dport 8080 jump pol_open comment "policy:open"
+		ct direction original tcp dport 8300 jump pol_closed_new comment "policy:closed-new"
 		ct direction original tcp dport 443 jump pol_web comment "policy:web"
 		ct state established,related accept
 		fib daddr type local counter drop comment "default_inbound:drop"
@@ -56,6 +57,11 @@ table inet nfsync {
 
 	chain pol_open {
 		counter accept comment "policy:open failed open"
+	}
+
+	chain pol_closed_new {
+		ct state established,related counter accept comment "policy:closed-new failed closed (established kept)"
+		counter drop comment "policy:closed-new failed closed (new)"
 	}
 
 	chain pol_web {

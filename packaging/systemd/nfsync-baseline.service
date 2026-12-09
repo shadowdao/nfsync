@@ -5,6 +5,9 @@ DefaultDependencies=no
 Wants=network-pre.target
 Before=network-pre.target nfsync.service
 After=local-fs.target systemd-modules-load.service
+# With no config yet (written later by user-data or cloud-init), skip instead
+# of failing: nfsync.service applies the baseline itself when it starts.
+ConditionPathExists=/etc/nfsync/agent.json
 # Add Before=<protected-service>.service in a drop-in for services that must
 # never start unprotected.
 

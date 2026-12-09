@@ -76,13 +76,14 @@ the baseline ruleset or the configuration errors. The JSON Schema is `nfsync sch
 | `state_dir` | `NFSYNC_STATE_DIR` / `--state-dir` | `/var/lib/nfsync` | Last-known-good bundle and list cache (created `0700`). It, its parents and any symlinks on the way must be owned by root (or the agent's user) and not writable by group or others (parents may be sticky, like `/tmp`); otherwise the agent refuses to start (D23). |
 | `table_name` | `NFSYNC_TABLE_NAME` / `--table-name` | `nfsync` | The one nftables table (`inet` family) the agent owns. |
 | `listen` | `NFSYNC_LISTEN` / `--listen` | `127.0.0.1:9180` | Address for `/healthz`, `/status` and `/metrics`. These endpoints have no authentication: `/status` shows the enforced policies, list sizes and source errors. Bind to a non-loopback address only when the port is reachable from trusted networks alone (e.g. a load balancer's health checks; restrict it with the safe list and security groups). The agent logs a warning when it is not loopback. |
-| `drift_check_interval` | `NFSYNC_DRIFT_CHECK_INTERVAL` | `30s` | How often to check the kernel table is still intact, and re-apply if not. |
+| `drift_check_interval` | `NFSYNC_DRIFT_CHECK_INTERVAL` | `30s` | How often to check the kernel table is still intact, and re-apply if not. Anything that runs `nft flush ruleset` (a restart of `nftables.service`) leaves the host unfiltered until then; see [operations.md](operations.md#drift-repair-and-nftablesservice). |
 | `allowlist_shrink_percent` | `NFSYNC_ALLOWLIST_SHRINK_PERCENT` | `50` | Reject a config whose allow list shrinks by more than this percent vs. the last applied one **and** by at least 10 entries (small lists routinely change by large percentages). `0` disables. Emptying an allow list is always rejected. |
 | `force_version` | `NFSYNC_FORCE_VERSION` | `false` | Allow applying a lower `version` than the last applied one (emergency rollback), or the same `version` with different content. |
 | `rollback.window` | `NFSYNC_ROLLBACK_WINDOW` | `30s` | How long to self-check after a structural change before keeping it; `0s` disables the rollback timer. See [Rollback timer](#rollback-timer). |
 | `rollback.check_interval` | `NFSYNC_ROLLBACK_CHECK_INTERVAL` | `5s` | Time between self-checks within the window. |
 | `rollback.command` | `NFSYNC_ROLLBACK_COMMAND` (JSON array, or space-separated words) | none | Extra check: argv list run without a shell; exit status `0` means healthy. |
 | `rollback.command_timeout` | `NFSYNC_ROLLBACK_COMMAND_TIMEOUT` | `10s` | Limit for each run of `rollback.command` (and of the `/healthz` self-request). |
+| `rollback.on_list_changes` | `NFSYNC_ROLLBACK_ON_LIST_CHANGES` | `false` | Also self-check (and roll back) changes that only touch list contents. See [Rollback timer](#rollback-timer). |
 | `revocation.enabled` | `NFSYNC_REVOCATION_ENABLED` | `true` | Kill established flows of newly blocked sources (conntrack entries, sockets). `false` leaves only the rules. See [Revocation](#revocation). |
 | `revocation.methods` | `NFSYNC_REVOCATION_METHODS` (comma-separated) | `["rules","conntrack","sockets"]` | Local allow-list of revocation methods. A manifest can narrow it per policy, never widen it. |
 | `revocation.max_conntrack_percent` | `NFSYNC_REVOCATION_MAX_CONNTRACK_PERCENT` | `20` | Skip the kill for a policy whose flows to kill exceed this share of the conntrack table (never limits fewer than 100 flows); `0` disables this limit. |
@@ -109,11 +110,14 @@ exceptions are `--trigger` (`trigger.type`), `--interval` (`trigger.interval`) a
 
 A **structural** change is anything other than set contents: policies added or removed, ports, modes,
 the safe list, `default_inbound`. List updates (IPs added to or removed from a list) are not
-structural and apply immediately. The first config applied over the boot-time baseline is structural.
+structural and apply immediately, unless `rollback.on_list_changes` is `true`: then they get the same
+self-check, so that, for example, a new allow list that drops the load balancer's health checks is
+rolled back. The first config applied over the boot-time baseline is structural.
 The timer applies to newly fetched manifests only; loading last-known-good at start and a policy
 falling back to `on_failure` after `max_staleness` are not checked.
 
-After a structural change the agent checks itself every `check_interval` until `window` has passed
+After a structural change (or any change, with `on_list_changes`) the agent checks itself every
+`check_interval` until `window` has passed
 (the last check runs at the end of the window):
 
 1. the kernel table still matches what was just applied (nothing flushed or replaced it);
@@ -123,6 +127,10 @@ After a structural change the agent checks itself every `check_interval` until `
    unless it contains a `/`), with `NFSYNC_CONFIG_VERSION` set to the version being checked. Use it to
    check what the new rules could break, e.g. that your application's health endpoint is still
    reachable through them.
+
+Checks 1–3 look at the host itself and always pass for a change that locks out remote clients:
+`/healthz` is requested over loopback. Only `rollback.command` can notice that, so make it check the
+service's readiness the way its clients reach it ([operations.md](operations.md#rollback-self-check)).
 
 Reachability of the config source is deliberately **not** checked: a source outage must never revert
 a good config.
@@ -183,7 +191,9 @@ Candidates are:
   killed for that policy. The block itself is in force regardless; `/status` flags the policy
   (`skipped: "max_kills"` or `"max_conntrack_percent"`).
 - A policy with `revocation.drop_established: false` in the manifest uses only the rules (for long
-  uploads or streams that should drain; note their packets are still dropped by the rules).
+  uploads or streams that should drain; note their packets are still dropped by the rules). To keep
+  established connections when a policy fails closed after `max_staleness`, use
+  `on_failure: "closed_new"` instead.
 - Methods are the intersection of the local `revocation.methods` and the policy's
   `revocation.methods`: the remote config can tighten, never loosen.
 
@@ -236,7 +246,8 @@ to answer pings.
 | Path | Owner / mode | Contents |
 |---|---|---|
 | `/etc/nfsync/agent.json` | `root` `0600` | This config. May contain credentials in `source.url`. |
-| `/var/lib/nfsync/` | `root` `0700` | `state.json`, last applied manifest and signature, `lists/<sha256>` cache. |
+| `/var/lib/nfsync/` | `root` `0700` | `state.json`, last applied manifest and signature, `lists/<sha256>` cache. Can be pre-filled for an image with `nfsync seed-state` ([operations.md](operations.md#baking-last-known-good-into-an-image)). |
+| Consul token file | `root` `0600` | The agent has only `CAP_NET_ADMIN` (no `CAP_DAC_OVERRIDE`), so it can't read a `0600` file owned by another user. |
 
 The agent needs `CAP_NET_ADMIN`; the shipped systemd units grant only that capability.
 

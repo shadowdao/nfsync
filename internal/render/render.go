@@ -21,6 +21,10 @@ const (
 	// FailedOpen: on_failure "open" honored because the local config has
 	// allow_fail_open: all traffic to the policy's ports is accepted.
 	FailedOpen
+	// FailedClosedNew: max_staleness exceeded with on_failure "closed_new":
+	// new connections to the policy's ports are dropped, packets of
+	// established (and related) ones are accepted.
+	FailedClosedNew
 )
 
 // PolicyInput is one policy plus its rendering state.

@@ -36,7 +36,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os/exec"
+	"slices"
 	"strings"
 	"time"
 
@@ -91,6 +93,18 @@ func (a *Agent) commandTimeout() time.Duration {
 		return d.Duration
 	}
 	return config.DefaultRollbackCommandTimeout
+}
+
+// needsSelfCheck reports whether the change from prev to a.applied gets the
+// rollback self-check: structural changes always, list-only changes with
+// rollback.on_list_changes (issue #1).
+func (a *Agent) needsSelfCheck(prev *ir.Ruleset) bool {
+	if a.d.Config.Rollback.OnListChanges && a.applied != prev {
+		if m, ok := a.d.Applier.(interface{ LastApplyMode() string }); !ok || m.LastApplyMode() != "noop" {
+			return true
+		}
+	}
+	return a.structuralChange(prev)
 }
 
 // structuralChange reports whether the last enforceLocked made a structural
@@ -232,6 +246,35 @@ func checkSafeList(want, cur *ir.Ruleset) error {
 		}
 	}
 	return nil
+}
+
+// safeListKey describes the safe-list rules of rs and the elements of the
+// sets they match on, for an exact comparison (sameSafeList).
+func safeListKey(rs *ir.Ruleset) string {
+	sets := map[string][]netip.Prefix{}
+	for _, s := range rs.Sets {
+		sets[s.Name] = s.Elements
+	}
+	var lines []string
+	for _, c := range rs.Chains {
+		for _, r := range c.Rules {
+			if !strings.HasPrefix(r.Comment, "safe:") {
+				continue
+			}
+			elems := slices.Clone(sets[r.Match.SrcSet])
+			slices.SortFunc(elems, func(x, y netip.Prefix) int { return strings.Compare(x.String(), y.String()) })
+			lines = append(lines, fmt.Sprintf("%s|%s|%v|%s|%v|%s|%v", c.Name, r.Comment, r.Verdict,
+				r.Match.L4Proto, r.Match.DPorts, r.Match.SrcSet, elems))
+		}
+	}
+	slices.Sort(lines)
+	return strings.Join(lines, "\n")
+}
+
+// sameSafeList reports whether cur has exactly the safe-list rules and
+// sources of want: none missing, changed or extra.
+func sameSafeList(want, cur *ir.Ruleset) bool {
+	return safeListKey(want) == safeListKey(cur)
 }
 
 // runCommand runs the operator's check without a shell.

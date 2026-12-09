@@ -19,7 +19,7 @@ const (
 // PolicyStatus is the per-policy state exposed in /status.
 type PolicyStatus struct {
 	Name  string `json:"name"`
-	State string `json:"state"` // enforcing | failed_closed | failed_open
+	State string `json:"state"` // enforcing | failed_closed | failed_closed_new | failed_open
 }
 
 // Status is the /status document.

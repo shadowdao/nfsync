@@ -387,7 +387,7 @@ Put an `expires=<time>` token in an entry's trailing comment to make it temporar
 | `ports` | `{"tcp": [...], "udp": [...]}`, each a port or `"from-to"` range. No two policies may claim the same protocol and port. |
 | `mode` | `deny_listed`: allow everyone except the `deny` lists. `allow_listed`: block everyone except the `allow` lists (at least one allow list required). |
 | `deny`, `allow` | List names from `lists`. Both may be set: deny is checked first and always wins. |
-| `on_failure` | `closed` (default) or `open`, applied when `max_staleness` is exceeded. `open` is only accepted by agents with `allow_fail_open: true`; others reject the whole manifest. |
+| `on_failure` | `closed` (default), `closed_new` or `open`, applied when `max_staleness` is exceeded. `closed` drops all traffic to the policy's ports, **including established connections**; `closed_new` drops new connections and lets established ones continue (for long-lived connections, [operations.md](operations.md#staleness-and-long-lived-connections)); `open` accepts everything and is only accepted by agents with `allow_fail_open: true` (others reject the whole manifest). |
 | `max_staleness` | Optional. If the agent hasn't reached the source for this long, the policy switches to `on_failure`. Reaching it counts only while the manifest it serves has not passed its `expires`. For a `deny_listed` policy, **closed means its ports are dropped entirely**. |
 | `revocation` | Optional. How established connections of newly blocked sources are cut; see below. |
 

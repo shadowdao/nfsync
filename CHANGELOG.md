@@ -6,6 +6,53 @@ All notable changes to nfsync are recorded here. The format follows
 manifest format, agent settings or command-line interface; such changes are listed under
 **Changed** with migration notes.
 
+## [Unreleased]
+
+Planned as 0.2.0. Fixes and options from the pre-pilot code review in
+[issue #1](https://github.com/shadowdao/nfsync/issues/1) (Consul servers and Envoy gateways in AWS
+auto-scaling groups). New guide: [docs/operations.md](docs/operations.md).
+
+### Fixed
+
+- systemd: a config written after the boot firewall unit ran (by user data or cloud-init) left the
+  host unfiltered and the agent never started: `nfsync-baseline.service` failed, and
+  `nfsync.service` was skipped because it `Requires=` it. The baseline unit now has
+  `ConditionPathExists=/etc/nfsync/agent.json`, and `nfsync.service` only `Wants=` it; the agent
+  applies last-known-good or the baseline itself and retries every 5s until the config exists.
+  ([#1](https://github.com/shadowdao/nfsync/issues/1), item 1)
+- A restart of `nfsync run` that found last-known-good unusable replaced the enforced rules with the
+  baseline. It now keeps the ruleset in the kernel if it carries exactly the current safe list, and
+  reports the problem in `/status`. (#1, item 8)
+- Consul source: reads failed while the cluster had no leader. A read that fails with a server
+  error is now retried once with `?stale`. (#1, item 8)
+- A publish between the manifest and signature reads (a torn read) reported a signature error until
+  the next pass. Both are now read once more first. (#1, item 8)
+
+### Added
+
+- `on_failure: "closed_new"` for policies: after `max_staleness`, drop new connections to the
+  policy's ports but keep established ones, instead of cutting every connection as `closed` does.
+  New `/status` and metrics state `failed_closed_new`. (#1, item 3)
+- `rollback.on_list_changes` (agent config, default `false`; `NFSYNC_ROLLBACK_ON_LIST_CHANGES`,
+  `--rollback-on-list-changes`): run the rollback self-check after list-only changes too, so for
+  example an allow list that drops the load balancer's health checks is rolled back. (#1, item 4)
+- `nfsync seed-state`: fetch and verify the current manifest into `state_dir` without touching the
+  firewall, to bake last-known-good into machine images. New instances then have a policy, and an
+  anti-rollback floor, even when the source is down at launch. (#1, item 2)
+- [docs/operations.md](docs/operations.md): boot and config delivery, new instances during source
+  outages, staleness and long-lived connections, revocation and a safe-list checklist for clustered
+  services, rollback self-check limits, drift repair and `nftables.service`, conntrack sizing,
+  Consul token file ownership, and a pre-pilot checklist. (#1, items 2, 6, 7, 8)
+
+### Changed
+
+- Security model and spec: the manifest signing key can open any port outside the safe list (a
+  `deny_listed` policy accepts every source it doesn't deny); the spec's "remote can never loosen"
+  now says what it covers. No local per-port ceiling yet. (#1, item 5)
+- Spec sections 6, 7, 9 and 13 updated to match the code (decision D25).
+- Log line "structural change applied; running self-check" is now "change applied; running
+  self-check".
+
 ## [0.1.1] - 2026-12-09
 
 ### Fixed
@@ -98,5 +145,6 @@ Tested on Ubuntu 22.04/24.04, Debian 12/13, Amazon Linux 2023, AlmaLinux and Roc
 on amd64 and arm64 (kernels 4.18, 5.14, 6.1, 6.8, 6.12, 6.18, 7.0). See the README for per-kernel
 differences.
 
+[Unreleased]: https://github.com/shadowdao/nfsync/compare/v0.1.1...HEAD
 [0.1.1]: https://github.com/shadowdao/nfsync/releases/tag/v0.1.1
 [0.1.0]: https://github.com/shadowdao/nfsync/releases/tag/v0.1.0

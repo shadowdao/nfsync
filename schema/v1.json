@@ -194,6 +194,7 @@
           "type": "string",
           "enum": [
             "closed",
+            "closed_new",
             "open"
           ]
         },

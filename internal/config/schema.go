@@ -51,7 +51,7 @@ func ManifestSchema() ([]byte, error) {
 	pol := defs["Policy"]
 	setProp(pol, "name", nameSchema)
 	setProp(pol, "mode", enum(PolicyAllowListed, PolicyDenyListed))
-	setProp(pol, "on_failure", enum(FailClosed, FailOpen))
+	setProp(pol, "on_failure", enum(FailClosed, FailClosedNew, FailOpen))
 	for _, f := range []string{"allow", "deny"} {
 		setProp(pol, f, func(p *jsonschema.Schema) { p.Items.Pattern = NamePattern; p.UniqueItems = true })
 	}

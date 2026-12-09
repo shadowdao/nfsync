@@ -95,6 +95,10 @@ func TestVerdict(t *testing.T) {
 	if v, _ := fc.verdict(addr("100.64.0.1"), ProtoTCP, 443); v != Drop {
 		t.Errorf("failed closed: %v", v)
 	}
+	fcn := newEvaluator(view(config.PolicyDenyListed, nil, []string{"bad"}, render.FailedClosedNew, ls))
+	if v, _ := fcn.verdict(addr("100.64.0.1"), ProtoTCP, 443); v != Accept {
+		t.Errorf("failed closed (new only): %v; existing flows are still accepted", v)
+	}
 	fo := newEvaluator(view(config.PolicyAllowListed, []string{"good"}, []string{"bad"}, render.FailedOpen, ls))
 	if v, _ := fo.verdict(addr("203.0.113.5"), ProtoTCP, 443); v != Accept {
 		t.Errorf("failed open: %v", v)

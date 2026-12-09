@@ -229,9 +229,9 @@ IPv4 and IPv6 use separate sets (`ipv4_addr` / `ipv6_addr`) with `flags interval
 | Host reboots | Load last-known-good from `state_dir` if present and valid. Otherwise baseline plus safe list. |
 | `max_staleness` exceeded (optional, per policy) | Policy falls to its `on_failure` behavior. |
 
-- `on_failure`: `"closed"` (default) or `"open"`, per policy.
+- `on_failure`: `"closed"` (default), `"closed_new"` (D25: drop new connections, keep established ones) or `"open"`, per policy.
 - **Fail-open is only honored if the local agent config has `allow_fail_open: true`.** The remote document can request it but can never grant it. When active, log loudly and expose `enforcement: "open"` in `/status`.
-- Remote config can always tighten, never loosen beyond what local config permits.
+- Remote config can always tighten, never loosen beyond what local config permits. **Scope (D25):** this holds for the settings the local config owns (safe list, `default_inbound`, fail-open, revocation methods, anti-rollback). Policies themselves are remote: a signed manifest can accept traffic on ports that the local config alone would drop (a `deny_listed` policy, an allow list of `0.0.0.0/0`). The signing key is a fleet-wide firewall key for every port outside the safe list.
 - For a `deny_listed` policy, "closed" means the policy's ports are dropped when no list is available. Document this clearly, because it surprises people.
 
 ### Health semantics
@@ -242,6 +242,8 @@ IPv4 and IPv6 use separate sets (`ipv4_addr` / `ipv6_addr`) with `flags interval
 ---
 
 ## 7. Startup sequence (Option 1)
+
+(Amended by D8 and D25: `apply-baseline` and `run` load a valid last-known-good directly instead of the baseline; a `run` that finds last-known-good unusable keeps a kernel ruleset that carries the current safe list.)
 
 1. **Baseline first.** Load a ruleset in `table inet nfsync`: drop-all-inbound plus the safe list, as **one atomic transaction**. There must never be a moment where management is locked out or where the host is fully open.
 2. Resolve the local config (flags, env, file) and the safe list.
@@ -267,7 +269,7 @@ Triggered by the set diff: elements **added to deny sets** and elements **remove
 
 Safety rails for the kill path:
 
-- Never kill flows matching the safe list or the agent's own config-source connection.
+- Never kill flows matching the safe list or the agent's own config-source connection. (Implemented by skipping every host-initiated flow and the agent's own sockets, which covers the source connection.)
 - **Blast-radius limit** (`max_kills`, and/or a percentage of the conntrack table). If exceeded, apply the block (layer 1) but skip the kill and flag it in status.
 - Default `drop_established: true`, opt-out per policy (for long uploads/streams that prefer a graceful drain).
 - Report counts of flows and sockets killed per apply in `/status` and metrics.
@@ -284,7 +286,7 @@ Safety rails for the kill path:
   - **Set-element sync**: compute added/removed elements from the diff and apply in a **single** `nft -f` batch so the set is never empty or partial.
 - ~~Start by shelling out to `nft`~~ **See D2**: apply via netlink (`github.com/google/nftables`); nft text output kept for tests, dry runs and optional `nft -c`.
 - Set an explicit `size` on sets. Test initial load time and memory with large lists on the smallest target instance type.
-- **Rollback timer** for structural changes: apply, then run a self-check (can I still reach the config source? is the health endpoint answering? is the safe-list path intact?). Revert to last-known-good if the check fails within N seconds.
+- **Rollback timer** for structural changes (and, opt-in, list-only changes: D25): apply, then run a self-check (is the kernel table intact? is the health endpoint answering? is the safe-list path intact? does the operator's command pass?). Revert to last-known-good if the check fails within N seconds. Reachability of the config source is deliberately **not** checked (D7). The built-in checks are local and cannot detect a remote lockout; only the operator's command can.
 - Anti-rollback: reject a config whose `version` is lower than the last applied (unless forced locally).
 
 ---
@@ -361,8 +363,8 @@ packaging/             systemd units, sample configs
 ## 13. Packaging (Option 1)
 
 - Two units:
-  - `nfsync-baseline.service`: `Type=oneshot`, runs `nfsync apply-baseline` very early, ordered `Before=` the protected service (and `network-pre.target` if appropriate). Closes the boot window even if the daemon is slow.
-  - `nfsync.service`: runs `nfsync run`, `AmbientCapabilities=CAP_NET_ADMIN`, `Restart=always`.
+  - `nfsync-baseline.service`: `Type=oneshot`, runs `nfsync apply-baseline` very early, ordered `Before=` the protected service (and `network-pre.target` if appropriate). Closes the boot window even if the daemon is slow. `ConditionPathExists=/etc/nfsync/agent.json` (D25).
+  - `nfsync.service`: runs `nfsync run`, `AmbientCapabilities=CAP_NET_ADMIN`, `Restart=always`. `Wants=` (not `Requires=`) the baseline unit (D25).
 - Ship a sample `agent.json`, an example remote config, and the JSON Schema.
 - Container image optional. Baking the binary plus baseline config into the AMI/image is the primary path.
 
@@ -611,3 +613,13 @@ These were settled after the first review. Where they conflict with earlier sect
 - systemd: `nfsync.service` adds `PrivateDevices`, `ProtectKernelTunables`, `ProtectKernelLogs`, `ProtectClock`, `ProtectHostname`, `RestrictNamespaces`, `RestrictRealtime`, `RestrictSUIDSGID`, `SystemCallFilter=@system-service` (`EPERM`), and `ConfigurationDirectoryMode=0700`. `haproxy -c` and a custom `reload_command` inherit this sandbox (the default `systemctl` asks PID 1). `nfsync-baseline.service` gets only the kernel and syscall subset (no file-system restrictions: in proxy mode early boot must not depend on more units). Verified end to end in a systemd container (Debian 13, proxy mode, revocation); not yet on the D1 distro matrix.
 - Release and AMI: `scripts/release.sh` passes API tokens to curl from 0600 header files (`-H @file`), never in argv, with `umask 077` and a checked `GNUPGHOME` temp dir; `nfsync-configure` no longer writes a fixed `/tmp` path as root. Terraform: `kms:Decrypt` for the source bucket keys is limited to `kms:ViaService` `s3.*`.
 - Not changed (accepted): `/status` and `/metrics` on `127.0.0.1` are readable by every host process and `hostNetwork` pod, and a local process that binds the port first makes the agent's listener fail; `proxy.config_dir` is reported in `/status`; `allowed_client_cidrs` and `proxy_egress_cidrs` default to `0.0.0.0/0` in the Terraform module (service ports and egress, not management ports); manifests rejected by the rollback self-check are remembered in memory without a bound (each needs a newly signed, higher version).
+
+**D25. Pre-pilot review fixes ([issue #1](https://github.com/shadowdao/nfsync/issues/1), 2026-12-09).** Amends sections 6, 7, 9 and 13.
+- Boot: `nfsync-baseline.service` gets `ConditionPathExists=/etc/nfsync/agent.json`, and `nfsync.service` `Wants=` instead of `Requires=` it. Before, a config written by user data after the baseline unit ran made the baseline unit fail, and `nfsync.service` was then skipped on the failed dependency and never retried, leaving the host unfiltered. `run` applies last-known-good or the baseline itself before anything else, so the hard dependency added no protection; `Restart=always` now picks up a late config.
+- `on_failure: "closed_new"`: the policy chain becomes `ct state established,related accept; drop`. Established flows on the policy's ports survive a staleness failure; revocation treats them as accepted (nothing to kill). Needs no local permission: it is between `closed` and `open`, and the key can already accept anything on a policy port.
+- `rollback.on_list_changes` (local, default false): list-only (element) changes get the rollback self-check too. Off by default because every list update then blocks the reconcile loop for the window.
+- `run` startup with an unusable last-known-good (not "not found"): if the kernel holds the configured table, it is not exactly the baseline, and its safe-list rules and their sources equal those rendered from the current local config, it is kept (adopted as the applied ruleset for drift repair; `configured` stays false, `last_error` says why) instead of being replaced by the baseline. Otherwise the baseline is applied as before. At boot the table is empty or the baseline, so nothing changes there.
+- `nfsync seed-state`: fetch, fully verify (including expiry and anti-rollback) and save the current manifest and lists as last-known-good without touching nftables or HAProxy; for baking into images, so new instances have a policy and an anti-rollback floor when the source is down.
+- Consul: a KV read (fetch or watch) that fails with a 5xx is retried once with `?stale`, so a cluster without a leader can still serve the (signed) manifest. Default consistency is kept whenever the leader answers, so a lagging follower is never read in normal operation.
+- Torn reads: manifest and signature are separate reads; if they don't verify together, both are read once more before the signature error is reported.
+- Documented, not changed: a never-configured host stays at the baseline (503) until a valid manifest arrives; the signing key is a fleet-wide firewall key outside the safe list (no local per-port ceiling yet); drift repair is periodic (`nft flush ruleset` leaves a window); `ct state` rules load conntrack; the Consul token file must be readable without `CAP_DAC_OVERRIDE`. See `docs/operations.md`.

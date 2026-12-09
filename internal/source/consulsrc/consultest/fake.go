@@ -42,7 +42,16 @@ type Server struct {
 	// indexOverride, when non-nil, replaces X-Consul-Index on GETs.
 	indexOverride *uint64
 	spurious      bool
+	noLeader      bool
 	requests      []string
+}
+
+// NoLeader makes KV reads without ?stale fail like a cluster that has lost
+// its leader (HTTP 500 "No cluster leader"); stale reads still answer.
+func (s *Server) NoLeader(on bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.noLeader = on
 }
 
 // New starts a fake Consul server (http).
@@ -146,6 +155,13 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 	case r.URL.Path == "/v1/txn" && r.Method == http.MethodPut:
 		s.txn(w, r)
 	case strings.HasPrefix(r.URL.Path, "/v1/kv/") && r.Method == http.MethodGet:
+		s.mu.Lock()
+		noLeader := s.noLeader
+		s.mu.Unlock()
+		if _, stale := q["stale"]; noLeader && !stale {
+			http.Error(w, "No cluster leader", http.StatusInternalServerError)
+			return
+		}
 		s.get(w, r, strings.TrimPrefix(r.URL.Path, "/v1/kv/"))
 	case strings.HasPrefix(r.URL.Path, "/v1/kv/") && r.Method == http.MethodPut:
 		s.put(w, r, strings.TrimPrefix(r.URL.Path, "/v1/kv/"))

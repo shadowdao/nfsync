@@ -253,6 +253,10 @@ func (e *evaluator) verdict(src netip.Addr, proto uint8, port uint16) (Verdict, 
 		return Drop, pi
 	case render.FailedOpen:
 		return Accept, pi
+	case render.FailedClosedNew:
+		// Only existing flows are evaluated, and their packets are still
+		// accepted: nothing to revoke.
+		return Accept, pi
 	}
 	if p.deny.contains(src) {
 		return Drop, pi
