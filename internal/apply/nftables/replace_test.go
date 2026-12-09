@@ -3,9 +3,13 @@ package nftables
 import (
 	"context"
 	"errors"
+	"net/netip"
 	"slices"
 	"strings"
 	"testing"
+	"time"
+
+	nft "github.com/google/nftables"
 
 	"github.com/shadowdao/nfsync/internal/ir"
 )
@@ -169,4 +173,182 @@ func TestNoSameTransactionSetLookups(t *testing.T) {
 			t.Fatalf("disable=%v: %q", disable, k.sameTxLookups)
 		}
 	}
+}
+
+// The fake kernel's D19 check works: flushing a set a live rule looks up,
+// or deleting all its elements and adding them back in one transaction, is
+// recorded (and fails the package's tests via TestMain unless expected).
+func TestFakeDetectsLiveRefill(t *testing.T) {
+	ctx := context.Background()
+	rs := sampleRuleset()
+	rs.Sets[2].Elements = pfx("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24")
+	for _, mode := range []string{"flush", "delete all"} {
+		k := newFakeKernel()
+		k.expectViolations = true
+		a := mustNew(t, Options{Dial: k.dial})
+		if err := a.Apply(ctx, rs); err != nil {
+			t.Fatal(err)
+		}
+		if len(k.liveRefills) != 0 {
+			t.Fatalf("%s: recorded after a plain apply: %q", mode, k.liveRefills)
+		}
+		p, err := compile(rs, Fingerprint(rs), time.Time{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, _ := k.dial(0)
+		sp := p.set("list_bad_v4")
+		s := *sp.set
+		s.ID = 0
+		if mode == "flush" {
+			c.FlushSet(&s)
+		} else if err := c.SetDeleteElements(&s, sp.elements()); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.SetAddElements(&s, sp.elements()); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		if len(k.liveRefills) != 1 || !strings.Contains(k.liveRefills[0], "list_bad_v4") {
+			t.Fatalf("%s: recorded %q", mode, k.liveRefills)
+		}
+	}
+}
+
+// A full replace keeps the sets whose properties are unchanged and updates
+// them by delta in the swap transaction (D19): no set is flushed or
+// rebuilt, nothing is created, one transaction. Unchanged sets are not
+// written at all.
+func TestFullReplaceUpdatesKeptSetsByDelta(t *testing.T) {
+	for _, disable := range []bool{false, true} {
+		for _, forget := range []bool{false, true} {
+			k := newFakeKernel()
+			a := mustNew(t, Options{Dial: k.dial, DisableElementSync: disable})
+			ctx := context.Background()
+			if err := a.Apply(ctx, sampleRuleset()); err != nil {
+				t.Fatal(err)
+			}
+			if forget {
+				a.ForgetState()
+			}
+			k.calls = nil
+			rs := sampleRuleset()
+			rs.Sets[2].Elements = pfx("198.51.100.0/24", "203.0.113.0/25")
+			rs.Chains[1].Rules = rs.Chains[1].Rules[:len(rs.Chains[1].Rules)-1] // structural change
+			if err := a.Apply(ctx, rs); err != nil {
+				t.Fatal(err)
+			}
+			st := a.LastApplyStats()
+			joined := strings.Join(k.calls, "\n")
+			if st.Mode != ModeFull || st.Transactions != 1 || st.RebuiltSets != nil ||
+				!slices.Equal(st.ChangedSets, []string{"list_bad_v4"}) || st.ElementsDeleted == 0 ||
+				strings.Contains(joined, "flush set") || strings.Contains(joined, "add set nfsync list_") {
+				t.Fatalf("disable=%v forget=%v: stats %+v calls %q", disable, forget, st, k.calls)
+			}
+			checkInEffect(t, a, rs)
+			checkElementsExact(t, k, rs)
+		}
+	}
+}
+
+// Without known contents (a transaction committed between reading the
+// table and the replace), kept sets are rebuilt under a staging name rather
+// than updated by a delta planned against a stale state.
+func TestFullReplaceRebuildsWhenStateStale(t *testing.T) {
+	k := newFakeKernel()
+	a := mustNew(t, Options{Dial: k.dial})
+	ctx := context.Background()
+	if err := a.Apply(ctx, sampleRuleset()); err != nil {
+		t.Fatal(err)
+	}
+	rs := sampleRuleset()
+	rs.Sets[2].Elements = pfx("198.51.100.0/24")
+	rs.Chains[1].Rules = rs.Chains[1].Rules[:len(rs.Chains[1].Rules)-1]
+	// The plan reads the generation via snapshotGen (twice); the replace's
+	// inventory read then sees a new one.
+	n := 0
+	k.onRulesetGen = func() {
+		if n++; n == 3 {
+			k.gen++
+		}
+	}
+	if err := a.Apply(ctx, rs); err != nil {
+		t.Fatal(err)
+	}
+	k.onRulesetGen = nil
+	st := a.LastApplyStats()
+	if st.Mode != ModeFull || st.Transactions != 4 || len(st.RebuiltSets) != len(rs.Sets) ||
+		strings.Contains(strings.Join(k.calls, "\n"), "flush set") {
+		t.Fatalf("stats %+v", st)
+	}
+	checkInEffect(t, a, rs)
+	checkElementsExact(t, k, rs)
+}
+
+// A delta inside a full replace that the kernel rejects (the table was
+// edited behind the marker) restarts the replace without known contents:
+// every kept set is rebuilt.
+func TestFullReplaceDeltaRejectedRebuilds(t *testing.T) {
+	k := newFakeKernel()
+	a := mustNew(t, Options{Dial: k.dial})
+	ctx := context.Background()
+	start := sampleRuleset()
+	start.Sets[2].Elements = pfx("10.0.0.1/32", "198.51.100.0/24")
+	if err := a.Apply(ctx, start); err != nil {
+		t.Fatal(err)
+	}
+	fs := k.tables["nfsync"].sets[2]
+	fs.elems = slices.DeleteFunc(fs.elems, func(e nft.SetElement) bool {
+		a := netip.AddrFrom4([4]byte(e.Key))
+		return a == netip.MustParseAddr("10.0.0.1") || a == netip.MustParseAddr("10.0.0.2")
+	})
+	fs.deadlines = fs.deadlines[:len(fs.elems)]
+	rs := sampleRuleset()
+	rs.Sets[2].Elements = pfx("198.51.100.0/24")
+	rs.Chains[1].Rules = rs.Chains[1].Rules[:len(rs.Chains[1].Rules)-1]
+	k.calls = nil
+	if err := a.Apply(ctx, rs); err != nil {
+		t.Fatal(err)
+	}
+	st := a.LastApplyStats()
+	if st.Mode != ModeFull || len(st.RebuiltSets) != len(rs.Sets) || !strings.Contains(st.Reason, "restarted rebuilding every kept set") ||
+		strings.Contains(strings.Join(k.calls, "\n"), "flush set") {
+		t.Fatalf("stats %+v calls %q", st, k.calls)
+	}
+	checkInEffect(t, a, rs)
+	checkElementsExact(t, k, rs)
+}
+
+// A replace whose swap transaction is rejected deletes the sets its first
+// transaction created (here the staging set of a resized set), so the
+// table is left as it was.
+func TestFullReplaceFailedSwapLeavesNoSets(t *testing.T) {
+	k := newFakeKernel()
+	a := mustNew(t, Options{Dial: k.dial})
+	ctx := context.Background()
+	if err := a.Apply(ctx, sampleRuleset()); err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	k.beforeFlush = func() {
+		n++
+		k.failFlush = nil
+		if n == 2 { // the swap after the staging set was created
+			k.failFlush = errors.New("ELOOP")
+		}
+	}
+	rs := sampleRuleset()
+	rs.Sets[2].Size = 2048
+	if err := a.Apply(ctx, rs); err == nil {
+		t.Fatal("apply succeeded")
+	}
+	k.beforeFlush, k.failFlush = nil, nil
+	for _, fs := range k.tables["nfsync"].sets {
+		if strings.HasSuffix(fs.set.Name, stageSuffix) {
+			t.Fatalf("set %s left behind; calls %q", fs.set.Name, k.calls)
+		}
+	}
+	checkInEffect(t, a, sampleRuleset())
 }

@@ -187,16 +187,22 @@ type Options struct {
 	// DisableElementSync makes every Apply a full table replace, even when
 	// only set elements changed (debugging; see Apply).
 	DisableElementSync bool
+	// KernelRelease is the kernel release (as `uname -r` prints it) the
+	// applier assumes when choosing how to update sets a rule references;
+	// default: the running kernel's. Below 5.0 element deltas are not used
+	// on such sets (spec decision D21, delta.go). Tests set it to exercise
+	// either policy; it is not a configuration setting.
+	KernelRelease string
 	// ElementSyncMaxChangePercent: when an element-only update would write
 	// at least this percentage of all set elements (prefixes) of the
 	// desired ruleset, Apply does a full replace instead (it resets rule
 	// counters; ApplyStats.Reason says "most elements changed (..%)").
 	// What counts as written is ApplyStats.ElementsWritten of the planned
 	// element update: the delta's intervals for a set updated by delta,
-	// every prefix of a set that is flushed and refilled (delta.go).
+	// every prefix of a set that must be rebuilt (delta.go).
 	// Rulesets with at most ElementSyncFallbackFloor elements are never
-	// switched. 0 means the default, 100: off. Since a full replace refills
-	// existing sets in place like the element path and also re-adds every
+	// switched. 0 means the default, 100: off. Since a full replace updates
+	// existing sets by delta like the element path and also re-adds every
 	// rule (replace.go), it is never cheaper; the option remains for tests
 	// and experiments.
 	ElementSyncMaxChangePercent int
@@ -230,6 +236,10 @@ type Applier struct {
 	// (EOPNOTSUPP): expiring elements are then written as permanent ones
 	// and removed by the agent when it re-renders (see Apply).
 	noKernelTimeouts bool
+	// deltaSafe: element deltas may be written to sets a rule references
+	// (kernel 5.0 or later, see deltaPolicy); otherwise changed sets are
+	// rebuilt staged. Fixed at New.
+	deltaSafe bool
 }
 
 var _ apply.Applier = (*Applier)(nil)
@@ -256,7 +266,10 @@ func New(opts Options) (*Applier, error) {
 		ns := opts.NetNSFd
 		opts.Dial = func(n int) (Conn, error) { return DialNetlink(ns, n) }
 	}
-	return &Applier{opts: opts}, nil
+	if opts.KernelRelease == "" {
+		opts.KernelRelease = kernelRelease()
+	}
+	return &Applier{opts: opts, deltaSafe: deltaPolicy(opts.KernelRelease)}, nil
 }
 
 // Table returns the name of the owned table.
@@ -371,7 +384,7 @@ func (a *Applier) checkTable(rs *ir.Ruleset) error {
 //     generation marker. Nothing is written.
 //   - ModeElements: the kernel's table differs from rs only in set elements
 //     (or only in the marker). One batch writes each set whose elements
-//     differ, as a delta or by flush and refill (delta.go), and rewrites
+//     differ, as a delta (delta.go; never flush and refill, D19), and rewrites
 //     the marker; nothing else is touched, so rule counters and handles
 //     survive.
 //   - ModeFull: anything else, and whenever the comparison is uncertain
@@ -448,11 +461,11 @@ func (a *Applier) applyPrepared(ctx context.Context, rs *ir.Ruleset, now time.Ti
 	if err != nil {
 		return ApplyStats{}, "", fmt.Errorf("nftables: %w", err)
 	}
-	reason := "element sync disabled (Options.DisableElementSync)"
+	var fb fallback
 	var readTime time.Duration
 	var planned string
 	if !a.opts.DisableElementSync {
-		st, done, why, err := a.applyElements(ctx, rs, p, gen, now)
+		st, done, f, err := a.applyElements(ctx, rs, p, gen, now)
 		readTime, planned = st.ReadDuration, st.Planned
 		if err != nil {
 			return ApplyStats{}, "", err
@@ -460,7 +473,16 @@ func (a *Applier) applyPrepared(ctx context.Context, rs *ir.Ruleset, now time.Ti
 		if done {
 			return st, gen, nil
 		}
-		reason = why
+		fb = f
+	} else {
+		// Still read the table state, so the replace can update the sets
+		// it keeps by delta rather than rebuild them (D19).
+		fb.reason = "element sync disabled (Options.DisableElementSync)"
+		t0 := time.Now()
+		if pl, err := a.planElements(rs, p, gen, now); err == nil {
+			fb.obs, fb.suspect, planned = pl.obs, pl.suspect, pl.source
+		}
+		readTime = time.Since(t0)
 	}
 
 	c, err := a.opts.Dial(p.estimateBytes())
@@ -468,18 +490,16 @@ func (a *Applier) applyPrepared(ctx context.Context, rs *ir.Ruleset, now time.Ti
 		return ApplyStats{}, "", fmt.Errorf("nftables: netlink: %w", err)
 	}
 	defer func() { _ = c.CloseLasting() }()
-	rst, err := a.fullReplace(c, rs, gen, now)
+	rst, err := a.fullReplace(c, rs, gen, now, fb.obs, fb.rebuild)
 	if err != nil {
 		return ApplyStats{}, "", err
 	}
-	// Every set's prefixes are written exactly once (created, refilled, or
-	// written under a staging name and then created under the final name:
-	// twice for those).
-	st := ApplyStats{Mode: ModeFull, Reason: reason, Planned: planned, SetsChanged: len(rs.Sets), ReadDuration: readTime,
-		Transactions: rst.transactions}
-	for _, s := range rs.Sets {
-		st.ChangedSets = append(st.ChangedSets, s.Name)
-		st.ElementsWritten += len(s.Elements)
+	st := ApplyStats{Mode: ModeFull, Reason: fb.reason, Planned: planned, ReadDuration: readTime,
+		Transactions: rst.transactions, SetsChanged: len(rst.changed), ChangedSets: rst.changed,
+		ElementsWritten: rst.written, ElementsDeleted: rst.deleted, RebuiltSets: rst.rebuilt,
+		suspect: fb.suspect, fresh: rst.fresh}
+	if rst.retried != "" {
+		st.Reason += "; restarted rebuilding every kept set (" + rst.retried + ")"
 	}
 	return st, gen, nil
 }
@@ -593,29 +613,94 @@ type netlinkConn struct {
 	netns int
 }
 
-// RulesetGen first sends an empty nfnetlink batch: the kernel takes the
-// nftables commit mutex at batch begin, so this returns only after a
-// transaction being committed concurrently has finished. Without this
-// barrier the generation ID alone does not bracket dumps reliably:
-// nf_tables_commit applies set element deletions (nft_set_commit_update,
-// e.g. of a flush set) before it bumps the generation, so a set dump can
-// see elements disappear while NFTA_GEN_ID still has the old value.
-// The empty batch commits nothing and does not change the generation. The
-// kernel processes netlink input synchronously, so the batch is done when
-// the send returns.
+// RulesetGen reads the ruleset generation ID (NFT_MSG_GETGEN) between two
+// commit barriers. A commit barrier returns only after a transaction being
+// committed concurrently has finished; see commitBarrier. The generation
+// ID alone does not bracket dumps reliably, and where a commit bumps it
+// differs between kernels, hence one barrier on each side:
+//
+//   - Mainline (since about 6.2) applies set element updates
+//     (nft_set_commit_update, e.g. of a flush set) before it bumps the
+//     generation, so a dump can see elements disappear while NFTA_GEN_ID
+//     still has the old value. The barrier before the read makes a read
+//     taken after a dump wait for such a commit, and see its bump.
+//   - 4.18 (EL8) and 6.1 bump the generation first and then apply the
+//     transaction. A read taken while a commit is in progress already has
+//     the new value; the barrier after it makes the dumps that follow wait
+//     until that commit is complete.
+//
+// So RulesetGen is correct both before and after a set of dumps on every
+// kernel, and for the check right before an element batch is sent.
 func (c *netlinkConn) RulesetGen() (uint32, error) {
+	if err := c.commitBarrier(); err != nil {
+		return 0, fmt.Errorf("commit barrier: %w", err)
+	}
 	nl, err := netlink.Dial(unix.NETLINK_NETFILTER, &netlink.Config{NetNS: c.netns})
 	if err != nil {
 		return 0, err
 	}
-	defer nl.Close()
-	batchHdr := []byte{unix.AF_UNSPEC, unix.NFNETLINK_V0, 0, unix.NFNL_SUBSYS_NFTABLES} // nfgenmsg, res_id big endian
-	if _, err := nl.SendMessages([]netlink.Message{
-		{Header: netlink.Header{Type: netlink.HeaderType(unix.NFNL_MSG_BATCH_BEGIN), Flags: netlink.Request}, Data: batchHdr},
-		{Header: netlink.Header{Type: netlink.HeaderType(unix.NFNL_MSG_BATCH_END), Flags: netlink.Request}, Data: batchHdr},
-	}); err != nil {
+	g, err := getGen(nl)
+	nl.Close()
+	if err != nil {
+		return 0, err
+	}
+	if err := c.commitBarrier(); err != nil {
 		return 0, fmt.Errorf("commit barrier: %w", err)
 	}
+	return g, nil
+}
+
+// nfnlBatchGenID is NFNL_BATCH_GENID (enum nfnl_batch_attributes), the
+// batch-begin attribute carrying the ruleset generation a batch is meant
+// for; golang.org/x/sys does not define it.
+const nfnlBatchGenID = 1
+
+// barrierGenID is the generation the barrier batch claims to be for. It
+// must differ from the kernel's: base_seq starts at 1 in every network
+// namespace and goes up by one per commit, so it would take about 2^32
+// commits to get here. (Were it ever equal, the batch would be an empty
+// transaction: a no-op on current kernels, a generation bump on 4.18, which
+// makes a concurrent read retry.)
+const barrierGenID = 0xfffffffe
+
+// commitBarrier waits until no nftables transaction is being committed: it
+// sends a batch (BEGIN, END) whose BEGIN carries a generation ID that does
+// not match the kernel's (NFNL_BATCH_GENID). nfnetlink takes the commit
+// lock (the nfnl subsystem lock on 4.18, the commit mutex since), which a
+// committing transaction holds until it is done, and then rejects the batch
+// with ERESTART before looking at any of its messages: nothing is
+// committed or aborted, and the generation does not change on any kernel.
+// This is the check `nft` relies on for its own batches. (An empty batch
+// would not do: kernels before about 5.x, 4.18 included, run a full commit
+// for it and bump the generation, so readers never see a stable one, spec
+// D20; a batch made to fail inside would run the abort path, which waits
+// for an RCU grace period: ~6 ms on 4.18/amd64, ~40 ms on 4.18/arm64.)
+// The kernel processes netlink input synchronously, so the barrier is done
+// when the send returns. The batch is sent on a socket of its own, which is
+// closed to discard the ERESTART report.
+func (c *netlinkConn) commitBarrier() error {
+	nl, err := netlink.Dial(unix.NETLINK_NETFILTER, &netlink.Config{NetNS: c.netns})
+	if err != nil {
+		return err
+	}
+	defer nl.Close()
+	genID, err := netlink.MarshalAttributes([]netlink.Attribute{
+		{Type: nfnlBatchGenID, Data: binary.BigEndian.AppendUint32(nil, barrierGenID)},
+	})
+	if err != nil {
+		return err
+	}
+	batchHdr := []byte{unix.AF_UNSPEC, unix.NFNETLINK_V0, 0, unix.NFNL_SUBSYS_NFTABLES} // nfgenmsg, res_id big endian
+	_, err = nl.SendMessages([]netlink.Message{
+		{Header: netlink.Header{Type: netlink.HeaderType(unix.NFNL_MSG_BATCH_BEGIN), Flags: netlink.Request}, Data: append(slices.Clip(batchHdr), genID...)},
+		{Header: netlink.Header{Type: netlink.HeaderType(unix.NFNL_MSG_BATCH_END), Flags: netlink.Request}, Data: batchHdr},
+	})
+	return err
+}
+
+// getGen reads the ruleset generation ID (NFT_MSG_GETGEN) on nl, without
+// a barrier.
+func getGen(nl *netlink.Conn) (uint32, error) {
 	msgs, err := nl.Execute(netlink.Message{
 		Header: netlink.Header{
 			Type:  netlink.HeaderType(unix.NFNL_SUBSYS_NFTABLES<<8 | unix.NFT_MSG_GETGEN),
@@ -862,8 +947,8 @@ type kernelInfo struct {
 	// readAt is when the read started (kernelSet expiries are relative to
 	// it).
 	readAt time.Time
-	// noDelta: sets whose changes must be written by flush and refill, not
-	// as a delta, with the reason (see planDeltas).
+	// noDelta: sets whose changes cannot be written as a delta (they are
+	// rebuilt), with the reason (see delta.go).
 	noDelta map[string]string
 }
 

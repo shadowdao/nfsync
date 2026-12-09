@@ -28,6 +28,14 @@ import (
 // different transaction shapes with `nft -f` and reports how many of C's
 // packets got through during each, to find which part of a full replace
 // opens the datapath on some kernels.
+//
+// Shapes A-I are raw `nft -f` transactions and report kernel facts, not
+// nfsync's behaviour: A and B (flush an in-use set and refill it) leak on
+// 5.14-6.12, D-F (a rule looking up a set created in the same transaction)
+// on 6.18 and 7.0 (spec decisions D16, D19). nfsync uses none of them. J-M
+// are the shapes nfsync does use: element deltas (J raw, K/L through the
+// applier) and a full replace that re-adds the rules and updates the kept
+// set by delta in the same transaction (M); G is its staged set rebuild.
 func TestDiagLeak(t *testing.T) {
 	if os.Getenv("NFSYNC_IT_RUN") != "TestDiagLeak" {
 		t.Skip("diagnostic; run with NFSYNC_IT_RUN=TestDiagLeak")
@@ -43,7 +51,9 @@ func TestDiagLeak(t *testing.T) {
 	l1 := slices.Concat(common, pfx("10.99.0.5", "10.99.0.98"), largeV4(n-3, false))
 	l2 := slices.Concat(common, pfx("10.99.0.7", "10.99.0.102"), largeV4(n-3, true))
 	l0 := l1[1:]
-	full := tp.applier(t, nftables.Options{DisableElementSync: true})
+	// K, L and M measure element deltas, also on kernels before 5.0 where
+	// the default applier would rebuild instead (D21): deltas forced.
+	full := tp.applier(t, nftables.Options{DisableElementSync: true, KernelRelease: forceDeltas})
 	mustApply(t, full, dpRuleset(l0))
 
 	var cEst, d, e *net.UDPConn
@@ -93,11 +103,13 @@ func TestDiagLeak(t *testing.T) {
 		return fmt.Sprintf("add rule %s pol_dp ip saddr @%s counter drop\nadd rule %s pol_dp accept\n", T, set, T)
 	}
 	newSet := func(name, el string) string {
-		return fmt.Sprintf("add set %s %s { type ipv4_addr; flags interval; size 65536; elements = { %s } }\n", T, name, el)
+		// size: render.SetSize(50000). 4.18 counts an interval's end element
+		// against the size (2n+1 for n prefixes), so 65536 is too small there.
+		return fmt.Sprintf("add set %s %s { type ipv4_addr; flags interval; size 262144; elements = { %s } }\n", T, name, el)
 	}
 	// Start every shape from: pol_dp = rules(list_dp_deny_v4), set holds l1.
 	reset := func() { // not measured: may create the set and reference it in one tx
-		nftF(fmt.Sprintf("flush chain %s pol_dp\nadd set %s list_dp_deny_v4 { type ipv4_addr; flags interval; size 65536; }\nflush set %s list_dp_deny_v4\nadd element %s list_dp_deny_v4 { %s }\n",
+		nftF(fmt.Sprintf("flush chain %s pol_dp\nadd set %s list_dp_deny_v4 { type ipv4_addr; flags interval; size 262144; }\nflush set %s list_dp_deny_v4\nadd element %s list_dp_deny_v4 { %s }\n",
 			T, T, T, T, e1) + rules("list_dp_deny_v4"))
 	}
 	prev := "list_dp_deny_v4"
@@ -112,7 +124,7 @@ func TestDiagLeak(t *testing.T) {
 	}
 	// For the delta shapes: nfsync's applier writing element deltas next
 	// to C (decision D17), C's covering interval changing shape.
-	da := tp.applier(t, nftables.Options{})
+	da := tp.applier(t, nftables.Options{KernelRelease: forceDeltas})
 	base := l1[3:] // without C, .5 and .98
 	deltaStates := []*ir.Ruleset{
 		dpRuleset(slices.Concat(pfx("10.99.0.3/32", "10.99.0.4/32", "10.99.0.98/32"), base)),
@@ -121,6 +133,8 @@ func TestDiagLeak(t *testing.T) {
 		dpRuleset(slices.Concat(pfx("10.99.0.0/30", "10.99.0.5/32", "10.99.0.102/32"), base)),
 	}
 	var jconn nftables.Conn // shape J's netlink connection
+	// For L and M: the two lists (C their only common element).
+	lists := [2]*ir.Ruleset{dpRuleset(l2), dpRuleset(l1)}
 	shapes := []struct {
 		name string
 		step func(i int, el string) string
@@ -207,10 +221,28 @@ func TestDiagLeak(t *testing.T) {
 			if err := da.Apply(ctx, deltaStates[i%len(deltaStates)]); err != nil {
 				t.Fatalf("delta apply: %v", err)
 			}
-			if st := da.LastApplyStats(); st.Mode != nftables.ModeElements || st.RefilledSets != nil {
+			if st := da.LastApplyStats(); st.Mode != nftables.ModeElements || st.RebuiltSets != nil {
 				t.Fatalf("delta apply: stats %+v", st)
 			}
 			return da.LastApplyStats().Duration
+		}},
+		{"L delta: nfsync replacing every element but C (netlink)", nil, func(i int) time.Duration {
+			if err := da.Apply(ctx, lists[i%2]); err != nil {
+				t.Fatalf("delta apply: %v", err)
+			}
+			if st := da.LastApplyStats(); st.Mode != nftables.ModeElements || st.ElementsWritten < n {
+				t.Fatalf("delta apply: stats %+v", st)
+			}
+			return da.LastApplyStats().Duration
+		}},
+		{"M full replace: rules re-added + kept set delta (netlink)", nil, func(i int) time.Duration {
+			if err := full.Apply(ctx, lists[i%2]); err != nil {
+				t.Fatalf("full apply: %v", err)
+			}
+			if st := full.LastApplyStats(); st.Mode != nftables.ModeFull || st.Transactions != 1 || st.RebuiltSets != nil || st.ElementsWritten < n {
+				t.Fatalf("full apply: stats %+v", st)
+			}
+			return full.LastApplyStats().Duration
 		}},
 	}
 	p := startProbers(t, tp, cEst, d, e)
@@ -220,17 +252,25 @@ func TestDiagLeak(t *testing.T) {
 		if sh.name[0] == 'G' {
 			prev = "" // G deletes only the sets it created
 		}
-		if strings.IndexByte("ABCDHIJK", sh.name[0]) >= 0 {
+		if strings.IndexByte("ABCDHIJKLM", sh.name[0]) >= 0 {
 			// D leaves list_dp_deny_v4 in place; E/F switch to diag_* sets.
 			reset()
 		}
-		if sh.name[0] == 'K' {
-			// reset() rewrote the table behind the applier's back, and
-			// the first update moves it to the delta states (refill).
+		// reset() rewrote the table behind the appliers' back (its
+		// rules are not nfsync's): a first, unmeasured update brings it
+		// back to nfsync's ruleset.
+		switch sh.name[0] {
+		case 'K':
 			da.ForgetState()
 			if err := da.Apply(ctx, deltaStates[len(deltaStates)-1]); err != nil {
 				t.Fatal(err)
 			}
+		case 'L':
+			da.ForgetState()
+			mustApply(t, da, lists[1])
+		case 'M':
+			full.ForgetState()
+			mustApply(t, full, lists[1])
 		}
 		time.Sleep(300 * time.Millisecond)
 		before := lis.snapshot()

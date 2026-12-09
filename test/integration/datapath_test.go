@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"os"
 	"regexp"
 	"slices"
 	"strconv"
@@ -61,6 +62,20 @@ import (
 // D and E send on connected, established flows.
 
 const dpPort = 8080
+
+// itKernelRelease, if set (NFSYNC_IT_KERNEL_RELEASE), is the kernel release
+// TestDatapathNeverOpensDuringUpdates's appliers assume instead of the
+// running one (Options.KernelRelease), to exercise another kernel's set
+// update policy locally, e.g. "4.18.0" for the staged rebuilds (D21).
+var itKernelRelease = os.Getenv("NFSYNC_IT_KERNEL_RELEASE")
+
+// kernelReleaseMajor returns the major version of a kernel release string
+// (0 if it does not parse).
+func kernelReleaseMajor(rel string) int {
+	var major int
+	_, _ = fmt.Sscanf(rel, "%d.", &major)
+	return major
+}
 
 var dpAddrE = netip.MustParseAddr("10.99.0.100")
 
@@ -340,15 +355,21 @@ func TestDatapathNeverOpensDuringUpdates(t *testing.T) {
 	const minUpdates, maxUpdates = 4, 400
 
 	// Alternating two disjoint lists rewrites (nearly) every element; by
-	// default that is still an element update.
-	def := tp.applier(t, nftables.Options{})
+	// default that is still an element update, written as a delta (D19:
+	// ~50k interval deletes + ~50k adds, C's interval untouched; never a
+	// flush + refill of the set the deny rule looks up).
+	// Below 5.0 (D21) the default applier never writes to a set in use:
+	// every one of these updates rebuilds the deny set staged instead.
+	old := rebuildsOnly(t)
+	if itKernelRelease != "" {
+		old = kernelReleaseMajor(itKernelRelease) < 5
+	}
+	def := tp.applier(t, nftables.Options{KernelRelease: itKernelRelease})
 	mustApply(t, def, rs1)
 	mustApply(t, def, rs2)
-	if st := def.LastApplyStats(); st.Mode != nftables.ModeElements {
-		t.Fatalf("default applier alternating the lists: mode %q (%s), want elements", st.Mode, st.Reason)
-	}
-	elem := tp.applier(t, nftables.Options{})
-	full := tp.applier(t, nftables.Options{DisableElementSync: true})
+	expectElementUpdateOn(t, def, old)
+	elem := tp.applier(t, nftables.Options{KernelRelease: itKernelRelease})
+	full := tp.applier(t, nftables.Options{DisableElementSync: true, KernelRelease: itKernelRelease})
 	mustApply(t, elem, rs0) // validates once; Apply is used below
 
 	// Set rebuilds: list 2's deny set has a different size, so every
@@ -385,14 +406,22 @@ func TestDatapathNeverOpensDuringUpdates(t *testing.T) {
 		small("10.99.0.0/30", expA, "10.99.0.4/31", "10.99.0.98/32"),
 	}
 	elemCheck := func(st nftables.ApplyStats) bool {
-		return st.Mode == nftables.ModeElements && st.ElementsWritten >= n && st.Transactions == 1
+		return st.Mode == nftables.ModeElements && st.ElementsWritten >= 2*(n-1) && st.ElementsDeleted >= n-1 &&
+			st.RebuiltSets == nil && st.Transactions == 1
 	}
-	fullCheck := func(txs int) func(st nftables.ApplyStats) bool {
+	// Full replaces (rules re-added) with the same set properties update the
+	// kept deny set by delta in the swap transaction; with a resized set it
+	// is rebuilt under a staging name.
+	fullCheck := func(txs int, rebuilt bool) func(st nftables.ApplyStats) bool {
 		return func(st nftables.ApplyStats) bool {
-			return st.Mode == nftables.ModeFull && st.ElementsWritten >= n && st.Transactions == txs
+			ok := st.Mode == nftables.ModeFull && st.ElementsWritten >= n && st.Transactions == txs
+			if rebuilt {
+				return ok && slices.Equal(st.RebuiltSets, []string{"list_dp_deny_v4"})
+			}
+			return ok && st.RebuiltSets == nil && st.ElementsDeleted >= n-1
 		}
 	}
-	for _, tc := range []struct {
+	type subtest struct {
 		name     string
 		a        *nftables.Applier
 		initMode string        // mode of the apply that first denies C
@@ -400,14 +429,27 @@ func TestDatapathNeverOpensDuringUpdates(t *testing.T) {
 		check    func(nftables.ApplyStats) bool
 		want     string // what check wants, for the error message
 		max      int    // most updates
-	}{
-		{"element updates", elem, nftables.ModeElements, []*ir.Ruleset{rs2, rs1}, elemCheck, "elements, >= 50000 written, 1 transaction", maxUpdates},
-		{"full replaces", full, nftables.ModeFull, []*ir.Ruleset{rs2, rs1}, fullCheck(1), "full, 1 transaction", maxUpdates},
-		{"full replaces rebuilding the set", full, nftables.ModeFull, []*ir.Ruleset{rs2Resized, rs1}, fullCheck(4), "full, 4 transactions", maxUpdates},
-		{"small deltas", tp.applier(t, nftables.Options{}), nftables.ModeFull, smallSeq, func(st nftables.ApplyStats) bool {
-			return st.Mode == nftables.ModeElements && st.RefilledSets == nil && st.ElementsWritten <= 6 && st.Transactions == 1
+	}
+	subtests := []subtest{
+		{"element updates", elem, nftables.ModeElements, []*ir.Ruleset{rs2, rs1}, elemCheck, "elements by delta, ~100k intervals written, 1 transaction", maxUpdates},
+		{"full replaces", full, nftables.ModeFull, []*ir.Ruleset{rs2, rs1}, fullCheck(1, false), "full, kept set updated by delta, 1 transaction", maxUpdates},
+		{"full replaces rebuilding the set", full, nftables.ModeFull, []*ir.Ruleset{rs2Resized, rs1}, fullCheck(4, true), "full, set rebuilt, 4 transactions", maxUpdates},
+		{"small deltas", tp.applier(t, nftables.Options{KernelRelease: itKernelRelease}), nftables.ModeFull, smallSeq, func(st nftables.ApplyStats) bool {
+			return st.Mode == nftables.ModeElements && st.RebuiltSets == nil && st.ElementsWritten <= 6 && st.Transactions == 1
 		}, "elements by delta, <= 6 intervals written, 1 transaction", 10 * maxUpdates},
-	} {
+	}
+	if old {
+		// Every update that changes the deny set's elements rebuilds it.
+		rebuilt := fullCheck(4, true)
+		for i := range subtests {
+			if subtests[i].name != "full replaces rebuilding the set" {
+				subtests[i].initMode, subtests[i].check = nftables.ModeFull, rebuilt
+				subtests[i].want = "kernel < 5.0: full, deny set rebuilt staged, 4 transactions"
+			}
+		}
+		t.Logf("kernel < 5.0: element changes rebuild the set staged (spec D21)")
+	}
+	for _, tc := range subtests {
 		t.Run(tc.name, func(t *testing.T) {
 			// C not denied yet: establish the flows (echoed by the listener).
 			if err := elem.Apply(ctx, rs0); err != nil {
@@ -486,7 +528,8 @@ func TestDatapathNeverOpensDuringUpdates(t *testing.T) {
 			ctAfter := probeCounters(t, tp.server)
 			updates := len(durs)
 
-			var lines []string
+			cDelivered := after[probeCEst] - before[probeCEst] + after[probeCFresh] - before[probeCFresh]
+			lines := []string{fmt.Sprintf("  C delivered %d (must be 0)", cDelivered)}
 			for id := range numProbes {
 				sent, got := p.sent[id].Load(), after[id]-before[id]
 				lines = append(lines, fmt.Sprintf("  %-34s sent %7d (%d send errors), delivered %7d (%.1f%%)",

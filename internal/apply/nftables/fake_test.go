@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
+	"testing"
 	"time"
 
 	nft "github.com/google/nftables"
@@ -20,7 +22,6 @@ type fakeKernel struct {
 	calls     []string
 	failFlush error
 	tables    map[string]*fakeTable // committed state, by name (inet only)
-	pending   []func(map[string]*fakeTable) error
 	anonSeq   int
 	gen       uint32
 	// beforeFlush, if set, runs at the start of every Flush (tests use it
@@ -44,15 +45,71 @@ type fakeKernel struct {
 	rejectTimeouts bool
 	// reads counts GetSets and GetSetElements calls.
 	reads int
-	// pendingTimeoutSet: the pending batch creates a set with the timeout
-	// flag.
-	pendingTimeoutSet bool
-	// pendingSets: named sets created in the pending batch.
-	pendingSets map[string]bool
 	// sameTxLookups records rules that look up a named set created in the
 	// same transaction, which some kernels do not match for a while after
 	// the commit (see replace.go). The applier must never do it.
 	sameTxLookups []string
+	// liveRefills records transactions that flush a named set some rule
+	// of the committed state looks up, or delete all of its elements and
+	// add them back: on kernels 5.14-6.12 lookups miss during such a
+	// commit (spec decision D19). The applier must never do it.
+	liveRefills []string
+	// txDeleted / txReadded: per set, the element keys (keyOf) the
+	// transaction being committed deleted / deleted and added back.
+	txDeleted, txReadded map[string]map[string]bool
+	// noLiveWrites simulates the kernel < 5.0 policy check (spec D21):
+	// any element added to or deleted from a set a committed rule looks up
+	// is recorded in liveRefills too.
+	noLiveWrites bool
+	// expectViolations exempts this kernel from the package-wide check in
+	// TestMain (tests of the checks themselves).
+	expectViolations bool
+}
+
+// allFakes are the fake kernels created by the package's tests; TestMain
+// fails the run if any of them recorded a sameTxLookups or liveRefills
+// violation.
+var allFakes []*fakeKernel
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	bad := 0
+	for _, k := range allFakes {
+		if k.expectViolations {
+			continue
+		}
+		for _, v := range k.sameTxLookups {
+			fmt.Fprintf(os.Stderr, "FAIL: fake kernel: rule looks up a set created in the same transaction: %s\n", v)
+			bad++
+		}
+		for _, v := range k.liveRefills {
+			fmt.Fprintf(os.Stderr, "FAIL: fake kernel: set referenced by a live rule refilled: %s\n", v)
+			bad++
+		}
+	}
+	if bad > 0 && code == 0 {
+		code = 1
+	}
+	os.Exit(code)
+}
+
+func keyOf(e nft.SetElement) string { return fmt.Sprintf("%x/%v", e.Key, e.IntervalEnd) }
+
+// liveUser returns a rule of the committed state of table that looks up
+// the named set name, or "".
+func (k *fakeKernel) liveUser(table, name string) string {
+	t := k.tables[table]
+	if t == nil {
+		return ""
+	}
+	for ch, rs := range t.rules {
+		for _, r := range rs {
+			if usesSet(r, name) {
+				return ch
+			}
+		}
+	}
+	return ""
 }
 
 func (k *fakeKernel) now() time.Time {
@@ -108,10 +165,10 @@ func (fs *fakeSet) del(now time.Time, vs []nft.SetElement) error {
 	for _, v := range vs {
 		i := fs.find(v)
 		if i < 0 {
-			return fmt.Errorf("ENOENT: element %x end=%v not in set %s", v.Key, v.IntervalEnd, fs.set.Name)
+			return fmt.Errorf("%w (ENOENT): element %x end=%v not in set %s", unix.ENOENT, v.Key, v.IntervalEnd, fs.set.Name)
 		}
 		if d := fs.deadlines[i]; !d.IsZero() && !d.After(now) {
-			return fmt.Errorf("ENOENT: element %x in set %s has expired", v.Key, fs.set.Name)
+			return fmt.Errorf("%w (ENOENT): element %x in set %s has expired", unix.ENOENT, v.Key, fs.set.Name)
 		}
 		fs.elems = slices.Delete(fs.elems, i, i+1)
 		fs.deadlines = slices.Delete(fs.deadlines, i, i+1)
@@ -140,17 +197,31 @@ func (fs *fakeSet) check() error {
 	return nil
 }
 
-func newFakeKernel() *fakeKernel { return &fakeKernel{tables: map[string]*fakeTable{}} }
+func newFakeKernel() *fakeKernel {
+	k := &fakeKernel{tables: map[string]*fakeTable{}}
+	allFakes = append(allFakes, k)
+	return k
+}
 
 func (k *fakeKernel) dial(int) (Conn, error) { return &fakeConn{k: k}, nil }
 
-type fakeConn struct{ k *fakeKernel }
+// fakeConn is one connection: like a netlink socket, it holds its own
+// pending batch, which is lost when the connection is dropped unflushed.
+type fakeConn struct {
+	k       *fakeKernel
+	pending []func(map[string]*fakeTable) error
+	// pendingTimeoutSet: the pending batch creates a set with the timeout
+	// flag.
+	pendingTimeoutSet bool
+	// pendingSets: named sets created in the pending batch.
+	pendingSets map[string]bool
+}
 
 func (c *fakeConn) rec(format string, args ...any) {
 	c.k.calls = append(c.k.calls, fmt.Sprintf(format, args...))
 }
 func (c *fakeConn) queue(f func(map[string]*fakeTable) error) {
-	c.k.pending = append(c.k.pending, f)
+	c.pending = append(c.pending, f)
 }
 
 func (c *fakeConn) AddTable(t *nft.Table) *nft.Table {
@@ -177,13 +248,13 @@ func (c *fakeConn) DelTable(t *nft.Table) {
 
 func (c *fakeConn) AddSet(s *nft.Set, vals []nft.SetElement) error {
 	if !s.Anonymous {
-		if c.k.pendingSets == nil {
-			c.k.pendingSets = map[string]bool{}
+		if c.pendingSets == nil {
+			c.pendingSets = map[string]bool{}
 		}
-		c.k.pendingSets[s.Name] = true
+		c.pendingSets[s.Name] = true
 	}
 	if s.HasTimeout {
-		c.k.pendingTimeoutSet = true
+		c.pendingTimeoutSet = true
 		c.rec("add set %s %s id=%d anon=%v interval=%v timeout=true n=%d", s.Table.Name, s.Name, s.ID, s.Anonymous, s.Interval, len(vals))
 	} else {
 		c.rec("add set %s %s id=%d anon=%v interval=%v n=%d", s.Table.Name, s.Name, s.ID, s.Anonymous, s.Interval, len(vals))
@@ -218,6 +289,17 @@ func (c *fakeConn) SetAddElements(s *nft.Set, vals []nft.SetElement) error {
 		}
 		for _, fs := range t.sets {
 			if fs.set.Name == name {
+				if ch := c.k.liveUser(table, name); c.k.noLiveWrites && ch != "" {
+					c.k.liveRefills = append(c.k.liveRefills, fmt.Sprintf("%d elements added to live set %s (looked up by chain %s)", len(vs), name, ch))
+				}
+				for _, v := range vs {
+					if c.k.txDeleted[name][keyOf(v)] {
+						if c.k.txReadded[name] == nil {
+							c.k.txReadded[name] = map[string]bool{}
+						}
+						c.k.txReadded[name][keyOf(v)] = true
+					}
+				}
 				fs.add(c.k.now(), vs)
 				return nil
 			}
@@ -238,6 +320,15 @@ func (c *fakeConn) SetDeleteElements(s *nft.Set, vals []nft.SetElement) error {
 		}
 		for _, fs := range t.sets {
 			if fs.set.Name == name && !fs.set.Anonymous {
+				if ch := c.k.liveUser(table, name); c.k.noLiveWrites && ch != "" {
+					c.k.liveRefills = append(c.k.liveRefills, fmt.Sprintf("%d elements deleted from live set %s (looked up by chain %s)", len(vs), name, ch))
+				}
+				if c.k.txDeleted[name] == nil {
+					c.k.txDeleted[name] = map[string]bool{}
+				}
+				for _, v := range vs {
+					c.k.txDeleted[name][keyOf(v)] = true
+				}
 				return fs.del(c.k.now(), vs)
 			}
 		}
@@ -256,6 +347,11 @@ func (c *fakeConn) FlushSet(s *nft.Set) {
 		}
 		for _, fs := range t.sets {
 			if fs.set.Name == name && !fs.set.Anonymous {
+				// c.k.tables is the committed state while a batch is
+				// applied to its copy.
+				if ch := c.k.liveUser(table, name); ch != "" && len(fs.elems) > 0 {
+					c.k.liveRefills = append(c.k.liveRefills, fmt.Sprintf("flush set %s (looked up by chain %s)", name, ch))
+				}
 				fs.elems, fs.deadlines = nil, nil
 				return nil
 			}
@@ -393,7 +489,7 @@ func usesSet(r *nft.Rule, set string) bool {
 
 func (c *fakeConn) AddRule(r *nft.Rule) *nft.Rule {
 	for _, e := range r.Exprs {
-		if l, ok := e.(*expr.Lookup); ok && c.k.pendingSets[l.SetName] {
+		if l, ok := e.(*expr.Lookup); ok && c.pendingSets[l.SetName] {
 			c.k.sameTxLookups = append(c.k.sameTxLookups, fmt.Sprintf("chain %s looks up set %s", r.Chain.Name, l.SetName))
 		}
 	}
@@ -508,17 +604,17 @@ func (fs *fakeSet) collect(cutoff time.Time) {
 func (c *fakeConn) Flush() error {
 	c.rec("flush")
 	c.k.collect()
-	pending := c.k.pending
-	c.k.pending, c.k.pendingSets = nil, nil
-	defer func() { c.k.pendingTimeoutSet = false }()
+	pending := c.pending
+	c.pending, c.pendingSets = nil, nil
+	defer func() { c.pendingTimeoutSet = false }()
 	if c.k.beforeFlush != nil {
 		c.k.beforeFlush()
 	}
 	if c.k.failFlush != nil {
 		return c.k.failFlush
 	}
-	if c.k.rejectTimeouts && c.k.pendingTimeoutSet {
-		c.k.pendingTimeoutSet = false
+	if c.k.rejectTimeouts && c.pendingTimeoutSet {
+		c.pendingTimeoutSet = false
 		return fmt.Errorf("conn.Receive: %w", unix.EOPNOTSUPP)
 	}
 	// Transaction: apply to a deep copy, commit only on success.
@@ -526,9 +622,31 @@ func (c *fakeConn) Flush() error {
 	for n, t := range c.k.tables {
 		work[n] = t.clone()
 	}
+	c.k.txDeleted, c.k.txReadded = map[string]map[string]bool{}, map[string]map[string]bool{}
 	for _, f := range pending {
 		if err := f(work); err != nil {
 			return err
+		}
+	}
+	// All elements of a live set (more than one interval) deleted and
+	// added back: a flush and refill in all but name.
+	for tn, t := range c.k.tables {
+		for _, fs := range t.sets {
+			name := fs.set.Name
+			if fs.set.Anonymous || len(fs.elems) < 4 || len(c.k.txReadded[name]) == 0 {
+				continue
+			}
+			ch := c.k.liveUser(tn, name)
+			if ch == "" {
+				continue
+			}
+			all := true
+			for _, e := range fs.elems {
+				all = all && c.k.txReadded[name][keyOf(e)]
+			}
+			if all {
+				c.k.liveRefills = append(c.k.liveRefills, fmt.Sprintf("all %d elements of set %s deleted and re-added (looked up by chain %s)", len(fs.elems), name, ch))
+			}
 		}
 	}
 	for _, t := range work {

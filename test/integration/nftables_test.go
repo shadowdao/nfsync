@@ -14,8 +14,11 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/shadowdao/nfsync/internal/apply/nftables"
 	"github.com/shadowdao/nfsync/internal/ir"
@@ -191,6 +194,15 @@ func TestApplyAtomicOnKernelError(t *testing.T) {
 	mustApply(t, a, good)
 	before := nftCLI(t, ns, "-j", "list", "table", "inet", "nfsync")
 
+	// The errno each case must fail with. Kernels agree on these (4.18,
+	// 6.1, 6.8, 6.12, 7.3); only newer ones add extended-ack offsets and
+	// messages, so the error text is not compared.
+	wantErrno := map[string]syscall.Errno{
+		"jump to missing chain": syscall.ENOENT,
+		"v6 element in v4 set":  syscall.EINVAL,
+		"set over its size":     syscall.ENFILE,
+		"jump loop":             syscall.EMLINK,
+	}
 	bad := map[string]func(rs *ir.Ruleset){
 		"jump to missing chain": func(rs *ir.Ruleset) {
 			rs.Chains[1].Rules = append(rs.Chains[1].Rules[:1], append([]ir.Rule{{Verdict: ir.Jump, Target: "pol_missing"}}, rs.Chains[1].Rules[1:]...)...)
@@ -222,11 +234,18 @@ func TestApplyAtomicOnKernelError(t *testing.T) {
 				t.Fatal("Apply succeeded")
 			}
 			t.Logf("Apply error: %v", err)
+			var ae *nftables.ApplyError
+			if !errors.As(err, &ae) {
+				t.Errorf("Apply error is %T, want *nftables.ApplyError", err)
+			}
+			if !errors.Is(err, wantErrno[name]) {
+				t.Errorf("Apply error does not carry %v (%s)", wantErrno[name], unix.ErrnoName(wantErrno[name]))
+			}
 			if after := nftCLI(t, ns, "-j", "list", "table", "inet", "nfsync"); after != before {
 				t.Fatalf("table changed after failed apply:\nbefore %s\nafter  %s", before, after)
 			}
-			if g, _ := a.Generation(ctx); g != nftables.Fingerprint(good) {
-				t.Fatalf("generation changed: %q", g)
+			if g, err := a.Generation(ctx); err != nil || g != nftables.Fingerprint(good) {
+				t.Fatalf("generation after failed apply: %q, %v", g, err)
 			}
 			if a.LastGeneration() != nftables.Fingerprint(good) {
 				t.Fatalf("LastGeneration changed")
@@ -285,9 +304,13 @@ func TestReplaceIsAtomicForReaders(t *testing.T) {
 			}
 		}
 	}()
-	for i := 0; i < 100; i++ {
+	// At least 100 replaces, and more until the reader has completed
+	// enough reads: each read waits for commits in flight (commit barriers,
+	// see RulesetGen), so on slow hosts few reads fit between replaces.
+	replaces := 0
+	for ; replaces < 100 || (reads.Load() < 20 && replaces < 2000); replaces++ {
 		rs := rsA
-		if i%2 == 0 {
+		if replaces%2 == 0 {
 			rs = rsB
 		}
 		if err := a.Apply(ctx, rs); err != nil {
@@ -300,7 +323,7 @@ func TestReplaceIsAtomicForReaders(t *testing.T) {
 	}
 	close(stop)
 	wg.Wait()
-	t.Logf("%d concurrent reads during 100 replaces (%d retried out), %d inconsistent", reads.Load(), busy.Load(), bad.Load())
+	t.Logf("%d concurrent reads during %d replaces (%d retried out), %d inconsistent", reads.Load(), replaces, busy.Load(), bad.Load())
 	if bad.Load() > 0 {
 		t.Fatalf("reader saw inconsistent state: %v", firstBad.Load())
 	}
@@ -519,7 +542,7 @@ func testRevocation(t *testing.T, before, after *ir.Ruleset, mode string) {
 	applied := time.Now()
 	st := a.LastApplyStats()
 	t.Logf("apply took %v (mode %s, sets changed %v)", applied.Sub(start), st.Mode, st.ChangedSets)
-	if st.Mode != mode {
+	if st.Mode != mode && !(rebuildsOnly(t) && st.Mode == nftables.ModeFull) { // kernel < 5.0 rebuilds (D21)
 		t.Fatalf("apply mode %q (%s), want %q", st.Mode, st.Reason, mode)
 	}
 	time.Sleep(1500 * time.Millisecond)

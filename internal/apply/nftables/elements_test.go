@@ -85,7 +85,7 @@ func TestElementSyncBatchShape(t *testing.T) {
 	}, marker...))
 	if st.Mode != ModeElements || a.LastApplyMode() != ModeElements || st.Reason != "" ||
 		st.SetsChanged != 2 || !reflect.DeepEqual(st.ChangedSets, []string{"list_bad_v4", "list_bad_v6"}) ||
-		st.ElementsWritten != 2 || st.ElementsDeleted != 0 || st.RefilledSets != nil {
+		st.ElementsWritten != 2 || st.ElementsDeleted != 0 || st.RebuiltSets != nil {
 		t.Fatalf("stats %+v", st)
 	}
 
@@ -98,25 +98,35 @@ func TestElementSyncBatchShape(t *testing.T) {
 		"add elements nfsync list_bad_v4 n=2",    // zero end, 203.0.113.0
 		"add elements nfsync list_bad_v4 n=1",    // end 203.0.113.128
 	}, marker...))
-	if st.ElementsWritten != 3 || st.ElementsDeleted != 2 || st.RefilledSets != nil {
+	if st.ElementsWritten != 3 || st.ElementsDeleted != 2 || st.RebuiltSets != nil {
 		t.Fatalf("stats %+v", st)
 	}
 
-	// More interval changes than the set will hold: flush and refill.
+	// More interval changes than the set will hold: still a delta, never
+	// flush + refill (D19). Every old interval goes (198.51.100.0/24
+	// shrinks to /25), the two new ones come.
 	rs.Sets[2].Elements = pfx("192.0.2.0/24", "198.51.100.0/25")
 	st = apply(rs, append([]string{
-		"flush set nfsync list_bad_v4",
-		"add elements nfsync list_bad_v4 n=2",
-		"add elements nfsync list_bad_v4 n=2",
-		"add elements nfsync list_bad_v4 n=1", // 5 interval elements, incl. nft's leading end marker
+		"delete elements nfsync list_bad_v4 n=2", // 198.51.100.0, end 198.51.101.0
+		"delete elements nfsync list_bad_v4 n=2", // 203.0.113.0, end 203.0.113.128
+		"delete elements nfsync list_bad_v4 n=1", // 255.255.255.255 (no end)
+		"add elements nfsync list_bad_v4 n=2",    // 192.0.2.0, end 192.0.3.0
+		"add elements nfsync list_bad_v4 n=2",    // 198.51.100.0, end 198.51.100.128
 	}, marker...))
-	if st.ElementsWritten != 2 || st.ElementsDeleted != 0 || !reflect.DeepEqual(st.RefilledSets, []string{"list_bad_v4"}) {
+	if st.Mode != ModeElements || st.ElementsWritten != 5 || st.ElementsDeleted != 3 || st.RebuiltSets != nil {
 		t.Fatalf("stats %+v", st)
 	}
 
-	// Emptying a set: flush only.
+	// Emptying a set: its intervals and nft's leading zero end element are
+	// deleted; the set is not flushed.
 	rs.Sets[3].Elements = nil
-	apply(rs, append([]string{"flush set nfsync list_bad_v6"}, marker...))
+	st = apply(rs, append([]string{
+		"delete elements nfsync list_bad_v6 n=2",
+		"delete elements nfsync list_bad_v6 n=1",
+	}, marker...))
+	if st.Mode != ModeElements || st.ElementsWritten != 1 || st.ElementsDeleted != 1 {
+		t.Fatalf("stats %+v", st)
+	}
 }
 
 // checkElementsExact asserts that the fake kernel's named sets hold exactly
@@ -244,7 +254,7 @@ func TestElementSyncFallbacks(t *testing.T) {
 					k.failFlush = nil
 				}
 			}
-		}, mutate: func(rs *ir.Ruleset) { rs.Sets[2].Elements = pfx("198.51.100.0/24") }, reason: "element update failed: nftables: kernel rejected"},
+		}, mutate: func(rs *ir.Ruleset) { rs.Sets[2].Elements = pfx("198.51.100.0/24") }, reason: "element delta rejected by the kernel (nftables: kernel rejected"},
 		{name: "ruleset keeps changing", kernel: func(k *fakeKernel) {
 			// Every third generation read (the check right before the
 			// element batch is sent) sees a new generation.
@@ -256,10 +266,10 @@ func TestElementSyncFallbacks(t *testing.T) {
 			}
 		}, mutate: func(rs *ir.Ruleset) { rs.Sets[2].Elements = pfx("198.51.100.0/24") }, reason: "element update failed: ruleset changed between reading and writing",
 			check: func(t *testing.T, k *fakeKernel) {
-				// Element batches only: the full replace that follows
-				// refills the existing sets with flush set too.
+				// Element batches only (each rewrites the marker); the
+				// full replace that follows starts by flushing the chains.
 				calls := k.calls[:slices.Index(k.calls, "flush chain nfsync prerouting")]
-				if n := strings.Count(strings.Join(calls, "\n"), "flush set"); n != elementRetries {
+				if n := strings.Count(strings.Join(calls, "\n"), "flush chain nfsync nfsync_meta"); n != elementRetries {
 					t.Errorf("%d element batches built, want %d", n, elementRetries)
 				}
 			}},
@@ -285,8 +295,11 @@ func TestElementSyncFallbacks(t *testing.T) {
 			if st.Mode != ModeFull || !strings.Contains(st.Reason, tc.reason) {
 				t.Fatalf("mode %q reason %q, want full with %q", st.Mode, st.Reason, tc.reason)
 			}
-			if st.SetsChanged != len(rs.Sets) {
-				t.Errorf("SetsChanged %d", st.SetsChanged)
+			if st.SetsChanged != len(st.ChangedSets) || st.ElementsWritten < st.ElementsDeleted {
+				t.Errorf("stats %+v", st)
+			}
+			if strings.Contains(strings.Join(k.calls, "\n"), "flush set") {
+				t.Errorf("a set was flushed: %q", k.calls)
 			}
 			// The (last) batch is a full replace.
 			last := slices.Index(k.calls, "add chain nfsync prerouting base=true")
@@ -320,7 +333,7 @@ func TestElementSyncReplansAfterRace(t *testing.T) {
 		t.Fatalf("mode %q (%s)", a.LastApplyMode(), a.LastApplyStats().Reason)
 	}
 	// Only the second batch was flushed.
-	if c := strings.Count(strings.Join(k.calls, "\n"), "flush set nfsync list_bad_v4"); c != 2 || slices.Index(k.calls, "flush") != len(k.calls)-1 {
+	if c := strings.Count(strings.Join(k.calls, "\n"), "flush chain nfsync nfsync_meta"); c != 2 || slices.Index(k.calls, "flush") != len(k.calls)-1 {
 		t.Fatalf("calls %q", k.calls)
 	}
 	k.onRulesetGen = nil

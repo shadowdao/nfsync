@@ -134,14 +134,15 @@ func TestElementSyncFallsBackWhenMostElementsChange(t *testing.T) {
 		mode   string
 		reason string
 	}{
-		// list_bad_v4 holds 3000 of 5001 elements: rewriting it is 59.99%.
-		{name: "60% threshold 50", pct: 50, next: big(a2, b), mode: ModeFull, reason: "most elements changed (59%: the update writes 3000 of 5001 elements; threshold 50%)"},
-		{name: "60% threshold 70", pct: 70, next: big(a2, b), mode: ModeElements},
-		{name: "60% threshold 100", pct: 100, next: big(a2, b), mode: ModeElements},
-		// safe_ssh_v4 holds 2000 of 5001: 39.99%.
-		{name: "60% default (off)", next: big(a2, b), mode: ModeElements},
-		{name: "40% threshold 50", pct: 50, next: big(a1, manyV4([4]byte{12, 0, 0, 0}, 2000)), mode: ModeElements},
-		{name: "40% threshold 39", pct: 39, next: big(a1, manyV4([4]byte{12, 0, 0, 0}, 2000)), mode: ModeFull, reason: "most elements changed (39%"},
+		// list_bad_v4 holds 3000 of 5001 elements: replacing all of them is
+		// a delta of 3000 deletes + 3000 adds, 119.98%.
+		{name: "120% threshold 50", pct: 50, next: big(a2, b), mode: ModeFull, reason: "most elements changed (119%: the update writes 6000 of 5001 elements; threshold 50%)"},
+		{name: "120% threshold 99", pct: 99, next: big(a2, b), mode: ModeFull, reason: "most elements changed (119%"},
+		{name: "120% threshold 100", pct: 100, next: big(a2, b), mode: ModeElements},
+		{name: "120% default (off)", next: big(a2, b), mode: ModeElements},
+		// safe_ssh_v4 holds 2000 of 5001: replacing them is 79.98%.
+		{name: "80% threshold 80", pct: 80, next: big(a1, manyV4([4]byte{12, 0, 0, 0}, 2000)), mode: ModeElements},
+		{name: "80% threshold 79", pct: 79, next: big(a1, manyV4([4]byte{12, 0, 0, 0}, 2000)), mode: ModeFull, reason: "most elements changed (79%"},
 		// One element changed in the big set: a delta of two intervals
 		// (decision D17), far below any threshold.
 		{name: "one element", pct: 1, next: big(append(slices.Clone(a1[1:]), netip.MustParsePrefix("100.66.0.1/32")), b), mode: ModeElements},

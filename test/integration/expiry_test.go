@@ -59,7 +59,10 @@ func TestElementTimeoutExpiresInKernel(t *testing.T) {
 	expectMode(t, a, nftables.ModeFull)
 	listed := nftCLI(t, tp.server, "list", "set", "inet", "nfsync", "list_web_deny_v4")
 	t.Logf("set after apply:\n%s", listed)
-	if !strings.Contains(listed, "flags interval,timeout") || !strings.Contains(listed, clientB.String()+" timeout 2s9") {
+	// The timeout is relative to start: "2s9xxms" unless the apply itself
+	// was slow (~240 ms seen on EL8/arm64), so only the whole seconds are
+	// checked.
+	if !strings.Contains(listed, "flags interval,timeout") || !strings.Contains(listed, clientB.String()+" timeout 2s") {
 		t.Fatal("set has no element timeouts")
 	}
 	expectReach(t, tp, clientB, serverV4, policyPort, false)

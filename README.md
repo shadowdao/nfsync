@@ -82,6 +82,17 @@ nfsync ships like Terraform: a single statically linked binary with no runtime d
 to the kernel over netlink, so even the `nft` tool is optional. Supported: Ubuntu 20.04+, Debian 11+,
 Amazon Linux 2023+, AlmaLinux 8+, Rocky Linux 8+, on `amd64` and `arm64`. It needs `CAP_NET_ADMIN`.
 
+Minimum kernel: 4.18 (EL8). Every feature works there; the integration suite runs on EL8 (4.18),
+EL9 (5.14), Debian 12 (6.1), Ubuntu 22.04/24.04 and Debian 13. Differences on older kernels:
+
+| Feature | 4.18 (EL8) | 5.x and later |
+| --- | --- | --- |
+| Consistent read-back of the table (drift check, self-check, element-update planning) | yes | yes |
+| List updates | the changed set is rebuilt (~135–160 ms for 50k IPv4 + 10k IPv6 entries, measured on 7.3 with the 4.18 path forced; rule counters reset); unchanged lists are not touched | written as deltas (only the changed entries; ~20 ms for one entry in 50k) |
+| Per-element timeouts for expiring list entries | yes; removed by the set's garbage collector, up to ~1 s late | yes; millisecond precision |
+| Revocation: conntrack flows and local sockets (`SOCK_DESTROY`) | yes | yes |
+| Kernel error detail when a ruleset is rejected | errno only | errno plus the kernel's message |
+
 Download from the [GitHub releases](https://github.com/shadowdao/nfsync/releases) and verify the
 checksums' signature with the release signing key
 ([`docs/release-signing-key.asc`](docs/release-signing-key.asc), fingerprint

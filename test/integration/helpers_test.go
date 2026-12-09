@@ -175,7 +175,65 @@ func newTopology(t *testing.T) *topology {
 		cli.run(t, "ip", "addr", "add", a.String()+"/64", "dev", vc, "nodad")
 	}
 	cli.run(t, "ip", "link", "set", vc, "up")
+	waitLinkReady(t, srv, vs)
+	waitLinkReady(t, cli, vc)
 	return &topology{server: srv, client: cli}
+}
+
+// waitLinkReady waits until dev in ns is operationally up and has its real
+// qdisc attached. A veth end brought up before its peer has no carrier, so
+// the kernel defers attaching its qdisc (dev_activate) to the asynchronous
+// linkwatch worker; until then the device has the noop qdisc, which drops
+// every packet. A test that dials right after setup can then lose the ARP
+// reply from the server end: the client's SYN waits in its ARP queue until
+// the 1s ARP retry, past the 700ms dial timeout of reachable, and the port
+// looks blocked although no firewall is loaded. Measured on EC2 without
+// this wait: 6 of 30 fresh topologies on Debian 12 (6.1) and 1 of 30 on
+// Rocky 8 (4.18) failed the first dial (client TCP OutSegs=1, server
+// InSegs=0); with it, none did. It is timing, not kernel-specific.
+func waitLinkReady(t *testing.T, ns *netns, dev string) {
+	t.Helper()
+	start := time.Now()
+	var first, out string
+	polls := 0
+	for {
+		polls++
+		var err error
+		out, err = ns.exec("ip", "-o", "link", "show", "dev", dev)
+		if err != nil {
+			t.Fatalf("[%s] ip link show %s: %v\n%s", ns.name, dev, err, out)
+		}
+		out = strings.TrimSpace(out)
+		if first == "" {
+			first = out
+		}
+		if strings.Contains(out, ",LOWER_UP") && strings.Contains(out, " state UP ") && !strings.Contains(out, " qdisc noop ") {
+			break
+		}
+		if time.Since(start) > 5*time.Second {
+			t.Fatalf("[%s] %s not ready after 5s: %s", ns.name, dev, out)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if polls > 1 {
+		t.Logf("[%s] %s ready after %v (was: %s)", ns.name, dev, time.Since(start).Round(time.Millisecond), linkSummary(first))
+	}
+}
+
+// linkSummary keeps the flags, qdisc and state fields of an `ip -o link`
+// line.
+func linkSummary(line string) string {
+	f := strings.Fields(line)
+	var keep []string
+	for i, w := range f {
+		switch {
+		case strings.HasPrefix(w, "<"):
+			keep = append(keep, w)
+		case (w == "qdisc" || w == "state") && i+1 < len(f):
+			keep = append(keep, w+" "+f[i+1])
+		}
+	}
+	return strings.Join(keep, " ")
 }
 
 // applier returns an applier bound to the server namespace (o.NetNSFd is
@@ -427,4 +485,18 @@ func stripCounters(s string) string {
 		b.WriteString("\n")
 	}
 	return b.String()
+}
+
+// kernelMajor returns the running kernel's major version.
+func kernelMajor(t *testing.T) int {
+	t.Helper()
+	b, err := os.ReadFile("/proc/sys/kernel/osrelease")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var major int
+	if _, err := fmt.Sscanf(string(b), "%d.", &major); err != nil {
+		t.Fatalf("kernel release %q: %v", b, err)
+	}
+	return major
 }

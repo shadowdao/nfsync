@@ -8,22 +8,28 @@ import (
 	"time"
 
 	nft "github.com/google/nftables"
+	"golang.org/x/sys/unix"
 
 	"github.com/shadowdao/nfsync/internal/ir"
 )
 
-// Element deltas (spec decision D17).
+// Element deltas (spec decisions D17, D19).
 //
-// A changed set is written in one of two ways, inside the element path's
-// single transaction:
+// A changed set that a rule references is only ever written as a delta:
+// delete the intervals that disappear, then add the intervals that are new.
+// An interval is identified by its exact bounds (its start element and,
+// unless it reaches the top of the key space, its end element), as the
+// kernel holds them; an interval whose bounds or expiry changed is deleted
+// and added again. Intervals present in both the kernel and the desired set
+// are not touched.
 //
-//   - delta: delete the intervals that disappear, then add the intervals
-//     that are new. An interval is identified by its exact bounds (its
-//     start element and, unless it reaches the top of the key space, its
-//     end element), as the kernel holds them; an interval whose bounds or
-//     expiry changed is deleted and added again. Intervals present in both
-//     the kernel and the desired set are not touched.
-//   - refill: flush the set and add every element (decision D6).
+// A set referenced by a rule is never flushed and refilled (decision D6's
+// original shape), whatever the size of the change: on kernels 5.14-6.12
+// (D19), flushing an in-use interval set and refilling it in one
+// transaction let ~4.5% of the packets of an address that every state
+// denies through (TestDiagLeak shapes A and B), while deltas (shapes J, K)
+// never did on any kernel measured. A delta of every interval of a 50k set
+// costs about what a refill did (~60 ms vs ~80 ms on 7.3/amd64).
 //
 // The old intervals come from the plan's source: the remembered ruleset
 // (memory planning, exact: compile writes one interval per prefix) or the
@@ -33,39 +39,77 @@ import (
 // exactly the elements compile emits for the desired prefixes, so the
 // remembered state stays exact.
 //
-// A set is refilled instead of delta-updated when
+// A delta is not possible, and the set is rebuilt instead (setDelta.rebuild:
+// a full replace builds it under a staging name in a transaction of its
+// own, switches the rules to it and deletes the old set, see replace.go),
+// when
 //
-//   - the delta would write more intervals (deletes + adds) than the set
-//     will hold: refilling is then no more work (deltaMaxRatio);
 //   - it has elements with timeouts that expired, or expire within
 //     deltaExpiryGuard, or did so recently: the kernel may still hold an
 //     expired element (removed by its garbage collector, not at the
-//     deadline), which a delete would not find and an add would collide
-//     with, while a flush removes it;
+//     deadline), which a delete would not find and an add of the same key
+//     would be silently ignored for (or collide with), while a set created
+//     afresh holds neither;
 //   - the kernel read-back shows timed-out elements not collected yet;
-//   - the kernel rejected the delta batch (applyElements retries the same
-//     plan with every changed set refilled).
+//   - the kernel rejected the delta batch, e.g. ENOENT for an element
+//     removed by hand behind the marker (applyElements then rebuilds every
+//     changed set).
 //
-// Both shapes leave the set's old contents active for the datapath until
+// The delta leaves the set's old contents active for the datapath until
 // the transaction commits (nf_tables generation masks): deleted elements
 // become inactive and added ones active in the next generation only.
 // TestDiagLeak (shapes J and K) and TestDatapathNeverOpensDuringUpdates
-// ("small deltas") check this against packets.
+// ("small deltas", "element updates") check this against packets.
+//
+// An expiry change deletes and re-adds the same interval (same keys) in one
+// batch. That is kept: the same-key boundary churn of J and "small deltas"
+// (the always-denied address's own /32 re-added with a new expiry, and its
+// interval's end key deleted and re-added as it is merged and split) never
+// let a packet through on any kernel measured (5.14-7.3), whereas routing
+// every expiry change to a rebuild would turn a routine update into a full
+// replace.
+
+// Kernels before 5.0 (spec decision D21). On EL8's 4.18, element deltas
+// next to a live address let 1-2 of ~25,000 packets of an always-denied
+// address through in half the runs of TestDatapathNeverOpensDuringUpdates
+// "small deltas" (consistent with a packet-path rbtree lookup that steps
+// over elements of an uncommitted transaction, fixed upstream by
+// "nft_set_rbtree: skip elements in transaction from packet path"), while
+// the staged rebuild (TestDiagLeak G) never leaked. So below 5.0 a set a
+// rule references is never written to at all: every set whose elements
+// change is rebuilt staged, in the element path and in a full replace
+// (Applier.deltaSafe). A set whose elements did not change is not touched,
+// so a no-op stays a no-op.
+
+// deltaPolicy reports whether element deltas may be written to sets in use
+// on the kernel release rel (`uname -r`): 5.0 or later. A release that does
+// not parse counts as older (the staged rebuild is safe everywhere).
+func deltaPolicy(rel string) bool {
+	var major, minor int
+	if n, _ := fmt.Sscanf(rel, "%d.%d", &major, &minor); n < 1 {
+		return false
+	}
+	return major >= 5
+}
+
+// kernelRelease returns the running kernel's release ("" if unknown).
+func kernelRelease() string {
+	var u unix.Utsname
+	if err := unix.Uname(&u); err != nil {
+		return ""
+	}
+	return unix.ByteSliceToString(u.Release[:])
+}
+
+// noDeltaWhy is the reason a changed set is rebuilt on a kernel before 5.0.
+func noDeltaWhy(rel string) string {
+	return fmt.Sprintf("kernel %s < 5.0: element deltas not leak-safe, rebuilding", rel)
+}
 
 // deltaExpiryGuard: see the list above. The kernel collects expired
 // elements of interval sets about once a second; the guard leaves a wide
 // margin for a busy or slow host.
 const deltaExpiryGuard = 10 * time.Second
-
-// deltaMaxRatio: a set is delta-updated only when deletes + adds (in
-// intervals) are at most deltaMaxRatio times the number of intervals the set
-// will hold. A refill writes that many intervals plus a flush, so beyond
-// this a delta cannot be much cheaper. Measured (TestElementSyncTiming,
-// 50k-interval set, kernel 7.3, amd64): a delta of 50k interval changes
-// took ~60 ms, a refill ~80 ms; so a delta stays cheaper a bit past the
-// threshold; 1 errs towards the refill, the simpler and long-proven batch
-// (decision D6).
-const deltaMaxRatio = 1
 
 // interval is one interval of an address set with its absolute expiry
 // (zero: permanent). Keys are kept in arrays so that planning a delta for a
@@ -149,10 +193,10 @@ func needsZeroEnd(ivs []interval) bool { return len(ivs) > 0 && !isZero(ivs[0].f
 
 // setDelta is how one changed set is written.
 type setDelta struct {
-	// refill: flush the set and add all its elements; why says what ruled
-	// out a delta.
-	refill bool
-	why    string
+	// rebuild: no delta is possible; the set must be rebuilt under a
+	// staging name (replace.go). why says what ruled out a delta.
+	rebuild bool
+	why     string
 	// del and add are the elements to delete and to add (deletes are sent
 	// first); delN and addN count them in intervals.
 	del, add   []nft.SetElement
@@ -160,9 +204,10 @@ type setDelta struct {
 }
 
 // written is the number of intervals the set's update writes (see
-// ApplyStats.ElementsWritten).
+// ApplyStats.ElementsWritten; a rebuild writes the set twice, counted once
+// here).
 func (d setDelta) written(s ir.Set) int {
-	if d.refill {
+	if d.rebuild {
 		return len(s.Elements)
 	}
 	return d.delN + d.addN
@@ -175,14 +220,14 @@ func (d setDelta) written(s ir.Set) int {
 // to (compile's).
 func planSetDelta(cur, want ir.Set, info *kernelInfo, tolerance time.Duration, now time.Time) setDelta {
 	if why := info.noDelta[cur.Name]; why != "" {
-		return setDelta{refill: true, why: why}
+		return setDelta{rebuild: true, why: why}
 	}
 	if info.kernelSets == nil {
 		return planPrefixDelta(cur, want, info.expires[cur.Name], tolerance, now)
 	}
 	old, oldZero, why := kernelIntervals(info.kernelSets[cur.Name], info.readAt)
 	if why != "" {
-		return setDelta{refill: true, why: why}
+		return setDelta{rebuild: true, why: why}
 	}
 	return planDelta(old, oldZero, want, tolerance, now)
 }
@@ -224,7 +269,7 @@ func planPrefixDelta(cur, want ir.Set, curExp map[netip.Prefix]time.Time, tolera
 		}
 	}
 	zeroStart := func(ps []netip.Prefix) bool { return len(ps) > 0 && !ps[0].Masked().Addr().IsUnspecified() }
-	return encodeDelta(gone, adds, zeroStart(old), zeroStart(nw), len(nw), want.Family, now)
+	return encodeDelta(gone, adds, zeroStart(old), zeroStart(nw), want.Family, now)
 }
 
 // planDelta computes the delta from old (the set as the kernel holds it,
@@ -262,17 +307,13 @@ func planDelta(old []interval, oldZero bool, want ir.Set, tolerance time.Duratio
 			j++
 		}
 	}
-	return encodeDelta(gone, adds, oldZero, needsZeroEnd(nw), len(nw), want.Family, now)
+	return encodeDelta(gone, adds, oldZero, needsZeroEnd(nw), want.Family, now)
 }
 
-// encodeDelta turns the intervals to delete and to add into elements, or
-// into a refill when the change is too large (deltaMaxRatio for a set of
-// size intervals). oldZero / wantZero: the leading zero end element is in
-// the kernel / wanted.
-func encodeDelta(gone, adds []interval, oldZero, wantZero bool, size int, fam ir.Family, now time.Time) setDelta {
-	if ops := len(gone) + len(adds); ops > deltaMaxRatio*size {
-		return setDelta{refill: true, why: fmt.Sprintf("%d interval changes for %d intervals", ops, size)}
-	}
+// encodeDelta turns the intervals to delete and to add into elements,
+// whatever their number (D19: never flush and refill). oldZero / wantZero:
+// the leading zero end element is in the kernel / wanted.
+func encodeDelta(gone, adds []interval, oldZero, wantZero bool, fam ir.Family, now time.Time) setDelta {
 	d := setDelta{delN: len(gone), addN: len(adds)}
 	zero := make([]byte, familyKeyLen(fam))
 	if !oldZero && wantZero {
@@ -331,8 +372,9 @@ func kernelIntervals(ks *kernelSet, readAt time.Time) ([]interval, bool, string)
 	return ivs, ks.zeroEnd, ""
 }
 
-// memNoDelta reports, for the view of m at now, the sets that must not be
-// delta-updated because of element expiry (see the list at the top).
+// noDelta reports, for the view of m at now, the sets that must not be
+// delta-updated because of element expiry (see the list at the top): they
+// are rebuilt instead.
 func (m *memState) noDelta(now time.Time) map[string]string {
 	var out map[string]string
 	mark := func(name, why string) {
@@ -359,16 +401,14 @@ func (m *memState) noDelta(now time.Time) map[string]string {
 
 // carryGarbage records, in m (the state just applied), until when each set
 // may still hold expired elements the kernel has not collected: sets that
-// were neither flushed nor created by the apply keep prev's record, and
-// gain one for elements of prev that expired by now (prev is what the
-// kernel held when the apply was planned from memory). Sets in suspect
-// (the kernel read-back showed uncollected elements) are marked from now.
+// were not created afresh by the apply (st.fresh: new sets and rebuilt
+// ones) keep prev's record, and gain one for elements of prev that expired
+// by now (prev is what the kernel held when the apply was planned from
+// memory). Sets in suspect (the kernel read-back showed uncollected
+// elements) are marked from now.
 func (m *memState) carryGarbage(prev *memState, st ApplyStats, suspect []string, now time.Time) {
-	if st.Mode == ModeFull {
-		return // every set was flushed or created
-	}
 	flushed := map[string]bool{}
-	for _, n := range st.RefilledSets {
+	for _, n := range st.fresh {
 		flushed[n] = true
 	}
 	mark := func(name string, until time.Time) {

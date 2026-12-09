@@ -1,11 +1,14 @@
 package nftables
 
 import (
+	"errors"
 	"fmt"
+	"net/netip"
 	"strings"
 	"time"
 
 	nft "github.com/google/nftables"
+	"golang.org/x/sys/unix"
 
 	"github.com/shadowdao/nfsync/internal/ir"
 )
@@ -32,18 +35,32 @@ import (
 //
 //  1. create: every desired set that does not exist yet, with its elements.
 //     Nothing references them, so the datapath is unaffected.
-//  2. swap: flush every chain, refill the desired sets that already existed
-//     (flush set + add elements), delete the sets and chains that are no
-//     longer wanted, and add the chains and rules. The table and a base
-//     chain whose hook is unchanged are kept (re-registering a hook is not
-//     needed, so it is not done).
+//  2. swap: flush every chain, update the desired sets that already existed
+//     by delta (delete the intervals that disappear, add the new ones; a
+//     set whose elements are unchanged is not touched), delete the sets and
+//     chains that are no longer wanted, and add the chains and rules. The
+//     table and a base chain whose hook is unchanged are kept
+//     (re-registering a hook is not needed, so it is not done).
 //
-// A set whose properties change (key type, size, timeout flag, comment)
-// cannot be refilled in place and nftables cannot rename sets, so it is
-// rebuilt under a staging name first: steps 1-2 with the staging name, then
-// steps 1-2 again with the final name (step 2 then deletes the staging set
-// and writes no elements). Between the two rounds the kernel enforces the
-// new ruleset under the staging name.
+// An existing set is never flushed and refilled while rules reference it
+// (spec decision D19: on kernels 5.14-6.12 that let packets through, see
+// delta.go). The deltas are planned against the table state the element
+// path's plan read (memory or kernel; see planElements), and only if the
+// kernel's ruleset generation has not moved since: the generation is
+// checked before each transaction that writes a delta, and a race, or a
+// delta the kernel rejects, restarts the replace without known contents.
+//
+// An existing set is rebuilt instead when its properties change (key type,
+// size, timeout flag, comment), when its contents are not known (no plan,
+// or a stale one), or when no delta is possible (expired elements the
+// kernel may still hold, a rejected delta; delta.go). nftables cannot
+// rename sets, so it is rebuilt under a staging name first: steps 1-2 with
+// the staging name, then steps 1-2 again with the final name (step 2 then
+// deletes the staging set and writes no elements). Between the two rounds
+// the kernel enforces the new ruleset under the staging name. The set is
+// created and filled in a transaction of its own each time and rules switch
+// to it in the next one: TestDiagLeak shape G, which never let a packet
+// through on any kernel measured (D16, D19).
 //
 // Objects nfsync never creates (flowtables, stateful objects) are left in
 // place: with every rule replaced by nfsync's, nothing references them, so
@@ -104,8 +121,8 @@ func readInventory(c Conn, t *nft.Table) (inventory, error) {
 	return inv, nil
 }
 
-// reusable reports whether the existing set have can be refilled in place
-// to become want.
+// reusable reports whether the existing set have can be kept (and updated
+// by delta) to become want.
 func (inv inventory) reusable(want *nft.Set) bool {
 	have := inv.sets[want.Name]
 	if have == nil {
@@ -128,50 +145,161 @@ func sameHook(have, want *nft.Chain) bool {
 // replaceStats is what a full replace did.
 type replaceStats struct {
 	transactions int
+	// written, deleted: see ApplyStats.ElementsWritten / ElementsDeleted.
+	written, deleted int
+	// changed: sets written (created, rebuilt or delta-updated); rebuilt:
+	// existing sets rebuilt under a staging name; fresh: sets created
+	// under their final name (new or rebuilt). Each in ruleset order.
+	changed, rebuilt, fresh []string
+	// retried says why the replace was restarted without known contents
+	// ("" if it was not).
+	retried string
 }
 
 // fullReplace makes table rs.Table equal to rs (see the comment at the top
-// of this file). gen is rs's fingerprint.
-func (a *Applier) fullReplace(c Conn, rs *ir.Ruleset, gen string, now time.Time) (replaceStats, error) {
-	var st replaceStats
-	inv, err := readInventory(c, &nft.Table{Name: rs.Table, Family: nft.TableFamilyINet})
+// of this file). gen is rs's fingerprint. obs is the table state the
+// element path planned against (nil: unknown) and rebuild the existing sets
+// that must be rebuilt whatever obs says.
+func (a *Applier) fullReplace(c Conn, rs *ir.Ruleset, gen string, now time.Time, obs *observed, rebuild map[string]string) (replaceStats, error) {
+	st, err := a.replaceOnce(c, rs, gen, now, obs, rebuild)
+	var ae *ApplyError
+	if err != nil && st.deltas && (errors.As(err, &ae) && (errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTEMPTY)) || errors.Is(err, errRaced)) {
+		// The deltas were planned against a state the kernel no longer
+		// holds (ENOENT: an element to delete is not there; a missing
+		// jump target gives ENOENT too, and then the retry fails the same
+		// way) or that moved since, or the kernel refused a valid delta
+		// (ENOTEMPTY: EL8's 4.18 interval backend reports a false overlap
+		// depending on the set's history, spec D20; the intervals nfsync
+		// writes never overlap). Rebuild every existing set instead.
+		// Other rejections would fail again and are not retried.
+		st2, err2 := a.replaceOnce(c, rs, gen, now, nil, nil)
+		st2.transactions += st.transactions
+		st2.retried = err.Error()
+		return st2.replaceStats, err2
+	}
+	return st.replaceStats, err
+}
+
+// onceStats is replaceStats plus whether the attempt wrote deltas.
+type onceStats struct {
+	replaceStats
+	deltas bool
+}
+
+func (a *Applier) replaceOnce(c Conn, rs *ir.Ruleset, gen string, now time.Time, obs *observed, rebuild map[string]string) (onceStats, error) {
+	var st onceStats
+	t := &nft.Table{Name: rs.Table, Family: nft.TableFamilyINet}
+	inv, rgen, err := snapshotGen(c, func() (inventory, error) { return readInventory(c, t) })
 	if err != nil {
 		return st, fmt.Errorf("nftables: %w", err)
+	}
+	if obs != nil && obs.rulesetGen != rgen {
+		obs = nil // stale
 	}
 	p, err := compile(rs, gen, now)
 	if err != nil {
 		return st, fmt.Errorf("nftables: %w", err)
 	}
+	want := Normalize(rs)
+	expires := make(map[string]map[netip.Prefix]time.Time, len(rs.Sets))
+	for _, s := range rs.Sets {
+		expires[s.Name] = s.Expires
+	}
 	rename := map[string]string{}
+	deltas := map[string]setDelta{}
+	for _, s := range want.Sets {
+		sp := p.set(s.Name)
+		if inv.sets[s.Name] == nil {
+			continue // created in step 1
+		}
+		if why := rebuild[s.Name]; why != "" || !inv.reusable(sp.set) {
+			rename[s.Name] = stagingName(s.Name, inv)
+			continue
+		}
+		s.Expires = expires[s.Name]
+		d, changed := obs.setUpdate(s, now)
+		switch {
+		case !changed:
+		case d.rebuild || !a.deltaSafe: // no delta possible, or kernel < 5.0 (D21)
+			rename[s.Name] = stagingName(s.Name, inv)
+		default:
+			deltas[s.Name] = d
+		}
+	}
+	st.deltas = len(deltas) > 0
 	for _, sp := range p.sets {
-		if inv.sets[sp.set.Name] != nil && !inv.reusable(sp.set) {
-			rename[sp.set.Name] = stagingName(sp.set.Name, inv)
+		name := sp.set.Name
+		switch {
+		case rename[name] != "":
+			st.rebuilt = append(st.rebuilt, name)
+			st.changed = append(st.changed, name)
+			st.written += 2 * len(sp.prefixes)
+		case inv.sets[name] == nil:
+			st.changed = append(st.changed, name)
+			st.written += len(sp.prefixes)
+		case hasKey(deltas, name):
+			st.changed = append(st.changed, name)
+			st.written += deltas[name].delN + deltas[name].addN
+			st.deleted += deltas[name].delN
+		}
+		if rename[name] != "" || inv.sets[name] == nil {
+			st.fresh = append(st.fresh, name)
 		}
 	}
-	rewrite := true
-	if len(rename) > 0 {
-		staged := renameSets(rs, rename)
-		sp, err := compile(staged, Fingerprint(staged), now)
-		if err != nil {
-			return st, fmt.Errorf("nftables: %w", err)
-		}
-		if err := a.replaceRound(c, sp, inv, true, &st); err != nil {
-			return st, err
-		}
-		if inv, err = readInventory(c, p.table); err != nil {
-			return st, fmt.Errorf("nftables: %w", err)
-		}
-		// Every set kept from the staged round already holds its elements.
-		rewrite = false
+	if len(rename) == 0 {
+		return st, a.replaceRound(c, p, inv, deltas, rgen, &st.replaceStats)
 	}
-	return st, a.replaceRound(c, p, inv, rewrite, &st)
+	staged := renameSets(rs, rename)
+	sp, err := compile(staged, Fingerprint(staged), now)
+	if err != nil {
+		return st, fmt.Errorf("nftables: %w", err)
+	}
+	if err := a.replaceRound(c, sp, inv, deltas, rgen, &st.replaceStats); err != nil {
+		return st, err
+	}
+	if inv, err = readInventory(c, p.table); err != nil {
+		return st, fmt.Errorf("nftables: %w", err)
+	}
+	// Every set kept from the staged round already holds its elements.
+	return st, a.replaceRound(c, p, inv, nil, 0, &st.replaceStats)
+}
+
+func hasKey[V any](m map[string]V, k string) bool {
+	_, ok := m[k]
+	return ok
+}
+
+// set returns the program of the set named name.
+func (p *program) set(name string) *setProgram {
+	for i := range p.sets {
+		if p.sets[i].set.Name == name {
+			return &p.sets[i]
+		}
+	}
+	panic("nftables: no set " + name + " in program")
 }
 
 // replaceRound runs steps 1 (create the missing sets) and 2 (swap) for p.
-// Existing sets must be reusable for p. rewrite says whether existing sets
-// are refilled; sets created in step 1 never are.
-func (a *Applier) replaceRound(c Conn, p *program, inv inventory, rewrite bool, st *replaceStats) error {
+// Existing sets must be reusable for p; those in deltas are updated by
+// their delta in step 2, the others are not written. With deltas, the
+// kernel's ruleset generation must still be rgen before step 1 and must not
+// move between steps 1 and 2 (errRaced otherwise; checked before each
+// batch is built, so a failed check leaves nothing queued).
+func (a *Applier) replaceRound(c Conn, p *program, inv inventory, deltas map[string]setDelta, rgen uint32, st *replaceStats) error {
 	perMsg := a.opts.ElementsPerMessage
+	check := func() error {
+		if len(deltas) == 0 {
+			return nil
+		}
+		g, err := c.RulesetGen()
+		if err != nil {
+			return fmt.Errorf("nftables: ruleset generation: %w", err)
+		}
+		if g != rgen {
+			return errRaced
+		}
+		return nil
+	}
 	created := map[string]bool{}
 	for _, sp := range p.sets {
 		if inv.sets[sp.set.Name] == nil {
@@ -179,6 +307,9 @@ func (a *Applier) replaceRound(c Conn, p *program, inv inventory, rewrite bool, 
 		}
 	}
 	if len(created) > 0 {
+		if err := check(); err != nil {
+			return err
+		}
 		c.AddTable(p.table)
 		for i := range p.sets {
 			sp := &p.sets[i]
@@ -196,9 +327,25 @@ func (a *Applier) replaceRound(c Conn, p *program, inv inventory, rewrite bool, 
 			return &ApplyError{Table: p.table.Name, Err: err}
 		}
 		st.transactions++
+		if len(deltas) > 0 {
+			// The generation our own commit produced: step 2's deltas are
+			// still valid only if it does not move again.
+			g, err := c.RulesetGen()
+			if err != nil {
+				return fmt.Errorf("nftables: ruleset generation: %w", err)
+			}
+			rgen = g
+		}
 	}
 
-	// Step 2: swap.
+	// Step 2: swap. The generation is checked before anything is queued
+	// (a failed check must not leave a half-built batch on c). If it
+	// fails, the sets step 1 created (unreferenced) are deleted again, so
+	// a failed replace leaves the table as it was.
+	if err := check(); err != nil {
+		dropCreated(c, p.table, created)
+		return err
+	}
 	c.AddTable(p.table)
 	want := map[string]*nft.Chain{}
 	for _, ch := range p.chains {
@@ -224,15 +371,11 @@ func (a *Applier) replaceRound(c Conn, p *program, inv inventory, rewrite bool, 
 		}
 		c.DelChain(&nft.Chain{Name: ch.Name, Table: p.table})
 	}
-	if rewrite {
-		for i := range p.sets {
-			sp := &p.sets[i]
-			if created[sp.set.Name] {
-				continue
-			}
-			c.FlushSet(sp.set)
-			if err := addElements(c, sp, perMsg); err != nil {
-				return err
+	for i := range p.sets {
+		sp := &p.sets[i]
+		if d, ok := deltas[sp.set.Name]; ok && !created[sp.set.Name] {
+			if err := enqueueDelta(c, sp.set, d, perMsg); err != nil {
+				return fmt.Errorf("nftables: building batch: %w", err)
 			}
 		}
 	}
@@ -240,10 +383,24 @@ func (a *Applier) replaceRound(c Conn, p *program, inv inventory, rewrite bool, 
 		return fmt.Errorf("nftables: building batch: %w", err)
 	}
 	if err := c.Flush(); err != nil {
+		dropCreated(c, p.table, created)
 		return &ApplyError{Table: p.table.Name, Err: err}
 	}
 	st.transactions++
 	return nil
+}
+
+// dropCreated deletes the sets a round's step 1 created when its step 2
+// failed (best effort: nothing references them, and a later replace
+// deletes any set it does not want anyway).
+func dropCreated(c Conn, t *nft.Table, created map[string]bool) {
+	if len(created) == 0 {
+		return
+	}
+	for name := range created {
+		c.DelSet(&nft.Set{Name: name, Table: t})
+	}
+	_ = c.Flush()
 }
 
 func addElements(c Conn, sp *setProgram, perMsg int) error {
