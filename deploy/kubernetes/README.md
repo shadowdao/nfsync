@@ -27,7 +27,7 @@ my-cluster/
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
-  - github.com/shadowdao/nfsync//deploy/kubernetes?ref=v0.1.1   # or a local path
+  - github.com/shadowdao/nfsync//deploy/kubernetes?ref=v0.2.0   # or a local path
 configMapGenerator:
   - name: nfsync-agent
     namespace: nfsync
@@ -36,7 +36,7 @@ configMapGenerator:
       - agent.json
 images:
   - name: ghcr.io/shadowdao/nfsync
-    newTag: 0.1.1                                                # better: digest: sha256:...
+    newTag: 0.2.0                                                # better: digest: sha256:...
 # Canary first: only nodes labelled nfsync=canary (remove the patch afterwards).
 patches:
   - target: { kind: DaemonSet, name: nfsync }

@@ -6,9 +6,9 @@ All notable changes to nfsync are recorded here. The format follows
 manifest format, agent settings or command-line interface; such changes are listed under
 **Changed** with migration notes.
 
-## [Unreleased]
+## [0.2.0] - 2026-12-09
 
-Planned as 0.2.0. Fixes and options from the pre-pilot code review in
+Fixes and options from the pre-pilot code review in
 [issue #1](https://github.com/shadowdao/nfsync/issues/1) (Consul servers and Envoy gateways in AWS
 auto-scaling groups), structured log events and drop logging. New guide:
 [docs/operations.md](docs/operations.md).
@@ -164,6 +164,6 @@ Tested on Ubuntu 22.04/24.04, Debian 12/13, Amazon Linux 2023, AlmaLinux and Roc
 on amd64 and arm64 (kernels 4.18, 5.14, 6.1, 6.8, 6.12, 6.18, 7.0). See the README for per-kernel
 differences.
 
-[Unreleased]: https://github.com/shadowdao/nfsync/compare/v0.1.1...HEAD
+[0.2.0]: https://github.com/shadowdao/nfsync/releases/tag/v0.2.0
 [0.1.1]: https://github.com/shadowdao/nfsync/releases/tag/v0.1.1
 [0.1.0]: https://github.com/shadowdao/nfsync/releases/tag/v0.1.0

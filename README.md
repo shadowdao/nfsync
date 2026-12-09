@@ -105,7 +105,7 @@ checksums' signature with the release signing key
 `997F 4330 460F BB04 B967  FF0E 5F40 5008 8E14 57E9`):
 
 ```sh
-v=0.1.1 arch=amd64                                       # or arm64
+v=0.2.0 arch=amd64                                       # or arm64
 base=https://github.com/shadowdao/nfsync/releases/download/v$v
 curl -fLO "$base/nfsync_${v}_linux_${arch}.zip"
 curl -fLO "$base/nfsync_${v}_SHA256SUMS"
@@ -135,7 +135,7 @@ distroless, for filter mode on Kubernetes nodes (a DaemonSet with host networkin
 host (`--network host --cap-add NET_ADMIN`):
 
 ```sh
-docker pull ghcr.io/shadowdao/nfsync:0.1.1
+docker pull ghcr.io/shadowdao/nfsync:0.2.0
 kubectl apply -k deploy/kubernetes/       # after editing deploy/kubernetes/agent.json, see below
 ```
 
