@@ -575,6 +575,7 @@ echo 'net.netfilter.nf_conntrack_max = 262144' > /etc/sysctl.d/90-nfsync-proxy.c
 modprobe nf_conntrack && sysctl --system >/dev/null
 
 systemctl daemon-reload
+systemctl stop haproxy                 # Debian/Ubuntu start it with the stock config; a reload keeps that
 systemctl enable haproxy               # fails to start until nfsync has written a config: fine
 systemctl enable --now nfsync-baseline.service nfsync.service
 ```

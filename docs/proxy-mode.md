@@ -83,6 +83,14 @@ or safe-list rule on that port.
    empty, or files there are merged into nfsync's config.
    Enable HAProxy; until nfsync has written a config it fails to start, which is fine: the reload
    command (`systemctl reload-or-restart haproxy`) starts it on the first apply.
+
+   **If HAProxy is already running** (Debian and Ubuntu start it with the stock config when the
+   package is installed), stop it after `systemctl daemon-reload`:
+   `systemctl stop haproxy`. A reload never switches to the new `CONFIG`: HAProxy's master process
+   re-executes with the arguments it was started with, so it would keep serving
+   `/etc/haproxy/haproxy.cfg`. nfsync detects this (its listeners don't accept connections after
+   the reload), rolls back and reports the error, but proxy mode stays unhealthy until HAProxy is
+   restarted.
 3. Configure the agent with `mode: "proxy"` (below), the load balancer health-check safe-list entry,
    and run `nfsync-baseline.service` + `nfsync.service` as in filter mode, plus the proxy drop-in:
 
@@ -90,13 +98,14 @@ or safe-list rule on that port.
    install -D -m 0644 packaging/systemd/nfsync.service.d/proxy.conf \
        /etc/systemd/system/nfsync.service.d/proxy.conf
    systemctl daemon-reload
+   systemctl stop haproxy     # if it is running with the stock config (see step 2)
    ```
 
    `nfsync.service` is sandboxed for filter mode (`ProtectSystem=strict`); the drop-in creates
    `/etc/haproxy/nfsync` and makes it writable. If you change `proxy.config_dir`, change the
    drop-in's two paths too. Nothing else is needed for the default reload command: `systemctl`
    from the sandboxed service (root, only `CAP_NET_ADMIN`) can reload HAProxy. Tested on Amazon
-   Linux 2023, Ubuntu 24.04, Debian 12 and Rocky Linux 9. `haproxy -c` and a custom
+   Linux 2023, Ubuntu 22.04 and 24.04, Debian 12 and 13, and Rocky Linux 9. `haproxy -c` and a custom
    `reload_command` inherit the sandbox (read-only file system except `state_dir` and
    `config_dir`, `SystemCallFilter=@system-service`, `MemoryDenyWriteExecute=yes`, no other
    capabilities): a command that needs more must go through systemd or get a drop-in that loosens
