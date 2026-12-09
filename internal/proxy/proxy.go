@@ -502,3 +502,10 @@ func (p *Proxy) Shutdown(ctx context.Context) {
 
 // Active returns the number of open connections.
 func (p *Proxy) Active() int { return p.conns.len() }
+
+// ActiveByListener returns the open connections per listener.
+func (p *Proxy) ActiveByListener() map[string]int {
+	out := map[string]int{}
+	p.conns.each(func(c *conn) { out[c.listener]++ })
+	return out
+}

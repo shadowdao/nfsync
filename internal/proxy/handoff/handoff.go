@@ -107,6 +107,10 @@ type Config struct {
 	Proxy Proxy `json:"proxy"`
 	// Lists holds every list a listener names.
 	Lists map[string]List `json:"lists,omitempty"`
+	// NoRevoke is set when the agent restores a previous config (rollback):
+	// the proxy then closes no established connections for this change
+	// (D14: rolled-back changes never revoke).
+	NoRevoke bool `json:"no_revoke,omitempty"`
 }
 
 // Local is the part of agent.json the proxy enforces.
