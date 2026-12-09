@@ -779,7 +779,7 @@ access, and debug through `/status`.
 
 ## Sizing
 
-HAProxy in TCP mode does very little per byte: it splices data between two sockets. On the instance
+HAProxy in TCP mode does very little per byte: it copies data between two sockets. On the instance
 sizes below, CPU is rarely the first limit. These are:
 
 1. **Network bandwidth.** Every byte crosses the proxy host twice (client side and service side).

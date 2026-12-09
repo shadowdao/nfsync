@@ -1,5 +1,9 @@
 # Proxy mode
 
+> **Deprecated HAProxy integration.** HAProxy will be replaced by a proxy built into nfsync
+> (`nfsync proxy`) in 0.3.0; see the [design note](design/builtin-proxy.md). The manifest's `proxy`
+> stanza stays compatible. This page describes the current HAProxy-based implementation.
+
 Proxy mode (`mode: "proxy"`) is for services that cannot run the nfsync agent themselves: managed
 databases, appliances, legacy hosts, anything you can't install software on. A small fleet of
 **proxy hosts** runs nfsync plus HAProxy in front of them. nfsync filters the clients with nftables,
