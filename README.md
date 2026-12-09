@@ -153,6 +153,7 @@ nfsync status                                               # what the running a
 - [Writing and publishing a config](docs/publishing.md): manifest, lists, signing, publish order.
 - [Proxy mode](docs/proxy-mode.md): nfsync + HAProxy in front of services that can't run the agent
   (topology, PROXY protocol, the `proxy` stanza, failure behaviour, UDP).
+  - [On AWS: NLB → proxy hosts → service](docs/aws-nlb-proxy.md): client IP, health checks, Terraform, sizing, costs, WAF
 - [Design specification](nfsync-spec.md)
 
 ## Commands

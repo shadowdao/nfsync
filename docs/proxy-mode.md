@@ -8,6 +8,7 @@ manifest. If the protected system can run the agent, use filter mode on it inste
 has one less hop.
 
 Design notes: [spec section 14](../nfsync-spec.md#14-proxy-mode-option-2-later) and decision D18.
+Deploying on AWS (NLB, Auto Scaling group, sizing, costs): [aws-nlb-proxy.md](aws-nlb-proxy.md).
 
 ## Topology
 
