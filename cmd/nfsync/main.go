@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/shadowdao/nfsync/internal/apply"
+	"github.com/shadowdao/nfsync/internal/apply/haproxy"
 	"github.com/shadowdao/nfsync/internal/apply/nftables"
 	"github.com/shadowdao/nfsync/internal/config"
 	"github.com/shadowdao/nfsync/internal/lists"
@@ -46,7 +47,7 @@ Agent:
 
 Authoring:
   nfsync validate [--strict] <config.json>                offline manifest validation
-  nfsync render [--config ...] <config.json>              print the nft ruleset (dry run)
+  nfsync render [--config ...] [--proxy] <config.json>    print the nft ruleset or haproxy.cfg (dry run)
   nfsync keygen --key-id ID --out FILE                    new ed25519 signing key
   nfsync sign --key FILE <config.json>                    write <config.json>.sig
   nfsync hash <list-file>...                              sha256 of list files
@@ -111,7 +112,7 @@ func agentFlags(fs *flag.FlagSet) (cfgPath *string, get func() config.AgentFlags
 	cfgPath = fs.String("config", config.DefaultConfigPath, "agent config file")
 	var f config.AgentFlags
 	fs.StringVar(&f.Environment, "environment", "", "environment name (must match the manifest)")
-	fs.StringVar(&f.Mode, "mode", "", "agent mode (filter)")
+	fs.StringVar(&f.Mode, "mode", "", "agent mode: filter|proxy (proxy: also apply the manifest's proxy stanza to HAProxy)")
 	fs.StringVar(&f.Backend, "backend", "", "firewall backend (nftables)")
 	fs.StringVar(&f.SourceType, "source-type", "", "file|http|s3|consul (default: inferred from --source-url)")
 	fs.StringVar(&f.SourceURL, "source-url", "", "config source base URL or directory")
@@ -129,12 +130,16 @@ func agentFlags(fs *flag.FlagSet) (cfgPath *string, get func() config.AgentFlags
 	fs.StringVar(&f.Listen, "listen", "", "status listen address")
 	fs.StringVar(&f.RollbackCommand, "rollback-command", "", "self-check command after structural changes (JSON array or words)")
 	fs.StringVar(&f.RevocationMethods, "revocation-methods", "", "allowed revocation methods: rules,conntrack,sockets")
+	fs.StringVar(&f.ProxyHAProxyBin, "proxy-haproxy-bin", "", "proxy mode: haproxy executable for config checks (default haproxy)")
+	fs.StringVar(&f.ProxyConfigDir, "proxy-config-dir", "", "proxy mode: directory for rendered HAProxy configs (default /etc/haproxy/nfsync)")
+	fs.StringVar(&f.ProxyReloadCommand, "proxy-reload-command", "", "proxy mode: HAProxy reload command (JSON array or words; default systemctl reload-or-restart haproxy)")
 	var pathStyle, failOpen, force, revoke optBool
 	fs.Var(&revoke, "revocation-enabled", "kill established flows of newly blocked addresses (true|false)")
 	fs.Var(&pathStyle, "source-path-style", "s3 path-style addressing (true|false)")
 	fs.Var(&failOpen, "allow-fail-open", "honor on_failure: open from the manifest (true|false)")
 	fs.Var(&force, "force-version", "allow applying a lower manifest version (true|false)")
-	var srcTimeout, interval, drift, rbWindow, rbInterval, rbCmdTimeout optDuration
+	var srcTimeout, interval, drift, rbWindow, rbInterval, rbCmdTimeout, proxyTimeout optDuration
+	fs.Var(&proxyTimeout, "proxy-check-timeout", "proxy mode: timeout for haproxy -c, each reload and the listener check (default 10s)")
 	fs.Var(&srcTimeout, "source-timeout", "per-fetch timeout (e.g. 30s)")
 	fs.Var(&interval, "interval", "pull interval (e.g. 60s); watch: max time between reconciles (default 5m)")
 	fs.Var(&drift, "drift-check-interval", "kernel table drift check interval")
@@ -155,6 +160,7 @@ func agentFlags(fs *flag.FlagSet) (cfgPath *string, get func() config.AgentFlags
 		out.RollbackWindow, out.RollbackCheckInterval, out.RollbackCommandTimeout = rbWindow.p, rbInterval.p, rbCmdTimeout.p
 		out.JitterPercent, out.AllowlistShrinkPercent = jitter.p, shrink.p
 		out.RevocationEnabled, out.RevocationMaxConntrackPercent = revoke.p, ctPercent.p
+		out.ProxyCheckTimeout = proxyTimeout.p
 		out.PublicKeys, out.SafeList = keys, safe
 		return out
 	}
@@ -286,6 +292,19 @@ func buildAgent(cfg *config.AgentConfig, log *slog.Logger, withSource bool, mods
 	return a, rep, nil
 }
 
+// newProxyApplier returns the HAProxy applier for mode "proxy", or nil.
+func newProxyApplier(cfg *config.AgentConfig, log *slog.Logger) (reconcile.ProxyApplier, error) {
+	if cfg.Mode != config.ModeProxy {
+		return nil, nil
+	}
+	timeout := config.DefaultProxyCheckTimeout
+	if cfg.Proxy.CheckTimeout != nil {
+		timeout = cfg.Proxy.CheckTimeout.Duration
+	}
+	return haproxy.New(haproxy.Options{Bin: cfg.Proxy.HAProxyBin, Dir: cfg.Proxy.ConfigDir,
+		ReloadCommand: cfg.Proxy.ReloadCommand, CheckTimeout: timeout, Log: log})
+}
+
 func newApplier(cfg *config.AgentConfig) (apply.Applier, error) {
 	switch cfg.Backend {
 	case "", config.BackendNftables:
@@ -343,12 +362,21 @@ func cmdRun(args []string) error {
 	// Revocation (spec 8): probe the kill layers once at startup.
 	rev := revoke.New(revoke.Options{Settings: cfg.Revocation, Log: log})
 	rev.Probe()
+	// Proxy mode (spec 14, D18): HAProxy is driven by run only;
+	// apply-baseline leaves it alone.
+	proxy, err := newProxyApplier(cfg, log)
+	if err != nil {
+		return err
+	}
 	var mainSource source.Source
 	a, rep, err := buildAgent(cfg, log, true, func(d *reconcile.Deps) {
 		if !*once {
 			d.HealthCheck = selfHealthCheck(cfg.Listen)
 		}
 		d.Revoker = rev
+		if proxy != nil {
+			d.Proxy = proxy
+		}
 		mainSource = d.Source
 	})
 	if err != nil {
@@ -555,6 +583,7 @@ func cmdRender(args []string) error {
 	fs := flag.NewFlagSet("render", flag.ExitOnError)
 	cfgPath, get := agentFlags(fs)
 	baseline := fs.Bool("baseline", false, "render the baseline instead of a manifest")
+	proxy := fs.Bool("proxy", false, "print the HAProxy config (haproxy.cfg and ACL files) of the manifest's proxy stanza instead")
 	fs.Parse(args)
 	cfg, err := loadConfig(*cfgPath, get())
 	if err != nil {
@@ -569,7 +598,7 @@ func cmdRender(args []string) error {
 		return nil
 	}
 	if fs.NArg() != 1 {
-		return errors.New("usage: nfsync render [--config ...] <config.json> | --baseline")
+		return errors.New("usage: nfsync render [--config ...] [--proxy] <config.json> | --baseline")
 	}
 	path := fs.Arg(0)
 	data, err := os.ReadFile(path)
@@ -600,6 +629,29 @@ func cmdRender(args []string) error {
 		for _, p := range m.Filter.Policies {
 			in.Policies = append(in.Policies, render.PolicyInput{Policy: p, State: render.Enforcing})
 		}
+	}
+	if *proxy {
+		if m.Proxy == nil {
+			return errors.New("the manifest has no proxy stanza")
+		}
+		ls := map[string]lists.List{}
+		for name, l := range in.Lists {
+			ls[name] = l.Unexpired(time.Now())
+		}
+		c, err := haproxy.Render(haproxy.Input{Proxy: m.Proxy, Lists: ls})
+		if err != nil {
+			return err
+		}
+		// haproxy.cfg first, then the ACL files, each under a header line.
+		fmt.Printf("# ==> %s <==\n", haproxy.ConfigFile)
+		os.Stdout.Write(c.Files[haproxy.ConfigFile])
+		for _, p := range c.Paths() {
+			if p != haproxy.ConfigFile {
+				fmt.Printf("\n# ==> %s <==\n", p)
+				os.Stdout.Write(c.Files[p])
+			}
+		}
+		return nil
 	}
 	rs, err := render.Render(in)
 	if err != nil {

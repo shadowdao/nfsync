@@ -68,6 +68,7 @@ project/
 | `expires_in` | no | Manifest lifetime from the build time, as a Go duration. Default `168h` (7 days). Rebuild and publish well before it runs out. |
 | `policies` | yes | Exactly the manifest's [policies](#policies), copied unchanged. |
 | `lists` | yes | List name → `file` (relative to the project directory) and an optional `source` (a [per-list source](sources/README.md#per-list-sources), copied into the manifest). |
+| `proxy` | no | Exactly the manifest's [proxy stanza](#proxy-stanza), copied unchanged and validated (errors and warnings carry the project file and the `proxy.` path). |
 | `$schema` | no | Ignored; for editors. |
 
 Parsing is strict like the manifest's: unknown or duplicate keys and wrong types are errors with their
@@ -133,14 +134,15 @@ nfsync diff <old> <new> [--format text|markdown|json] [--max-prefixes 50] [--exi
 `consul://`, with the same s3 and `--consul-*` flags as `build`). It prints the version, environment and expiry of both sides, policies
 added, removed or changed (field by field: `ports`, `mode`, `allow`, `deny`, `on_failure`,
 `max_staleness`, `revocation`), and per list whether it was added, removed or changed, with the added
-and removed prefixes (at most `--max-prefixes` of each per list in text and markdown; JSON has all).
+and removed prefixes (at most `--max-prefixes` of each per list in text and markdown; JSON has all),
+and proxy listeners, backends and timeouts added, removed or changed (field by field).
 If `old` has no `config.json` yet, everything is shown as added.
 
 Prefixes are compared exactly: if `10.0.0.0/24` becomes `10.0.0.0/25`, the diff shows the /24 removed
 and the /25 added.
 
-`--format markdown` is meant for a pull request comment. `--exit-code` exits 1 when policies, lists or
-the environment differ (a new version or expiry alone does not count); otherwise `diff` exits 0 unless
+`--format markdown` is meant for a pull request comment. `--exit-code` exits 1 when policies, lists,
+the proxy stanza or the environment differ (a new version or expiry alone does not count); otherwise `diff` exits 0 unless
 it fails.
 
 ### `nfsync publish`
@@ -375,6 +377,7 @@ Put an `expires=<time>` token in an entry's trailing comment to make it temporar
 | `environment` | yes | Must equal the agent's `environment`. Use one per fleet (`prod`, `staging`, ...). |
 | `expires` | yes | RFC 3339 time. Agents refuse the manifest after it. Re-publish before it passes (a week is typical, with a daily CI publish). |
 | `filter` | no | Policies and lists. |
+| `proxy` | no | HAProxy listeners and backends for agents in [proxy mode](proxy-mode.md); ignored by agents in filter mode. See [below](#proxy-stanza). |
 
 ### Policies
 
@@ -419,6 +422,36 @@ killed connections. See [agent configuration](agent-config.md#revocation).
 | `ref` | Path relative to the source base (no leading `/`, no `..`). |
 | `sha256` | Lowercase hex sha256 of the file's exact bytes. |
 | `source` | Optional base location for this list only; see [per-list sources](sources/README.md#per-list-sources). |
+
+### Proxy stanza
+
+Only for agents in `mode: "proxy"` (nfsync + HAProxy in front of services that can't run the agent;
+filter-mode agents ignore the stanza, proxy-mode agents reject a manifest without one). It is
+hashed separately from `filter` and covered by the same signature:
+
+```json
+"proxy": {
+  "listeners": [
+    { "name": "web", "port": 443, "backend": "app" },
+    { "name": "via-cdn", "port": 8443, "backend": "app", "accept_proxy": true,
+      "allow": ["partners"], "deny": ["blocklist-abuse"] }
+  ],
+  "backends": [
+    { "name": "app", "balance": "leastconn",
+      "servers": [ { "name": "app-1", "address": "10.0.1.10:443" }, { "name": "app-2", "address": "app-2.internal:443" } ] }
+  ],
+  "timeouts": { "connect": "5s", "client": "10m", "server": "10m" }
+}
+```
+
+Listeners are TCP only (`mode: "http"` and `"udp"` are rejected with an explanation). Clients are
+filtered by the `filter` policies on the listener ports; `allow`/`deny` on a listener name lists from
+`filter.lists` that HAProxy enforces on the PROXY-protocol client address of an `accept_proxy`
+listener. Validation checks names, ports (one listener per port and address), backend and list
+references and server addresses, and warns about listener ports no filter policy covers and about
+`accept_proxy` listeners without lists. Every field and the failure behaviour are in
+[proxy-mode.md](proxy-mode.md#the-proxy-stanza); `nfsync render --proxy config.json` prints the
+resulting `haproxy.cfg`.
 
 Unknown fields anywhere are errors, reported with their path (for example
 `filter.policies[1].modee: unknown field (did you mean "mode"?)`). Agents also reject manifests that

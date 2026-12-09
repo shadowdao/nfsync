@@ -57,6 +57,10 @@ type Deps struct {
 	// Revoker, if set, kills established flows of newly blocked sources
 	// after an apply (spec section 8). Nil: rules only.
 	Revoker Revoker
+	// Proxy, if set and Config.Mode is "proxy", applies the manifest's
+	// proxy stanza to HAProxy (spec 14, D18; see proxy.go). Nil (e.g.
+	// apply-baseline) leaves HAProxy alone.
+	Proxy ProxyApplier
 }
 
 // Revoker is the revocation layer (implemented by revoke.Revoker).
@@ -106,7 +110,9 @@ func New(d Deps) *Agent {
 	if d.Log == nil {
 		d.Log = slog.Default()
 	}
-	return &Agent{d: d}
+	a := &Agent{d: d}
+	a.initProxyStatus()
+	return a
 }
 
 func (a *Agent) manifestName() string {
@@ -152,8 +158,14 @@ func (a *Agent) LoadLastKnownGood(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("last-known-good: %w", err)
 	}
-	if err := a.enforceLocked(ctx, des); err != nil {
-		return fmt.Errorf("last-known-good: %w", err)
+	if err := a.enforceLocked(ctx, des, false); err != nil {
+		var perr *proxyError
+		if !errors.As(err, &perr) {
+			return fmt.Errorf("last-known-good: %w", err)
+		}
+		// The filter is enforced; HAProxy is retried on the next pass.
+		a.d.Log.Error("last-known-good: proxy config not applied", "err", err)
+		a.d.Reporter.SetError(err)
 	}
 	a.generation = b.Generation
 	a.d.Log.Info("applied last-known-good", "version", des.manifest.Version)
@@ -198,7 +210,7 @@ func (a *Agent) reconcilePass(ctx context.Context) error {
 	// Skipped when shutting down.
 	if a.current != nil && ctx.Err() == nil {
 		before := a.view
-		if serr := a.enforceLocked(ctx, a.current); serr != nil {
+		if serr := a.enforceLocked(ctx, a.current, false); serr != nil {
 			a.d.Log.Error("re-enforce failed", "err", serr)
 			a.d.Reporter.SetError(serr)
 			if err == nil {
@@ -258,7 +270,13 @@ func (a *Agent) reconcileLocked(ctx context.Context) error {
 	}
 	a.markSourceOK()
 	prev := a.saveLocked()
-	if err := a.enforceLocked(ctx, des); err != nil {
+	if err := a.enforceLocked(ctx, des, true); err != nil {
+		var perr *proxyError
+		if errors.As(err, &perr) {
+			// HAProxy restored its previous config; undo the nftables
+			// side too, so neither half of the manifest stays (D18).
+			return a.rollbackLocked(ctx, prev, des, sha, etag, err)
+		}
 		return err
 	}
 	if w := a.rollbackWindow(); w > 0 && a.structuralChange(prev.applied) {
@@ -329,6 +347,9 @@ func (a *Agent) verifyNew(ctx context.Context, data, sig []byte) (*desired, erro
 	m, err := config.ParseManifest(data)
 	if err != nil {
 		return nil, fmt.Errorf("manifest: %w", err)
+	}
+	if a.d.Config.Mode == config.ModeProxy && m.Proxy == nil {
+		return nil, errors.New("manifest: proxy: the agent is in mode \"proxy\" but the manifest has no proxy stanza")
 	}
 	warnings, err := config.ValidateManifest(m, config.ValidateOptions{
 		Environment:   a.d.Config.Environment,
@@ -480,8 +501,13 @@ func (a *Agent) checkLists(des *desired) error {
 }
 
 // enforceLocked renders des with the current policy states (staleness) and
-// applies it if it differs from what the kernel has.
-func (a *Agent) enforceLocked(ctx context.Context, des *desired) error {
+// applies it if it differs from what the kernel has. In proxy mode it then
+// applies des's proxy stanza (see proxy.go). With strict, a proxy config
+// that does not render or validate is an error before anything is applied;
+// otherwise it is only reported and the filter is applied anyway. A proxy
+// failure after the ruleset was applied is returned as *proxyError, with
+// des already current.
+func (a *Agent) enforceLocked(ctx context.Context, des *desired, strict bool) error {
 	in, statuses, enforcement := a.renderInput(des)
 	rs, err := render.Render(in)
 	if err != nil {
@@ -489,6 +515,10 @@ func (a *Agent) enforceLocked(ctx context.Context, des *desired) error {
 	}
 	if err := a.d.Applier.Validate(ctx, rs); err != nil {
 		return fmt.Errorf("validate ruleset: %w", err)
+	}
+	pc, err := a.prepareProxy(ctx, des, in.Lists, strict)
+	if err != nil {
+		return err
 	}
 	if !sameRuleset(a.applied, rs) {
 		if err := a.applyLocked(ctx, rs); err != nil {
@@ -524,7 +554,7 @@ func (a *Agent) enforceLocked(ctx context.Context, des *desired) error {
 			s.LastApplyMode = mode
 		}
 	})
-	return nil
+	return a.applyProxy(ctx, des, pc)
 }
 
 func (a *Agent) applyLocked(ctx context.Context, rs *ir.Ruleset) error {

@@ -78,6 +78,7 @@ func TestSchemaAgreesWithParser(t *testing.T) {
 		valid bool
 	}{
 		{"manifest_valid.json", ms, true},
+		{"manifest_proxy.json", ms, true},
 		{"manifest_unknown_fields.json", ms, false},
 		{"manifest_safe_list.json", ms, false},
 		{"manifest_newer_schema.json", ms, false},

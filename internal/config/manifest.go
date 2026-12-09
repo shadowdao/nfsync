@@ -141,7 +141,9 @@ type ValidateOptions struct {
 // two policies (or two entries of one policy) claim the same protocol/port
 // including overlapping ranges, on_failure values (and fail-open permission),
 // max_staleness positive, revocation methods and max_kills, list sha256 is 64
-// lowercase hex, list ref is a non-empty relative path without "..".
+// lowercase hex, list ref is a non-empty relative path without "..", and the
+// proxy stanza (see validateProxy: names, ports, backend and list
+// references, server addresses, tcp-only listeners).
 //
 // Checks that need list contents are in ValidateListSizes and WarnDenyAll.
 func ValidateManifest(m *Manifest, opts ValidateOptions) (warnings []string, err error) {
@@ -157,6 +159,9 @@ func ValidateManifest(m *Manifest, opts ValidateOptions) (warnings []string, err
 		errs.addf("expires", nil, "manifest expired at %s", m.Expires.Format(time.RFC3339))
 	}
 
+	used := map[string]bool{}
+	warnings = append(warnings, validateProxy(m, used, &errs)...)
+
 	f := m.Filter
 	if f == nil {
 		warnings = append(warnings, "filter: no filter stanza; only the safe list and essentials will be enforced")
@@ -166,7 +171,6 @@ func ValidateManifest(m *Manifest, opts ValidateOptions) (warnings []string, err
 		warnings = append(warnings, "filter.policies: no policies defined")
 	}
 
-	used := map[string]bool{}
 	names := map[string]int{}
 	type claim struct {
 		r      PortRange
@@ -294,7 +298,7 @@ func ValidateManifest(m *Manifest, opts ValidateOptions) (warnings []string, err
 			errs.add(lp+".ref", msg, nil)
 		}
 		if !used[ln] {
-			warnings = append(warnings, lp+": list is not referenced by any policy")
+			warnings = append(warnings, lp+": list is not referenced by any policy or proxy listener")
 		}
 	}
 	return warnings, errs.err()
@@ -324,9 +328,12 @@ func checkRef(ref string) string {
 //
 //   - An allow_listed policy whose allow lists are all empty is rejected
 //     (it would lock everyone out of its ports).
-//   - A list used as an allow list by any policy that shrinks by more than
-//     shrinkPercent percent versus last applied is rejected. shrinkPercent
-//     0 disables the check. Lists only used for deny are not checked.
+//   - A proxy listener whose allow lists are all empty is rejected (HAProxy
+//     would reject every client).
+//   - A list used as an allow list by any policy or listener that shrinks
+//     by more than shrinkPercent percent versus last applied is rejected.
+//     shrinkPercent 0 disables the check. Lists only used for deny are not
+//     checked.
 //
 // A list referenced by a policy but missing from sizes is an error. Callers
 // that want an explicit override simply do not call this function.
@@ -357,6 +364,27 @@ func ValidateListSizes(m *Manifest, sizes map[string]int, last map[string]int, s
 		if p.Mode == PolicyAllowListed && known && total == 0 {
 			errs.addf(joinIndex("filter.policies", i)+".allow", nil,
 				"allow_listed policy %q has only empty allow lists; this would block all access to its ports", p.Name)
+		}
+	}
+	if m.Proxy != nil {
+		for i, l := range m.Proxy.Listeners {
+			if len(l.Allow) == 0 {
+				continue
+			}
+			total, known := 0, true
+			for _, ln := range l.Allow {
+				allowLists[ln] = true
+				n, ok := sizes[ln]
+				if !ok {
+					known = false
+					continue
+				}
+				total += n
+			}
+			if known && total == 0 {
+				errs.addf(joinIndex("proxy.listeners", i)+".allow", nil,
+					"listener %q has only empty allow lists; HAProxy would reject every client", l.Name)
+			}
 		}
 	}
 	if shrinkPercent > 0 {

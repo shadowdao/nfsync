@@ -51,6 +51,7 @@ type fixture struct {
 	rep     *report.Reporter
 	store   *state.Store
 	agent   *Agent
+	proxy   *fakeProxy // nil unless a proxy-mode test sets it
 	now     time.Time
 	version uint64
 }
@@ -96,9 +97,13 @@ func (f *fixture) newAgent() {
 	}
 	f.store = st
 	f.rep = report.New("test")
-	f.agent = New(Deps{Config: f.cfg, Source: file.New(f.srcDir), Applier: f.app, Store: st,
+	d := Deps{Config: f.cfg, Source: file.New(f.srcDir), Applier: f.app, Store: st,
 		Verifier: v, Reporter: f.rep, Now: func() time.Time { return f.now },
-		Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+		Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	if f.proxy != nil { // proxy_test.go
+		d.Proxy = f.proxy
+	}
+	f.agent = New(d)
 }
 
 func (f *fixture) writeFile(rel string, data []byte) {

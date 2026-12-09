@@ -36,7 +36,16 @@ const (
 	DefaultMaxConntrackPercent = 20
 	// DefaultMaxKills is a policy's revocation.max_kills when unset (D7).
 	DefaultMaxKills = 5000
+	// Proxy mode (D18).
+	DefaultHAProxyBin        = "haproxy"
+	DefaultProxyConfigDir    = "/etc/haproxy/nfsync"
+	DefaultProxyCheckTimeout = 10 * time.Second
 )
+
+// DefaultProxyReloadCommand is proxy.reload_command. reload-or-restart
+// (rather than reload) also starts HAProxy when it is not running yet, e.g.
+// on first boot before any config existed.
+var DefaultProxyReloadCommand = []string{"systemctl", "reload-or-restart", "haproxy"}
 
 // DefaultWatchInterval is trigger.interval for the watch trigger: the
 // blocking query wait and the longest time between two reconciles.
@@ -96,6 +105,11 @@ type AgentFlags struct {
 	RevocationEnabled             *bool  // --revocation-enabled
 	RevocationMethods             string // --revocation-methods, comma-separated
 	RevocationMaxConntrackPercent *int   // --revocation-max-conntrack-percent
+	ProxyHAProxyBin               string // --proxy-haproxy-bin
+	ProxyConfigDir                string // --proxy-config-dir
+	// ProxyReloadCommand: JSON array or space-separated words (--proxy-reload-command).
+	ProxyReloadCommand string
+	ProxyCheckTimeout  *time.Duration // --proxy-check-timeout
 	// PublicKeys: each "key_id:base64-public-key" (--public-key, repeatable).
 	PublicKeys []string
 	// SafeList: each in the safe-list spec format of ParseSafeListSpec
@@ -124,7 +138,7 @@ type AgentFlags struct {
 // Environment variables (all optional):
 //
 //	NFSYNC_ENVIRONMENT               environment
-//	NFSYNC_MODE                      mode ("filter")
+//	NFSYNC_MODE                      mode ("filter" | "proxy")
 //	NFSYNC_BACKEND                   backend ("nftables")
 //	NFSYNC_SOURCE_TYPE               source.type ("file" | "http" | "s3" | "consul")
 //	NFSYNC_SOURCE_URL                source.url
@@ -161,6 +175,11 @@ type AgentFlags struct {
 //	                                 ("rules,conntrack,sockets")
 //	NFSYNC_REVOCATION_MAX_CONNTRACK_PERCENT
 //	                                 revocation.max_conntrack_percent (0-100)
+//	NFSYNC_PROXY_HAPROXY_BIN         proxy.haproxy_bin
+//	NFSYNC_PROXY_CONFIG_DIR          proxy.config_dir
+//	NFSYNC_PROXY_RELOAD_COMMAND      proxy.reload_command (JSON array or words,
+//	                                 like NFSYNC_ROLLBACK_COMMAND)
+//	NFSYNC_PROXY_CHECK_TIMEOUT       proxy.check_timeout (Go duration)
 //
 // An empty variable counts as unset. The consul source also reads the
 // standard Consul variables CONSUL_HTTP_TOKEN, CONSUL_HTTP_TOKEN_FILE and
@@ -336,6 +355,17 @@ func applyEnv(c *AgentConfig, env map[string]string, errs *Errors) []safeOrigin 
 		}
 	}
 	integer("NFSYNC_REVOCATION_MAX_CONNTRACK_PERCENT", &c.Revocation.MaxConntrackPercent)
+	str("NFSYNC_PROXY_HAPROXY_BIN", &c.Proxy.HAProxyBin)
+	str("NFSYNC_PROXY_CONFIG_DIR", &c.Proxy.ConfigDir)
+	dur("NFSYNC_PROXY_CHECK_TIMEOUT", &c.Proxy.CheckTimeout)
+	if v, ok := get("NFSYNC_PROXY_RELOAD_COMMAND"); ok {
+		argv, err := parseCommandSpec(v)
+		if err != nil {
+			errs.add(loc("NFSYNC_PROXY_RELOAD_COMMAND"), err.Error(), nil)
+		} else {
+			c.Proxy.ReloadCommand = argv
+		}
+	}
 
 	if v, ok := get("NFSYNC_PUBLIC_KEYS"); ok {
 		keys, err := parsePublicKeySpecs(strings.Split(v, ","), loc("NFSYNC_PUBLIC_KEYS"))
@@ -424,6 +454,17 @@ func applyFlags(c *AgentConfig, f AgentFlags, errs *Errors) []safeOrigin {
 	}
 	if f.RevocationMaxConntrackPercent != nil {
 		c.Revocation.MaxConntrackPercent = new(*f.RevocationMaxConntrackPercent)
+	}
+	str(f.ProxyHAProxyBin, &c.Proxy.HAProxyBin)
+	str(f.ProxyConfigDir, &c.Proxy.ConfigDir)
+	dur(f.ProxyCheckTimeout, &c.Proxy.CheckTimeout, "--proxy-check-timeout")
+	if f.ProxyReloadCommand != "" {
+		argv, err := parseCommandSpec(f.ProxyReloadCommand)
+		if err != nil {
+			errs.add("flag --proxy-reload-command", err.Error(), nil)
+		} else {
+			c.Proxy.ReloadCommand = argv
+		}
 	}
 	if f.RollbackCommand != "" {
 		argv, err := parseCommandSpec(f.RollbackCommand)
@@ -650,6 +691,12 @@ func ApplyAgentDefaults(c *AgentConfig) {
 		c.Revocation.Methods = slices.Clone(AllRevocationMethods)
 	}
 	defInt(&c.Revocation.MaxConntrackPercent, DefaultMaxConntrackPercent)
+	def(&c.Proxy.HAProxyBin, DefaultHAProxyBin)
+	def(&c.Proxy.ConfigDir, DefaultProxyConfigDir)
+	if c.Proxy.ReloadCommand == nil {
+		c.Proxy.ReloadCommand = slices.Clone(DefaultProxyReloadCommand)
+	}
+	defDur(&c.Proxy.CheckTimeout, DefaultProxyCheckTimeout)
 
 	if c.Source.Type == "" && c.Source.URL != "" {
 		u := strings.ToLower(c.Source.URL)
@@ -684,11 +731,23 @@ func ValidateAgentConfig(c *AgentConfig) error {
 		errs.add("environment", "must not be empty (manifests are bound to an environment)", nil)
 	}
 	switch c.Mode {
-	case ModeFilter:
-	case ModeProxy:
-		errs.add("mode", `"proxy" is `+ErrNotImplemented.Error(), ErrNotImplemented)
+	case ModeFilter, ModeProxy:
 	default:
-		errs.addf("mode", nil, "invalid mode %q: must be %q", c.Mode, ModeFilter)
+		errs.addf("mode", nil, "invalid mode %q: must be %q or %q", c.Mode, ModeFilter, ModeProxy)
+	}
+	// The proxy settings are checked in every mode (they have defaults), so
+	// a broken value is found before the mode is switched to "proxy".
+	if strings.TrimSpace(c.Proxy.HAProxyBin) == "" {
+		errs.add("proxy.haproxy_bin", "must not be empty", nil)
+	}
+	if d := c.Proxy.ConfigDir; !filepath.IsAbs(d) || filepath.Clean(d) == "/" {
+		errs.addf("proxy.config_dir", nil, "must be an absolute path other than /, got %q", d)
+	}
+	if cmd := c.Proxy.ReloadCommand; len(cmd) == 0 || strings.TrimSpace(cmd[0]) == "" {
+		errs.add("proxy.reload_command", "must be a non-empty argv list whose first element is the program", nil)
+	}
+	if d := c.Proxy.CheckTimeout; d != nil && d.Duration <= 0 {
+		errs.add("proxy.check_timeout", "must be positive", nil)
 	}
 	switch c.Backend {
 	case BackendNftables:
@@ -819,7 +878,8 @@ func ValidateAgentConfig(c *AgentConfig) error {
 	return errs.err()
 }
 
-// parseCommandSpec parses NFSYNC_ROLLBACK_COMMAND: a JSON array of strings,
+// parseCommandSpec parses NFSYNC_ROLLBACK_COMMAND and
+// NFSYNC_PROXY_RELOAD_COMMAND: a JSON array of strings,
 // or whitespace-separated words (no quoting; use the JSON form for
 // arguments containing spaces).
 func parseCommandSpec(v string) ([]string, error) {

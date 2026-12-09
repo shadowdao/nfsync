@@ -1,0 +1,35 @@
+{
+  "$schema": "https://github.com/shadowdao/nfsync/schema/v1.json",
+  "schema_version": 1,
+  "version": 143,
+  "environment": "prod",
+  "expires": "2030-01-01T00:00:00Z",
+  "filter": {
+    "policies": [
+      { "name": "proxied-web", "ports": { "tcp": [443] }, "mode": "deny_listed", "deny": ["blocklist-abuse"] },
+      { "name": "from-lb", "ports": { "tcp": [8443] }, "mode": "allow_listed", "allow": ["lb-nodes"] }
+    ],
+    "lists": {
+      "blocklist-abuse": { "ref": "lists/blocklist-abuse.ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb.txt", "sha256": "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb" },
+      "lb-nodes":        { "ref": "lists/lb-nodes.3e23e8160039594a33894f6564e1b1348bbd7a0088d42c4acb73eeaed59c009d.txt",        "sha256": "3e23e8160039594a33894f6564e1b1348bbd7a0088d42c4acb73eeaed59c009d" },
+      "partners":        { "ref": "lists/partners.18ac3e7343f016890c510e93f935261169d9e3f565436429830faf0934f4f8e4.txt",        "sha256": "18ac3e7343f016890c510e93f935261169d9e3f565436429830faf0934f4f8e4" }
+    }
+  },
+  "proxy": {
+    "listeners": [
+      { "name": "web", "port": 443, "backend": "app" },
+      { "name": "via-cdn", "port": 8443, "address": "::", "mode": "tcp", "backend": "app", "accept_proxy": true,
+        "allow": ["partners"], "deny": ["blocklist-abuse"] }
+    ],
+    "backends": [
+      { "name": "app", "balance": "leastconn", "send_proxy_v2": true,
+        "health_check": { "interval": "2s", "fall": 3, "rise": 2 },
+        "servers": [
+          { "name": "app-1", "address": "10.0.1.10:443" },
+          { "name": "app-2", "address": "app-2.internal.example:443" },
+          { "name": "app-3", "address": "[2001:db8::10]:443" }
+        ] }
+    ],
+    "timeouts": { "connect": "5s", "client": "10m", "server": "10m" }
+  }
+}

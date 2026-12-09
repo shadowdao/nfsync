@@ -49,6 +49,8 @@ func TestLoadAgentConfigDefaults(t *testing.T) {
 			CommandTimeout: &Duration{10 * time.Second}},
 		Revocation: RevocationConfig{Enabled: new(true), Methods: []string{"rules", "conntrack", "sockets"},
 			MaxConntrackPercent: new(20)},
+		Proxy: ProxyConfig{HAProxyBin: "haproxy", ConfigDir: "/etc/haproxy/nfsync",
+			ReloadCommand: []string{"systemctl", "reload-or-restart", "haproxy"}, CheckTimeout: &Duration{10 * time.Second}},
 	}
 	if !reflect.DeepEqual(cfg, want) {
 		t.Errorf("got  %+v\nwant %+v", cfg, want)
@@ -256,7 +258,25 @@ func TestLoadAgentConfigErrors(t *testing.T) {
 				`mode: invalid mode "router"`,
 			},
 		},
-		{name: "proxy mode", env: with("NFSYNC_MODE", "proxy"), want: []string{`mode: "proxy" is not yet implemented`}, sentinel: ErrNotImplemented},
+		{
+			name: "bad proxy settings",
+			env: with("NFSYNC_MODE", "proxy", "NFSYNC_PROXY_CONFIG_DIR", "etc/haproxy",
+				"NFSYNC_PROXY_RELOAD_COMMAND", "[]", "NFSYNC_PROXY_CHECK_TIMEOUT", "0s"),
+			want: []string{
+				`env NFSYNC_PROXY_RELOAD_COMMAND: empty command`,
+			},
+		},
+		{
+			name:  "bad proxy settings from flags",
+			env:   with("NFSYNC_MODE", "proxy"),
+			flags: AgentFlags{ProxyConfigDir: "/", ProxyHAProxyBin: " ", ProxyReloadCommand: `[""]`, ProxyCheckTimeout: new(time.Duration(0))},
+			want: []string{
+				`proxy.haproxy_bin: must not be empty`,
+				`proxy.config_dir: must be an absolute path other than /, got "/"`,
+				`proxy.reload_command: must be a non-empty argv list`,
+				`proxy.check_timeout: must be positive`,
+			},
+		},
 		{name: "iptables backend", env: with("NFSYNC_BACKEND", "iptables"), want: []string{`backend: "iptables" is not yet implemented`}, sentinel: ErrNotImplemented},
 		{name: "watch trigger on a file source", flags: AgentFlags{TriggerType: "watch"}, env: base, want: []string{`trigger.type: "watch" needs a source that supports blocking queries (source.type "consul"), not "file"; use "pull"`}},
 		{name: "consul source with a path", env: with("NFSYNC_SOURCE_TYPE", "consul"), want: []string{`source.url: URL "/srv" must start with consul:// or consul+https://`}},

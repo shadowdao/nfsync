@@ -86,7 +86,11 @@ the baseline ruleset or the configuration errors. The JSON Schema is `nfsync sch
 | `revocation.enabled` | `NFSYNC_REVOCATION_ENABLED` | `true` | Kill established flows of newly blocked sources (conntrack entries, sockets). `false` leaves only the rules. See [Revocation](#revocation). |
 | `revocation.methods` | `NFSYNC_REVOCATION_METHODS` (comma-separated) | `["rules","conntrack","sockets"]` | Local allow-list of revocation methods. A manifest can narrow it per policy, never widen it. |
 | `revocation.max_conntrack_percent` | `NFSYNC_REVOCATION_MAX_CONNTRACK_PERCENT` | `20` | Skip the kill for a policy whose flows to kill exceed this share of the conntrack table (never limits fewer than 100 flows); `0` disables this limit. |
-| `mode` | `NFSYNC_MODE` | `filter` | `proxy` is reserved for a later milestone. |
+| `mode` | `NFSYNC_MODE` / `--mode` | `filter` | `filter`: nftables only. `proxy`: nftables plus HAProxy, driven by the manifest's `proxy` stanza; see [proxy mode](proxy-mode.md). |
+| `proxy.haproxy_bin` | `NFSYNC_PROXY_HAPROXY_BIN` | `haproxy` | Proxy mode: the `haproxy` executable used for `haproxy -c -f` on every new config before anything changes. |
+| `proxy.config_dir` | `NFSYNC_PROXY_CONFIG_DIR` | `/etc/haproxy/nfsync` | Proxy mode: directory nfsync owns for rendered configs. Start HAProxy with `-f <config_dir>/current/haproxy.cfg`. |
+| `proxy.reload_command` | `NFSYNC_PROXY_RELOAD_COMMAND` (JSON array, or space-separated words) | `["systemctl","reload-or-restart","haproxy"]` | Proxy mode: argv run without a shell after a new config is in place (also starts HAProxy if it isn't running). Alternatives (master CLI, `kill -USR2`) in [proxy-mode.md](proxy-mode.md#local-settings). |
+| `proxy.check_timeout` | `NFSYNC_PROXY_CHECK_TIMEOUT` | `10s` | Proxy mode: limit for `haproxy -c`, each reload, and the check that every listener accepts connections after a reload. |
 | `backend` | `NFSYNC_BACKEND` | `nftables` | `iptables` is reserved for a later milestone. |
 
 Durations use Go syntax: `90s`, `5m`, `24h`.
@@ -94,8 +98,9 @@ Durations use Go syntax: `90s`, `5m`, `24h`.
 Every setting above also has a command-line flag (`nfsync run --help` lists them): the setting name in
 kebab case, with `source.` settings prefixed `--source-` (`--source-url`, `--source-timeout`,
 `--source-consul-token-file`, ...) and
-`rollback.` and `revocation.` settings prefixed `--rollback-` / `--revocation-` (`--rollback-window`,
-`--revocation-methods rules,conntrack`, ...). The
+`rollback.`, `revocation.` and `proxy.` settings prefixed `--rollback-` / `--revocation-` /
+`--proxy-` (`--rollback-window`, `--revocation-methods rules,conntrack`,
+`--proxy-reload-command '["/bin/sh","-c","kill -USR2 $(cat /run/haproxy.pid)"]'`, ...). The
 exceptions are `--trigger` (`trigger.type`), `--interval` (`trigger.interval`) and `--jitter-percent`
 (`trigger.jitter_percent`). Boolean flags take an optional value (`--allow-fail-open`,
 `--force-version=false`).
@@ -238,7 +243,8 @@ The agent needs `CAP_NET_ADMIN`; the shipped systemd units grant only that capab
 ## Status endpoint
 
 `GET /healthz` returns `200` once any config (fresh or last-known-good) is enforced and `503` only
-while the agent has never been configured. A stale config is still healthy on purpose: during a
+while the agent has never been configured (in [proxy mode](proxy-mode.md), also while HAProxy does not
+serve a config rendered by the agent yet). A stale config is still healthy on purpose: during a
 source outage you don't want a load balancer or autoscaling group to replace every node.
 
 `GET /status` (or `nfsync status`) returns JSON with `config_version`, `applied_at`,
@@ -246,7 +252,9 @@ source outage you don't want a load balancer or autoscaling group to replace eve
 counts and changes, warnings, drift events, rollbacks (`rollbacks`, `last_rollback`), and revocation:
 `flows_killed_last_apply` / `sockets_killed_last_apply` (totals of the last revocation run) and
 `revocation` (local settings, probed capabilities, and `last_run` with its trigger, duration,
-conntrack table size, per-policy candidates, kills and skipped limits, and errors). If a load balancer must reach it, set `listen` to a
+conntrack table size, per-policy candidates, kills and skipped limits, and errors), and in proxy mode
+`proxy` (applied version and hash, listeners, last reload, last error; see
+[proxy-mode.md](proxy-mode.md#status-and-metrics)). If a load balancer must reach it, set `listen` to a
 reachable address **and** add the load balancer's source range to the safe list.
 
 ## Metrics
@@ -274,13 +282,14 @@ in-memory state as `/status`; counters (`_total`) count since the agent process 
 | `nfsync_apply_total` | counter | `mode` = `full`\|`elements`\|`noop` | Successful kernel applies (including baseline, drift repair and rollback reverts). |
 | `nfsync_apply_duration_seconds` | gauge | | Duration of the last successful apply. |
 | `nfsync_apply_seconds_total` | counter | | Total time in successful applies (`rate()` / `rate(nfsync_apply_total)` = mean). |
-| `nfsync_rollbacks_total` | counter | | Structural changes reverted by the rollback timer. |
+| `nfsync_rollbacks_total` | counter | | Structural changes reverted by the rollback timer (and, in proxy mode, manifests reverted after a failed HAProxy apply). |
 | `nfsync_drift_events_total` | counter | | Kernel table found changed or missing and re-applied. |
 | `nfsync_revocation_runs_total` | counter | | Revocation runs. |
 | `nfsync_revoked_flows_total` | counter | | Conntrack entries removed by revocation. |
 | `nfsync_revoked_sockets_total` | counter | | TCP sockets destroyed by revocation. |
 | `nfsync_revocation_skipped_total` | counter | `policy` | Runs in which a policy's kills were skipped by `max_kills` / `max_conntrack_percent`. |
 | `nfsync_revocation_capability` | gauge | `method` = `conntrack`\|`sockets` | 1 when the layer is enabled locally and supported (probed at startup). |
+| `nfsync_proxy_applied`, `nfsync_proxy_config_version`, `nfsync_proxy_listeners`, `nfsync_proxy_reload_total{result}`, `nfsync_proxy_last_reload_timestamp_seconds`, `nfsync_proxy_last_error_timestamp_seconds` | | | Proxy mode only; see [proxy-mode.md](proxy-mode.md#status-and-metrics). |
 
 Per-rule packet/byte counters from the kernel are not exported: reading them back means a netlink
 dump of the table on every scrape (the applier's read-back also decodes every set element, tens of

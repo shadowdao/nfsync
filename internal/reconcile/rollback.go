@@ -260,7 +260,8 @@ func (a *Agent) runCommand(ctx context.Context, argv []string, version uint64) e
 }
 
 // rollbackLocked reverts a structural change whose self-check failed (or was
-// interrupted by ctx) to prev, and reports it. It returns the error for the
+// interrupted by ctx), or a change whose proxy apply failed (proxy.go), to
+// prev, and reports it. It returns the error for the
 // reconcile pass.
 func (a *Agent) rollbackLocked(ctx context.Context, prev saved, des *desired, sha, etag string, cause error) error {
 	interrupted := ctx.Err() != nil
@@ -275,7 +276,7 @@ func (a *Agent) rollbackLocked(ctx context.Context, prev saved, des *desired, sh
 	if interrupted {
 		reason = "self-check interrupted (" + reason + ")"
 	}
-	a.d.Log.Error("ROLLBACK: self-check failed; restoring previous ruleset",
+	a.d.Log.Error("ROLLBACK: restoring previous ruleset",
 		"version", version, "reason", reason, "previous_version", prev.status.ConfigVersion)
 
 	target := prev.applied
@@ -283,11 +284,16 @@ func (a *Agent) rollbackLocked(ctx context.Context, prev saved, des *desired, sh
 	if target == nil {
 		target, revertErr = render.Baseline(a.d.Config.TableName, a.d.Config.SafeList)
 	}
-	if revertErr == nil {
+	if revertErr == nil && target != a.applied {
 		revertErr = a.applyLocked(rctx, target)
 	}
 	if revertErr != nil {
 		a.revertTo = target // retried at the start of the next pass
+	}
+	// Proxy mode: put the previous HAProxy config back as well (a no-op
+	// when the applier already restored it after its own failure).
+	if err := a.restoreProxy(rctx, prev.current); err != nil {
+		a.d.Log.Error("rollback: restoring the previous proxy config failed; retried on the next pass", "err", err)
 	}
 
 	a.current, a.lastSizes, a.listStatus = prev.current, prev.lastSizes, prev.listStatus

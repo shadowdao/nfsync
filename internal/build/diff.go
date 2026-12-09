@@ -70,18 +70,21 @@ type DiffResult struct {
 	New      ReleaseInfo  `json:"new"`
 	Lists    []ListDiff   `json:"lists"`
 	Policies []PolicyDiff `json:"policies"`
+	// Proxy holds the proxy stanza's changed listeners, backends and
+	// timeouts (decision D18).
+	Proxy []ProxyDiff `json:"proxy"`
 }
 
 // HasChanges reports whether the releases differ in what agents enforce:
-// lists, policies or environment. Version and expiry alone change on every
-// build and do not count.
+// lists, policies, the proxy stanza or environment. Version and expiry
+// alone change on every build and do not count.
 func (d *DiffResult) HasChanges() bool {
-	return len(d.Lists) > 0 || len(d.Policies) > 0 || d.Old.Environment != d.New.Environment
+	return len(d.Lists) > 0 || len(d.Policies) > 0 || len(d.Proxy) > 0 || d.Old.Environment != d.New.Environment
 }
 
 // Diff compares old and new. old may be nil (no previous release).
 func Diff(old, new *Release) *DiffResult {
-	d := &DiffResult{Old: info(old), New: info(new), Lists: []ListDiff{}, Policies: []PolicyDiff{}}
+	d := &DiffResult{Old: info(old), New: info(new), Lists: []ListDiff{}, Policies: []PolicyDiff{}, Proxy: []ProxyDiff{}}
 	oldRefs, newRefs := refs(old), refs(new)
 	names := map[string]bool{}
 	for n := range oldRefs {
@@ -139,6 +142,7 @@ func Diff(old, new *Release) *DiffResult {
 			}
 		}
 	}
+	d.Proxy = append(d.Proxy, diffProxy(old, new)...)
 	return d
 }
 
@@ -295,6 +299,7 @@ func (d *DiffResult) WriteText(w io.Writer, maxPrefixes int) error {
 			writePrefixes(&b, "      - ", l.Removed, maxPrefixes)
 		}
 	}
+	writeProxyText(&b, d.Proxy)
 	_, err := io.WriteString(w, b.String())
 	return err
 }
@@ -352,6 +357,7 @@ func (d *DiffResult) WriteMarkdown(w io.Writer, maxPrefixes int) error {
 			b.WriteString("```\n\n</details>\n")
 		}
 	}
+	writeProxyMarkdown(&b, d.Proxy)
 	_, err := io.WriteString(w, b.String())
 	return err
 }

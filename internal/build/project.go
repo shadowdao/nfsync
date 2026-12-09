@@ -38,6 +38,9 @@ type Project struct {
 	Policies []config.Policy `json:"policies"`
 	// Lists maps list names to their source files.
 	Lists map[string]ProjectList `json:"lists"`
+	// Proxy is copied into the manifest's proxy stanza unchanged (decision
+	// D18); its listeners may use the lists above for HAProxy filtering.
+	Proxy *config.Proxy `json:"proxy,omitempty"`
 }
 
 // ProjectList is one list of a project.

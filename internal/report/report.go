@@ -47,7 +47,55 @@ type Status struct {
 	FlowsKilled   uint64            `json:"flows_killed_last_apply"`
 	SocketsKilled uint64            `json:"sockets_killed_last_apply"`
 	Revocation    *RevocationStatus `json:"revocation,omitempty"`
-	AgentVersion  string            `json:"agent_version"`
+	// Proxy is the HAProxy applier's state in mode "proxy" (decision D18).
+	// In mode "filter" it is only present, with Ignored set, when the
+	// applied manifest has a proxy stanza.
+	Proxy        *ProxyStatus `json:"proxy,omitempty"`
+	AgentVersion string       `json:"agent_version"`
+}
+
+// ProxyStatus describes the proxy applier (spec section 14, D18).
+type ProxyStatus struct {
+	// Enabled is true in mode "proxy".
+	Enabled bool `json:"enabled"`
+	// Ignored is true in mode "filter" when the manifest has a proxy
+	// stanza, which this agent does not apply.
+	Ignored bool `json:"ignored,omitempty"`
+	// Applied is true once HAProxy serves a config rendered by this agent
+	// process (fresh or from last-known-good). /healthz requires it in
+	// mode "proxy".
+	Applied bool `json:"applied"`
+	// ConfigVersion is the manifest version whose proxy stanza is applied.
+	ConfigVersion uint64 `json:"config_version,omitempty"`
+	// SectionSHA256 is the hash of that manifest's proxy stanza.
+	SectionSHA256 string `json:"section_sha256,omitempty"`
+	// ConfigHash identifies the rendered files (haproxy.cfg and ACL files).
+	ConfigHash string `json:"config_hash,omitempty"`
+	// ConfigPath is the path HAProxy must be started with.
+	ConfigPath string     `json:"config_path,omitempty"`
+	AppliedAt  *time.Time `json:"applied_at,omitempty"`
+	// Listeners of the applied config.
+	Listeners []ProxyListener `json:"listeners,omitempty"`
+	// LastReload is the time of the last reload command run, with its
+	// result ("success" or "error").
+	LastReload       *time.Time `json:"last_reload,omitempty"`
+	LastReloadResult string     `json:"last_reload_result,omitempty"`
+	// LastError is the last proxy failure (render, validate, reload,
+	// listener check); cleared by the next successful proxy apply.
+	LastError   string     `json:"last_error,omitempty"`
+	LastErrorAt *time.Time `json:"last_error_at,omitempty"`
+}
+
+// ProxyListener is one applied HAProxy listener.
+type ProxyListener struct {
+	Name        string `json:"name"`
+	Port        int    `json:"port"`
+	Address     string `json:"address,omitempty"`
+	Backend     string `json:"backend"`
+	AcceptProxy bool   `json:"accept_proxy,omitempty"`
+	// HAProxyFiltering is true when HAProxy enforces allow/deny lists on
+	// the listener (otherwise only nftables filters its clients).
+	HAProxyFiltering bool `json:"haproxy_filtering,omitempty"`
 }
 
 // RollbackEvent describes the last structural change the rollback timer
@@ -175,17 +223,30 @@ func (r *Reporter) Snapshot() Status {
 		}
 		s.Revocation = &rv
 	}
+	if s.Proxy != nil {
+		p := *s.Proxy
+		p.Listeners = append([]ProxyListener(nil), p.Listeners...)
+		s.Proxy = &p
+	}
 	if s.SourceLastSuccess != nil {
 		s.StaleSeconds = int64(r.now().Sub(*s.SourceLastSuccess) / time.Second)
 	}
 	return s
 }
 
+// Healthy reports what /healthz answers with 200.
+func (s Status) Healthy() bool {
+	return s.Configured && (s.Proxy == nil || !s.Proxy.Enabled || s.Proxy.Applied)
+}
+
 // Handler serves /healthz, /status and /metrics (Prometheus text format,
 // see metrics.go).
 //
-// /healthz is 503 only when the agent has never applied a config (baseline);
-// a stale but enforced config is healthy (spec 6, "Health semantics").
+// /healthz is 503 only when the agent has never applied a config (baseline)
+// or, in mode "proxy", HAProxy does not serve a config yet (spec 14: a load
+// balancer health check passes only once the node has applied its
+// config); a stale but enforced config is healthy (spec 6, "Health
+// semantics").
 func (r *Reporter) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -194,6 +255,11 @@ func (r *Reporter) Handler() http.Handler {
 		if !s.Configured {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			w.Write([]byte("baseline: never configured\n"))
+			return
+		}
+		if p := s.Proxy; p != nil && p.Enabled && !p.Applied {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			w.Write([]byte("proxy: no HAProxy config applied yet\n"))
 			return
 		}
 		w.Write([]byte("ok\n"))

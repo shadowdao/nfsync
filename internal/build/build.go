@@ -100,6 +100,7 @@ func Build(dir string, p *Project, o Options) (*Result, error) {
 		Environment:   p.Environment,
 		Expires:       now.Add(p.Expiry()),
 		Filter:        &config.Filter{Policies: p.Policies, Lists: map[string]config.ListRef{}},
+		Proxy:         p.Proxy,
 	}
 	if m.Filter.Policies == nil {
 		m.Filter.Policies = []config.Policy{}

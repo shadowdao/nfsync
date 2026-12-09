@@ -2,6 +2,41 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/shadowdao/nfsync/schema/v1.json",
   "$defs": {
+    "Backend": {
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]{0,31}$"
+        },
+        "balance": {
+          "type": "string",
+          "enum": [
+            "roundrobin",
+            "leastconn",
+            "source"
+          ]
+        },
+        "servers": {
+          "items": {
+            "$ref": "#/$defs/Server"
+          },
+          "type": "array",
+          "minItems": 1
+        },
+        "health_check": {
+          "$ref": "#/$defs/HealthCheck"
+        },
+        "send_proxy_v2": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "name",
+        "servers"
+      ]
+    },
     "Filter": {
       "properties": {
         "policies": {
@@ -27,6 +62,29 @@
         "lists"
       ]
     },
+    "HealthCheck": {
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "interval": {
+          "type": "string",
+          "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$"
+        },
+        "fall": {
+          "type": "integer",
+          "maximum": 100,
+          "minimum": 0
+        },
+        "rise": {
+          "type": "integer",
+          "maximum": 100,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "type": "object"
+    },
     "ListRef": {
       "properties": {
         "ref": {
@@ -46,6 +104,58 @@
       "required": [
         "ref",
         "sha256"
+      ]
+    },
+    "Listener": {
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]{0,31}$"
+        },
+        "port": {
+          "type": "integer",
+          "maximum": 65535,
+          "minimum": 1
+        },
+        "address": {
+          "type": "string"
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "tcp"
+          ]
+        },
+        "backend": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]{0,31}$"
+        },
+        "accept_proxy": {
+          "type": "boolean"
+        },
+        "allow": {
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]{0,31}$"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
+        "deny": {
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]{0,31}$"
+          },
+          "type": "array",
+          "uniqueItems": true
+        }
+      },
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "name",
+        "port",
+        "backend"
       ]
     },
     "Policy": {
@@ -143,6 +253,49 @@
       "additionalProperties": false,
       "type": "object"
     },
+    "Proxy": {
+      "properties": {
+        "listeners": {
+          "items": {
+            "$ref": "#/$defs/Listener"
+          },
+          "type": "array"
+        },
+        "backends": {
+          "items": {
+            "$ref": "#/$defs/Backend"
+          },
+          "type": "array"
+        },
+        "timeouts": {
+          "$ref": "#/$defs/ProxyTimeouts"
+        }
+      },
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "listeners",
+        "backends"
+      ]
+    },
+    "ProxyTimeouts": {
+      "properties": {
+        "connect": {
+          "type": "string",
+          "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$"
+        },
+        "client": {
+          "type": "string",
+          "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$"
+        },
+        "server": {
+          "type": "string",
+          "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$"
+        }
+      },
+      "additionalProperties": false,
+      "type": "object"
+    },
     "Revocation": {
       "properties": {
         "drop_established": {
@@ -167,6 +320,24 @@
       },
       "additionalProperties": false,
       "type": "object"
+    },
+    "Server": {
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]{0,31}$"
+        },
+        "address": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "name",
+        "address"
+      ]
     }
   },
   "properties": {
@@ -192,6 +363,9 @@
     },
     "filter": {
       "$ref": "#/$defs/Filter"
+    },
+    "proxy": {
+      "$ref": "#/$defs/Proxy"
     }
   },
   "additionalProperties": false,

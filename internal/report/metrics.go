@@ -48,7 +48,29 @@ type counters struct {
 	revokedSockets    uint64
 	revocationSkipped map[string]uint64
 	revocationRuns    uint64
+	proxyReloads      map[string]uint64
 	startTime         time.Time
+}
+
+// Proxy reload results counted by ObserveProxyReloads.
+const (
+	ProxyReloadSuccess = "success"
+	ProxyReloadError   = "error"
+)
+
+// ObserveProxyReloads counts HAProxy reload command runs: total runs and
+// how many of them failed.
+func (r *Reporter) ObserveProxyReloads(runs, failures int) {
+	if runs <= 0 {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.c.proxyReloads == nil {
+		r.c.proxyReloads = map[string]uint64{}
+	}
+	r.c.proxyReloads[ProxyReloadSuccess] += uint64(max(runs-failures, 0))
+	r.c.proxyReloads[ProxyReloadError] += uint64(max(failures, 0))
 }
 
 // IncReconcile counts one reconcile pass with its result (ReconcileSuccess,
@@ -234,6 +256,7 @@ func (r *Reporter) metricFamilies() []family {
 		revokedSockets:    r.c.revokedSockets,
 		revocationSkipped: cloneCounts(r.c.revocationSkipped),
 		revocationRuns:    r.c.revocationRuns,
+		proxyReloads:      cloneCounts(r.c.proxyReloads),
 		startTime:         r.c.startTime,
 	}
 	r.mu.RUnlock()
@@ -281,7 +304,7 @@ func (r *Reporter) metricFamilies() []family {
 			counts(c.reconcile, "result", ReconcileSuccess, ReconcileUnchanged, ReconcileError)...),
 		ctr("nfsync_apply_total", "Successful ruleset applies by path taken.",
 			counts(c.apply, "mode", "full", "elements", "noop")...),
-		ctr("nfsync_rollbacks_total", "Structural changes reverted by the rollback timer.", v(float64(s.Rollbacks))),
+		ctr("nfsync_rollbacks_total", "Changes reverted by the rollback timer or after a failed proxy apply.", v(float64(s.Rollbacks))),
 		ctr("nfsync_drift_events_total", "Times the kernel table was found changed or missing and re-applied.",
 			v(float64(s.DriftEvents))),
 		ctr("nfsync_revocation_runs_total", "Revocation runs (after applies that newly blocked sources).",
@@ -327,6 +350,22 @@ func (r *Reporter) metricFamilies() []family {
 	}
 	fams = append(fams, g("nfsync_list_prefixes", "Prefixes in each applied list, by address family.", lp...))
 
+	if p := s.Proxy; p != nil && p.Enabled {
+		fams = append(fams,
+			g("nfsync_proxy_applied", "1 when HAProxy serves a config rendered by the agent (mode proxy).", v(b2f(p.Applied))),
+			g("nfsync_proxy_listeners", "Listeners in the applied HAProxy config.", v(float64(len(p.Listeners)))),
+			ctr("nfsync_proxy_reload_total", "HAProxy reload command runs by result.",
+				counts(c.proxyReloads, "result", ProxyReloadSuccess, ProxyReloadError)...),
+			g("nfsync_proxy_last_reload_timestamp_seconds", "Time of the last HAProxy reload command run (Unix time).",
+				opt(p.LastReload)...),
+			g("nfsync_proxy_last_error_timestamp_seconds", "When the current proxy last_error was recorded (Unix time); absent when there is none.",
+				opt(p.LastErrorAt)...),
+		)
+		if p.Applied {
+			fams = append(fams, g("nfsync_proxy_config_version", "Manifest version whose proxy stanza HAProxy serves.",
+				v(float64(p.ConfigVersion))))
+		}
+	}
 	if rv := s.Revocation; rv != nil {
 		fams = append(fams, g("nfsync_revocation_capability",
 			"1 when a revocation kill layer is enabled and supported on this host (probed at startup).",

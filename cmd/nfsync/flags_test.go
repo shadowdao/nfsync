@@ -58,3 +58,20 @@ func TestConsulFlagsReachConfig(t *testing.T) {
 		t.Fatalf("consul flags: %+v", f)
 	}
 }
+
+func TestProxyFlagsReachConfig(t *testing.T) {
+	fs := flag.NewFlagSet("t", flag.ContinueOnError)
+	_, get := agentFlags(fs)
+	err := fs.Parse([]string{
+		"--mode", "proxy", "--proxy-haproxy-bin", "/usr/sbin/haproxy", "--proxy-config-dir", "/run/nfsync-haproxy",
+		"--proxy-reload-command", `["/bin/kill","-USR2","1"]`, "--proxy-check-timeout", "3s",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := get()
+	if f.Mode != "proxy" || f.ProxyHAProxyBin != "/usr/sbin/haproxy" || f.ProxyConfigDir != "/run/nfsync-haproxy" ||
+		f.ProxyReloadCommand != `["/bin/kill","-USR2","1"]` || f.ProxyCheckTimeout == nil || *f.ProxyCheckTimeout != 3*time.Second {
+		t.Fatalf("proxy flags: %+v", f)
+	}
+}

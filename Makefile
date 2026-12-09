@@ -3,7 +3,7 @@ VERSION   ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo de
 LDFLAGS   := -s -w -X main.version=$(VERSION)
 export CGO_ENABLED=0
 
-.PHONY: build build-all dist test vet integration s3-integration consul-integration schema clean
+.PHONY: build build-all dist test vet integration s3-integration consul-integration proxy-integration schema clean
 
 build:
 	$(GO) build -trimpath -ldflags '$(LDFLAGS)' -o bin/nfsync ./cmd/nfsync
@@ -34,6 +34,11 @@ s3-integration:
 # mode, ACLs on); runs in throwaway containers.
 consul-integration:
 	./test/consul/run.sh
+
+# proxy mode (nfsync + HAProxy + nftables) end to end; runs in throwaway
+# containers.
+proxy-integration:
+	./test/proxy/run.sh
 
 schema: build
 	./bin/nfsync schema > schema/v1.json

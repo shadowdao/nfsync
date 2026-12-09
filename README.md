@@ -57,6 +57,14 @@ cuts its connections that are already open, on the very next packet.
 Filtering happens before Docker or kube-proxy redirect traffic to containers. Ports published by
 containers and Kubernetes NodePorts are therefore filtered on the port the client actually used.
 
+### Proxy mode
+
+For services that can't run the agent (managed databases, appliances), `mode: "proxy"` runs nfsync on
+a fleet of proxy hosts behind a load balancer: the same nftables filtering, plus an HAProxy config
+rendered from the manifest's `proxy` stanza, validated with `haproxy -c`, swapped in atomically and
+reloaded. `/healthz` turns `200` only once both are applied, so a load balancer sends traffic to a
+host only when it filters and proxies. See [docs/proxy-mode.md](docs/proxy-mode.md).
+
 ### Failure behaviour
 
 | Situation | What happens |
@@ -143,6 +151,8 @@ nfsync status                                               # what the running a
   - [Consul KV (`consul`)](docs/sources/consul.md), with the `watch` trigger for near-instant updates
 - [Agent configuration reference](docs/agent-config.md): every setting, its env var and default.
 - [Writing and publishing a config](docs/publishing.md): manifest, lists, signing, publish order.
+- [Proxy mode](docs/proxy-mode.md): nfsync + HAProxy in front of services that can't run the agent
+  (topology, PROXY protocol, the `proxy` stanza, failure behaviour, UDP).
 - [Design specification](nfsync-spec.md)
 
 ## Commands
@@ -153,7 +163,7 @@ nfsync status                                               # what the running a
 | `nfsync apply-baseline` | Early-boot oneshot: last-known-good if valid, otherwise drop-all plus the safe list. |
 | `nfsync status` | Print the local agent's `/status`. |
 | `nfsync validate <config.json>` | Offline validation; checks local list files and hashes too. |
-| `nfsync render <config.json>` | Print the nftables ruleset for a config (or `--baseline`). |
+| `nfsync render <config.json>` | Print the nftables ruleset for a config (or `--baseline`; `--proxy` prints the HAProxy config). |
 | `nfsync keygen` / `sign` / `hash` | Signing keys, detached signatures, list hashes. |
 | `nfsync build <project-dir> --out DIR` | CI: normalize lists, write a content-addressed release with `config.json` (and `.sig` with `--sign-key`), with safety warnings. |
 | `nfsync diff <old> <new>` | CI: policy and per-list prefix changes between two releases or published locations (`--format markdown` for PR comments). |
@@ -168,6 +178,7 @@ See [publishing.md](docs/publishing.md#building-a-release) for the project forma
 make test            # unit tests, no privileges
 make integration     # real nftables in a disposable Docker container (CAP_NET_ADMIN)
 make s3-integration  # S3 source against MinIO in Docker
+make proxy-integration  # proxy mode: nfsync + HAProxy + nftables in Docker
 ```
 
 CI runs on Gitea Actions for `amd64` and `arm64`.

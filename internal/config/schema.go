@@ -64,6 +64,30 @@ func ManifestSchema() ([]byte, error) {
 	lr := defs["ListRef"]
 	setProp(lr, "sha256", func(p *jsonschema.Schema) { p.Pattern = sha256Pattern })
 	setProp(lr, "ref", func(p *jsonschema.Schema) { p.MinLength = new(uint64(1)) })
+
+	// Proxy stanza (D18). "http" and "udp" are left out of the listener
+	// mode enum: they are rejected (with an explanation) by validation.
+	li := defs["Listener"]
+	setProp(li, "name", nameSchema)
+	setProp(li, "backend", nameSchema)
+	setProp(li, "port", func(p *jsonschema.Schema) { p.Minimum = "1"; p.Maximum = "65535" })
+	setProp(li, "mode", enum(ProxyModeTCP))
+	for _, f := range []string{"allow", "deny"} {
+		setProp(li, f, func(p *jsonschema.Schema) { p.Items.Pattern = NamePattern; p.UniqueItems = true })
+	}
+	be := defs["Backend"]
+	setProp(be, "name", nameSchema)
+	setProp(be, "balance", enum(BalanceRoundRobin, BalanceLeastConn, BalanceSource))
+	setProp(be, "servers", func(p *jsonschema.Schema) { p.MinItems = new(uint64(1)) })
+	setProp(defs["Server"], "name", nameSchema)
+	setProp(defs["Server"], "address", func(p *jsonschema.Schema) { p.MinLength = new(uint64(1)) })
+	hc := defs["HealthCheck"]
+	for _, f := range []string{"fall", "rise"} {
+		setProp(hc, f, func(p *jsonschema.Schema) {
+			p.Minimum = "0"
+			p.Maximum = json.Number(strconv.Itoa(MaxHealthCheckCount))
+		})
+	}
 	return marshalSchema(s)
 }
 
@@ -98,6 +122,9 @@ func AgentConfigSchema() ([]byte, error) {
 	setProp(defs["SafeEntry"], "proto", enum("", "tcp", "udp"))
 	setProp(defs["SafeEntry"], "sources", func(p *jsonschema.Schema) { p.MinItems = new(uint64(1)) })
 	setProp(defs["PublicKey"], "key_id", func(p *jsonschema.Schema) { p.MinLength = new(uint64(1)) })
+	setProp(defs["ProxyConfig"], "haproxy_bin", func(p *jsonschema.Schema) { p.MinLength = new(uint64(1)) })
+	setProp(defs["ProxyConfig"], "config_dir", func(p *jsonschema.Schema) { p.Pattern = "^/" })
+	setProp(defs["ProxyConfig"], "reload_command", func(p *jsonschema.Schema) { p.MinItems = new(uint64(1)) })
 	return marshalSchema(s)
 }
 

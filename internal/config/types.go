@@ -135,7 +135,7 @@ type Ports struct {
 // Mode values for AgentConfig.Mode.
 const (
 	ModeFilter = "filter"
-	ModeProxy  = "proxy" // not implemented yet (M6)
+	ModeProxy  = "proxy" // filter plus an HAProxy applier (M6, decision D18)
 )
 
 // DefaultInbound values (decision D4).
@@ -150,7 +150,9 @@ const (
 type AgentConfig struct {
 	// Environment must equal the manifest's environment field (D5).
 	Environment string `json:"environment"`
-	// Mode selects which appliers are registered: "filter" (M1) or "proxy" (later).
+	// Mode selects which appliers are registered: "filter" (nftables only)
+	// or "proxy" (nftables plus HAProxy, driven by the manifest's proxy
+	// stanza; decision D18).
 	Mode string `json:"mode,omitempty"`
 	// Backend selects the firewall backend: "nftables" (default). "iptables" is reserved.
 	Backend string        `json:"backend,omitempty"`
@@ -186,6 +188,31 @@ type AgentConfig struct {
 	// are killed (spec section 8). The manifest's per-policy revocation
 	// settings can only narrow these.
 	Revocation RevocationConfig `json:"revocation,omitempty"`
+	// Proxy configures the HAProxy applier. Used in mode "proxy" only.
+	Proxy ProxyConfig `json:"proxy,omitempty"`
+}
+
+// ProxyConfig is the agent-local part of proxy mode (decision D18): where
+// the rendered HAProxy configuration goes and how HAProxy is reloaded. The
+// manifest's proxy stanza says what HAProxy serves; it can never change
+// these settings.
+type ProxyConfig struct {
+	// HAProxyBin is the haproxy executable used to validate rendered
+	// configs (`haproxy -c -f`). Default "haproxy" (looked up in PATH).
+	HAProxyBin string `json:"haproxy_bin,omitempty"`
+	// ConfigDir is the directory nfsync owns for HAProxy files. Each
+	// rendered config is written to <config_dir>/cfg-<hash>/ and
+	// <config_dir>/current is an atomically swapped symlink to it; HAProxy
+	// must be started with -f <config_dir>/current/haproxy.cfg. Default
+	// /etc/haproxy/nfsync.
+	ConfigDir string `json:"config_dir,omitempty"`
+	// ReloadCommand reloads (or starts) HAProxy after a new config is in
+	// place: an argv list run without a shell. Default
+	// ["systemctl", "reload-or-restart", "haproxy"].
+	ReloadCommand []string `json:"reload_command,omitempty"`
+	// CheckTimeout bounds each reload command and the check that every
+	// listener port accepts TCP connections after a reload. Default 10s.
+	CheckTimeout *Duration `json:"check_timeout,omitempty"`
 }
 
 // RevocationConfig is the agent-local part of revocation (spec section 8).
@@ -350,6 +377,9 @@ type Manifest struct {
 	Environment   string    `json:"environment"`
 	Expires       time.Time `json:"expires"`
 	Filter        *Filter   `json:"filter,omitempty"`
+	// Proxy is the proxy stanza (decision D18): what HAProxy serves on
+	// agents in mode "proxy". Agents in mode "filter" ignore it.
+	Proxy *Proxy `json:"proxy,omitempty"`
 }
 
 // Filter is the filter stanza: policies and the lists they reference.
@@ -396,4 +426,102 @@ type ListRef struct {
 	SHA256 string `json:"sha256"`
 	// Source optionally overrides the base location for this list.
 	Source string `json:"source,omitempty"`
+}
+
+// Proxy listener modes. Only "tcp" is implemented; "http" and "udp" are
+// recognised so validation can explain why they are rejected.
+const (
+	ProxyModeTCP  = "tcp"
+	ProxyModeHTTP = "http"
+	ProxyModeUDP  = "udp"
+)
+
+// Backend balance algorithms.
+const (
+	BalanceRoundRobin = "roundrobin"
+	BalanceLeastConn  = "leastconn"
+	BalanceSource     = "source"
+)
+
+// Proxy is the proxy stanza of the manifest (spec section 14, decision
+// D18): TCP listeners on the proxy host and the backends they forward to.
+// Clients are filtered by nftables (filter policies on the listener ports)
+// unless a listener accepts the PROXY protocol, in which case its allow and
+// deny lists are enforced by HAProxy.
+type Proxy struct {
+	Listeners []Listener `json:"listeners"`
+	Backends  []Backend  `json:"backends"`
+	// Timeouts default to connect 5s, client 10m, server 10m.
+	Timeouts *ProxyTimeouts `json:"timeouts,omitempty"`
+}
+
+// Listener is one HAProxy frontend.
+type Listener struct {
+	Name string `json:"name"`
+	// Port is the TCP port to listen on (1-65535).
+	Port int `json:"port"`
+	// Address is the local IP to bind. Default: all IPv4 addresses.
+	// "::" binds all IPv6 and IPv4 addresses.
+	Address string `json:"address,omitempty"`
+	// Mode is "tcp" (the default and the only supported value).
+	Mode string `json:"mode,omitempty"`
+	// Backend names the backend that receives the connections.
+	Backend string `json:"backend"`
+	// AcceptProxy requires a PROXY protocol (v1 or v2) header on every
+	// connection, as sent by an upstream load balancer. The kernel then
+	// only sees the load balancer's address, so client filtering must use
+	// Allow/Deny, which HAProxy evaluates against the address in the header.
+	AcceptProxy bool `json:"accept_proxy,omitempty"`
+	// Allow and Deny name lists of filter.lists. HAProxy rejects clients
+	// in a deny list, then, if any allow list is given, every client not
+	// in one of them.
+	Allow []string `json:"allow,omitempty"`
+	Deny  []string `json:"deny,omitempty"`
+}
+
+// Backend is one HAProxy backend.
+type Backend struct {
+	Name string `json:"name"`
+	// Balance is "roundrobin" (default), "leastconn" or "source".
+	Balance string   `json:"balance,omitempty"`
+	Servers []Server `json:"servers"`
+	// HealthCheck configures TCP connect checks of the servers. Checks are
+	// on by default.
+	HealthCheck *HealthCheck `json:"health_check,omitempty"`
+	// SendProxyV2 sends a PROXY protocol v2 header to the servers (also on
+	// health checks), so they learn the client address.
+	SendProxyV2 bool `json:"send_proxy_v2,omitempty"`
+}
+
+// Server is one backend server.
+type Server struct {
+	Name string `json:"name"`
+	// Address is "host:port"; host is an IP address or a DNS name
+	// (resolved by HAProxy when it loads the config). IPv6 addresses are
+	// written in brackets: "[2001:db8::1]:443".
+	Address string `json:"address"`
+}
+
+// HealthCheck configures a backend's TCP connect health check.
+type HealthCheck struct {
+	// Enabled turns checks on or off. Default true.
+	Enabled *bool `json:"enabled,omitempty"`
+	// Interval between checks. Default 2s.
+	Interval *Duration `json:"interval,omitempty"`
+	// Fall is the number of failed checks before a server is marked down.
+	// Default 3.
+	Fall int `json:"fall,omitempty"`
+	// Rise is the number of passed checks before a server is marked up.
+	// Default 2.
+	Rise int `json:"rise,omitempty"`
+}
+
+// ProxyTimeouts are HAProxy's connect and inactivity timeouts.
+type ProxyTimeouts struct {
+	// Connect bounds connection attempts to a server. Default 5s.
+	Connect *Duration `json:"connect,omitempty"`
+	// Client is the inactivity timeout on the client side. Default 10m.
+	Client *Duration `json:"client,omitempty"`
+	// Server is the inactivity timeout on the server side. Default 10m.
+	Server *Duration `json:"server,omitempty"`
 }
