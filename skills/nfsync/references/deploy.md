@@ -34,7 +34,7 @@ Supported: Ubuntu 20.04+, Debian 11+, Amazon Linux 2023+, AlmaLinux/Rocky 8+, am
 `997F 4330 460F BB04 B967  FF0E 5F40 5008 8E14 57E9`):
 
 ```sh
-v=0.3.0 arch=amd64                                       # or arm64
+v=0.3.1 arch=amd64                                       # or arm64
 base=https://github.com/shadowdao/nfsync/releases/download/v$v
 curl -fLO "$base/nfsync_${v}_linux_${arch}.zip"
 curl -fLO "$base/nfsync_${v}_SHA256SUMS"
@@ -68,7 +68,7 @@ systemctl enable --now nfsync-baseline.service nfsync.service      # changes the
 
 ## Proxy hosts
 
-AWS: the AMI (`packaging/packer`, `packer build -var nfsync_version=0.3.0 packaging/packer`) +
+AWS: the AMI (`packaging/packer`, `packer build -var nfsync_version=0.3.1 packaging/packer`) +
 Terraform module (`deploy/terraform/modules/nfsync-proxy`). The AMI starts nothing until
 `agent.json` exists; the module's user data runs `nfsync-configure --stdin` (or
 `--ssm-parameter`), which writes the config and starts the units. See

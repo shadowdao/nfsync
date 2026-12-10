@@ -6,7 +6,7 @@ All notable changes to nfsync are recorded here. The format follows
 manifest format, agent settings or command-line interface; such changes are listed under
 **Changed** with migration notes.
 
-## [Unreleased]
+## [0.3.1] - 2026-12-10
 
 ### Added
 
@@ -254,7 +254,7 @@ Tested on Ubuntu 22.04/24.04, Debian 12/13, Amazon Linux 2023, AlmaLinux and Roc
 on amd64 and arm64 (kernels 4.18, 5.14, 6.1, 6.8, 6.12, 6.18, 7.0). See the README for per-kernel
 differences.
 
-[Unreleased]: https://github.com/shadowdao/nfsync/compare/v0.3.0...HEAD
+[0.3.1]: https://github.com/shadowdao/nfsync/releases/tag/v0.3.1
 [0.3.0]: https://github.com/shadowdao/nfsync/releases/tag/v0.3.0
 [0.2.0]: https://github.com/shadowdao/nfsync/releases/tag/v0.2.0
 [0.1.1]: https://github.com/shadowdao/nfsync/releases/tag/v0.1.1

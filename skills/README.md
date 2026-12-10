@@ -28,14 +28,14 @@ the binaries, see the [README](../README.md#install)). Use the version that matc
 **Claude Code** (personal, all projects):
 
 ```sh
-unzip nfsync-skill_0.3.0.zip -d ~/.claude/skills/
+unzip nfsync-skill_0.3.1.zip -d ~/.claude/skills/
 ```
 
 or for one repository (for example the one that holds your nfsync project), commit it to that
 repository's `.claude/skills/`:
 
 ```sh
-unzip nfsync-skill_0.3.0.zip -d .claude/skills/
+unzip nfsync-skill_0.3.1.zip -d .claude/skills/
 ```
 
 From a checkout of this repository: `cp -r skills/nfsync ~/.claude/skills/`.

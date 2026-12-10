@@ -73,7 +73,7 @@ The repository ships the pieces this guide describes, ready to use:
 The usual flow:
 
 1. Build the AMI once per nfsync or AL2023 update:
-   `packer build -var nfsync_version=0.3.0 packaging/packer` (see its README for regions, sharing
+   `packer build -var nfsync_version=0.3.1 packaging/packer` (see its README for regions, sharing
    and CI).
 2. Use the module with the AMI id, your subnets, listeners, client IP mode and the agent settings
    (environment, bucket/prefix, signing keys). `terraform output -raw agent_config_json` is the
@@ -533,7 +533,7 @@ resource "aws_launch_template" "proxy" {
 
   user_data = base64encode(templatefile("${path.module}/user-data.sh.tftpl", {
     bucket         = var.config_bucket
-    nfsync_version = "0.3.0"
+    nfsync_version = "0.3.1"
     agent_json     = file("${path.module}/agent.json")
   }))
 }

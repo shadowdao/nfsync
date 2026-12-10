@@ -61,8 +61,8 @@ fingerprint `997F4330460FBB04B967FF0E5F4050088E1457E9`):
 ```sh
 cd packaging/packer
 packer init .
-packer build -var nfsync_version=0.3.0 .                     # arm64
-packer build -var nfsync_version=0.3.0 -var arch=amd64 .     # amd64
+packer build -var nfsync_version=0.3.1 .                     # arm64
+packer build -var nfsync_version=0.3.1 -var arch=amd64 .     # amd64
 ```
 
 On the build instance the script downloads `nfsync_<v>_linux_<arch>.zip`, `nfsync_<v>_SHA256SUMS`
@@ -90,7 +90,7 @@ read-only):
 ```sh
 docker run --rm -it -v "$PWD":/src:ro -v "$HOME/.aws":/root/.aws:ro \
   -e AWS_PROFILE -e AWS_REGION -w /src/packaging/packer hashicorp/packer:latest \
-  sh -c 'packer init . && packer build -var nfsync_version=0.3.0 .'
+  sh -c 'packer init . && packer build -var nfsync_version=0.3.1 .'
 ```
 
 (With a remote Docker daemon, bind mounts refer to the daemon's filesystem: copy the sources into a
