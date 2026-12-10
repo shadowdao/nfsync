@@ -39,7 +39,8 @@ baseline unit closes that window before the network comes up.
 
 For the shortest window on the first boot, write `agent.json` from user data and then run
 `systemctl start nfsync-baseline.service nfsync.service`. The proxy AMI's `nfsync-configure` does
-exactly that. Better still, put `agent.json` in the image, so the baseline unit runs on the very
+exactly that (and starts `nfsync-proxy.service`, which serves nothing until the agent hands it a
+config). Better still, put `agent.json` in the image, so the baseline unit runs on the very
 first boot.
 
 ## New instances and source outages
@@ -64,7 +65,7 @@ matters.
 
 `nfsync seed-state` fetches the current manifest and its lists, verifies them as the agent would
 (signature, hashes, environment, expiry, anti-rollback, validation) and writes them to `state_dir`
-as last-known-good. It does **not** touch nftables or HAProxy, so it is safe to run on a build host
+as last-known-good. It does **not** touch nftables or the proxy's handoff directory, so it is safe to run on a build host
 or in a Packer provisioner:
 
 ```sh
@@ -105,6 +106,10 @@ conntrack and socket kills, but the rules still drop the packets.
 
 The safest choice for services with long-lived connections is no `max_staleness` at all: the agent
 then keeps enforcing last-known-good until the source is back.
+
+In [proxy mode](proxy-mode.md#source-filtering), listeners with allow or deny lists take the same
+`max_staleness` and `on_failure` settings, enforced by the proxy. Their staleness also keeps counting
+while the agent is stopped, so a long agent outage has the same effect as a source outage.
 
 ## Revocation and infrastructure ports
 

@@ -27,7 +27,8 @@ Requirements: Go (the version in `go.mod`), Docker for the integration tests, Li
 ```sh
 make test               # unit tests, no privileges
 make integration        # real nftables in a disposable Docker container (CAP_NET_ADMIN)
-make proxy-integration  # proxy mode with a real HAProxy
+make proxy-integration  # proxy mode: agent + built-in proxy + nftables in Docker
+make systemd-integration # the units from packaging/ under a real systemd (privileged container)
 make s3-integration     # S3 source against MinIO
 make consul-integration # Consul source and publish
 ```

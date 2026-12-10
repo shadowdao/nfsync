@@ -29,7 +29,7 @@ Motivations:
 | Mode | Name | Description | Milestone |
 |---|---|---|---|
 | **Option 1** | `filter` | Agent runs on the protected host (baked into image or installed via package/systemd). Pure firewall. No proxy. | **First** |
-| **Option 2** | `proxy` | Agent runs on a dedicated host (typically an ASG behind an NLB or other LB) that fronts services which cannot run the agent. Same agent plus a rendered/reloaded HAProxy config. Used only when the protected system cannot run the agent locally. | M6 (**see D18**) |
+| **Option 2** | `proxy` | Agent runs on a dedicated host (typically an ASG behind an NLB or other LB) that fronts services which cannot run the agent. Same agent plus the built-in proxy (`nfsync proxy`, a separate unprivileged service; HAProxy until 0.3.0, see D27). Used only when the protected system cannot run the agent locally. | M6 (**see D18, D27**) |
 
 (An ECS sidecar with `NET_ADMIN` on EC2-backed ECS using `awsvpc` networking is possible but not Fargate. This is a stretch goal, not part of the initial scope.)
 
@@ -41,7 +41,7 @@ One binary, one config schema. A config flag selects which appliers are register
 
 ```
  sources  ──►  reconciler  ──►  appliers
- (fetch)       (verify,         (nftables, later haproxy)
+ (fetch)       (verify,         (nftables; proxy handoff)
                validate,
                diff, render)
                     │
@@ -59,7 +59,7 @@ fetch desired state → verify signature → verify list hashes → validate →
 
 - **Source**: `Fetch(ctx, lastETag string) (data []byte, etag string, changed bool, err error)`. Implementations: `file`, `http` (ETag / If-None-Match), `s3` (S3-compatible: S3, R2, MinIO), later `consul` (blocking query).
 - **Trigger**: `static` (run once at start), `pull` (timer with jitter), later `watch` (Consul blocking query / long-poll). All call `reconcile()`.
-- **Applier**: `Validate(desired) error`, `Apply(desired) error`, `Current() (State, error)`. Initial: `nftables`. Later: `haproxy`.
+- **Applier**: `Validate(desired) error`, `Apply(desired) error`, `Current() (State, error)`. Initial: `nftables`. Proxy mode: the handoff to the built-in proxy (`proxyhandoff`, D27; HAProxy before 0.3.0).
 - **Reporter**: serves status, exposes applied version/hash, staleness, last error, enforcement state.
 
 Keep all of these behind interfaces so alternate implementations (e.g. netlink vs. shelling out to `nft`) can be swapped without touching the core.
@@ -347,7 +347,8 @@ internal/source/       Source interface + file, http, s3, (consul)
 internal/trigger/      static, pull (jitter), (watch)
 internal/reconcile/    fetch → verify → validate → diff → apply orchestration
 internal/render/       nftables ruleset rendering (text), list splitting/merging
-internal/apply/        Applier interface + nftables impl (+ haproxy later)
+internal/apply/        Applier interface + nftables impl, proxy handoff (proxyhandoff)
+internal/proxy/        built-in proxy (nfsync proxy, D27)
 internal/lists/        list parsing, normalization, hashing
 internal/sign/         canonicalization + ed25519 verify/sign
 internal/state/        last-known-good persistence, anti-rollback version
@@ -372,10 +373,10 @@ packaging/             systemd units, sample configs
 
 ## 14. Proxy mode (Option 2, later)
 
-Same agent plus a proxy applier. Only for protected systems that cannot run the agent. **Implemented in M6; see D18** (user documentation: `docs/proxy-mode.md`).
+Same agent plus a proxy applier. Only for protected systems that cannot run the agent. **Implemented in M6; see D18; since 0.3.0 the proxy is built in, see D27** (user documentation: `docs/proxy-mode.md`; design: `docs/design/builtin-proxy.md`).
 
 - Typical topology: NLB → ASG of nfsync proxy hosts → backends. Hosts are ephemeral and store nothing durable (last-known-good on local disk or tmpfs).
-- **HAProxy** for TCP/HTTP(S). Render config to a temp file, `haproxy -c -f` to validate, swap in, graceful reload. Optionally use the runtime socket later for server/backend changes without reload.
+- ~~HAProxy for TCP/HTTP(S)~~ (superseded by D27): the **built-in proxy** `nfsync proxy`, a TCP proxy in the same binary run as its own unprivileged service; the agent hands it the compiled proxy stanza and lists. Config changes apply in place; binary upgrades hand the listening sockets to the new process.
 - Use **Proxy Protocol v2** to pass real client IPs to backends if needed.
 - NLB client IP preservation determines whether nftables sees real client IPs. If anything sits in front (ALB, CDN), IP filtering must use Proxy Protocol or `X-Forwarded-For` at L7 instead.
 - NLB health check should pass only once the node has applied its config.
@@ -418,7 +419,7 @@ Same agent plus a proxy applier. Only for protected systems that cannot run the 
 - Prometheus metrics, Consul/watch trigger, optional element timeouts and expiry syntax
 
 **M6: Proxy mode (Option 2)**
-- HAProxy applier, `proxy` stanza, LB health semantics, UDP strategy
+- HAProxy applier (replaced by the built-in proxy in 0.3.0, D27), `proxy` stanza, LB health semantics, UDP strategy
 
 ---
 
@@ -629,4 +630,13 @@ These were settled after the first review. Where they conflict with earlier sect
 - Drop logging (`log.drops`, local, opt-in): the renderer puts a twin before every drop rule (policy deny, allow_listed default, failed closed and closed_new drops; the final default drop only with `default_inbound`): same match, no verdict, `limit rate R/second burst B packets log prefix "nfsync <drop rule comment>" group G snaplen 128`. A twin rather than `log` in the drop rule itself because `limit` is a match: packets over the limit would skip the drop. The kernel limit is per rule; the agent adds a global cap (`max_events_per_second`) and reports the excess. `ir.Rule.Log` carries the statement; compile, decode (readback must round-trip for drift detection), text and validation support it.
 - The agent reads the group with its own nfnetlink_log client (`internal/droplog`, mdlayher/netlink; no cgo, no libnetfilter_log), copy mode packet, 128 bytes, 100 ms flush timeout. Binding needs CAP_NET_ADMIN and fails with EBUSY if another process holds the group; drop logging then reports the error in `/status` and the agent keeps enforcing. Only packets whose prefix starts with the marker are turned into events. The parser is fuzzed.
 - Proxy mode refusals (HAProxy) are not covered; the built-in proxy (`docs/design/builtin-proxy.md`) emits `proxy_conn` events.
+
+**D27. Built-in proxy replaces HAProxy (2026-12-09; supersedes the HAProxy parts of D18).** Design and rationale: `docs/design/builtin-proxy.md`.
+- Two processes, one binary. The agent (`nfsync run`, root, CAP_NET_ADMIN) keeps fetching, verifying and applying nftables; for the proxy stanza it writes a deterministic `config.json` (listeners, backends, timeouts, the listener lists compiled to prefixes with expiries, and the local proxy settings) and `freshness.json` to `proxy.handoff_dir` (`/run/nfsync/proxy`, `root:nfsync-proxy` 2750, files 0640, written atomically). `nfsync proxy` (`nfsync-proxy.service`, user `nfsync-proxy`, only CAP_NET_BIND_SERVICE) watches the directory (inotify plus a poll), applies the config in place and writes `status.json` to `/run/nfsync-proxy` (applied or rejected, config hash, pid, a 2s heartbeat). The agent waits up to `proxy.check_timeout` for an acknowledgement naming its hash; a rejection or timeout fails the apply and the D18 rollback rules apply unchanged. The proxy trusts only root-owned files in a root-owned directory that is not group/other writable.
+- Handoff in `/run` on purpose: after a reboot the proxy serves nothing (503 on `/healthz`) until the agent of this boot has verified a manifest; while the agent is stopped or restarting the proxy keeps serving the last handoff and its connections. No `Requires`/`PartOf` between the units.
+- Listener lists are evaluated per connection on the PROXY header source (`accept_proxy`) or the peer address: deny first, then any allow list. Staleness and `on_failure` work as on filter policies, using `freshness.json` (staleness keeps counting while the agent is down). A config change closes established connections whose verdict changes from allowed to denied (`revocation` per listener, `max_kills`, `drop_established`, local method `proxy`), never on the first config or a rollback restore (`no_revoke`).
+- Data path: `io.Copy` (splice on Linux) in bounded rounds with deadlines, half-close, resets propagated with `SO_LINGER 0`. Limits taken before `Accept` (per listener and global, default from `RLIMIT_NOFILE`). Backends: DNS re-resolved every `resolve_interval`, TCP health checks, roundrobin/leastconn/source, optional PROXY v2 to servers.
+- Upgrades: `systemctl reload` runs `nfsync proxy reload --pid $MAINPID`, which sends SIGUSR2; the old process starts the binary on disk with the listening sockets as inherited descriptors (no `SO_REUSEPORT`), the new process sends `MAINPID`/`READY=1` (`NotifyAccess=all`) once it has applied the handoff, and the old one stops accepting and drains for `--upgrade-drain-timeout` (1h). `systemctl restart` reports 503 for `--stop-grace`, then drains for `--drain-timeout`.
+- Observability: the proxy's own endpoint (`--listen`, default `127.0.0.1:9181`, optional PROXY header so an NLB HTTP check works in PROXY v2 mode) with `/healthz`, `/status`, `/metrics`; events `proxy_conn` (log_connections all by default), `proxy_revoke`, `proxy_limit`, `proxy_stale`, `proxy_server_state`, `proxy_config`, `proxy_drain`, `proxy_upgrade`, `proxy_suppressed`, rate-limited.
+- Removed: the HAProxy applier and settings (`proxy.haproxy_bin`, `config_dir`, `reload_command` are rejected), no migration period (no live deployments). Tests: unit and race tests for every package, `make proxy-integration` (two processes, real nftables, revocation, upgrade under load) and `make systemd-integration` (the units under systemd).
 

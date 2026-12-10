@@ -85,13 +85,15 @@ the baseline ruleset or the configuration errors. The JSON Schema is `nfsync sch
 | `rollback.command_timeout` | `NFSYNC_ROLLBACK_COMMAND_TIMEOUT` | `10s` | Limit for each run of `rollback.command` (and of the `/healthz` self-request). |
 | `rollback.on_list_changes` | `NFSYNC_ROLLBACK_ON_LIST_CHANGES` | `false` | Also self-check (and roll back) changes that only touch list contents. See [Rollback timer](#rollback-timer). |
 | `revocation.enabled` | `NFSYNC_REVOCATION_ENABLED` | `true` | Kill established flows of newly blocked sources (conntrack entries, sockets). `false` leaves only the rules. See [Revocation](#revocation). |
-| `revocation.methods` | `NFSYNC_REVOCATION_METHODS` (comma-separated) | `["rules","conntrack","sockets"]` | Local allow-list of revocation methods. A manifest can narrow it per policy, never widen it. |
+| `revocation.methods` | `NFSYNC_REVOCATION_METHODS` (comma-separated) | `["rules","conntrack","sockets","proxy"]` | Local allow-list of revocation methods. A manifest can narrow it per policy, never widen it. `proxy`: the built-in proxy may close established connections of clients a listener's lists newly deny ([proxy mode](proxy-mode.md#source-filtering)). |
 | `revocation.max_conntrack_percent` | `NFSYNC_REVOCATION_MAX_CONNTRACK_PERCENT` | `20` | Skip the kill for a policy whose flows to kill exceed this share of the conntrack table (never limits fewer than 100 flows); `0` disables this limit. |
-| `mode` | `NFSYNC_MODE` / `--mode` | `filter` | `filter`: nftables only. `proxy`: nftables plus HAProxy, driven by the manifest's `proxy` stanza; see [proxy mode](proxy-mode.md). |
-| `proxy.haproxy_bin` | `NFSYNC_PROXY_HAPROXY_BIN` | `haproxy` | Proxy mode: the `haproxy` executable used for `haproxy -c -f` on every new config before anything changes. |
-| `proxy.config_dir` | `NFSYNC_PROXY_CONFIG_DIR` | `/etc/haproxy/nfsync` | Proxy mode: directory nfsync owns for rendered configs. Start HAProxy with `-f <config_dir>/current/haproxy.cfg`. |
-| `proxy.reload_command` | `NFSYNC_PROXY_RELOAD_COMMAND` (JSON array, or space-separated words) | `["systemctl","reload-or-restart","haproxy"]` | Proxy mode: argv run without a shell after a new config is in place (also starts HAProxy if it isn't running). Alternatives (master CLI, `kill -USR2`) in [proxy-mode.md](proxy-mode.md#local-settings). |
-| `proxy.check_timeout` | `NFSYNC_PROXY_CHECK_TIMEOUT` | `10s` | Proxy mode: limit for `haproxy -c`, each reload, and the check that every listener accepts connections after a reload. |
+| `mode` | `NFSYNC_MODE` / `--mode` | `filter` | `filter`: nftables only. `proxy`: nftables plus the built-in proxy (`nfsync-proxy.service`), driven by the manifest's `proxy` stanza; see [proxy mode](proxy-mode.md). |
+| `proxy.check_timeout` | `NFSYNC_PROXY_CHECK_TIMEOUT` | `10s` | Proxy mode: how long the agent waits for the proxy to acknowledge a new `config.json`. A rejection or no acknowledgement from a running proxy rolls the manifest back. |
+| `proxy.handoff_dir` | `NFSYNC_PROXY_HANDOFF_DIR` | `/run/nfsync/proxy` | Proxy mode: where the agent writes `config.json` and `freshness.json` for the proxy. Must exist, be owned by root and not be writable by group or others (normally `root:nfsync-proxy`, mode `2750`, created by the `proxy.conf` drop-in). |
+| `proxy.status_dir` | `NFSYNC_PROXY_STATUS_DIR` | `/run/nfsync-proxy` | Proxy mode: where the proxy writes `status.json`. Must differ from `proxy.handoff_dir`. |
+| `proxy.max_connections` | `NFSYNC_PROXY_MAX_CONNECTIONS` | `0` | Proxy mode: the proxy's global limit on concurrent connections. `0`: automatic, from the proxy's file descriptor limit: (`LimitNOFILE` − 512) ÷ 2, about 524,000 with the unit's `LimitNOFILE=1048576`. |
+| `proxy.log_connections` | `NFSYNC_PROXY_LOG_CONNECTIONS` | `all` | Proxy mode: the proxy's `proxy_conn` events: `all`, `denied` (every verdict other than `allow`) or `none`. |
+| `proxy.log_rate` | `NFSYNC_PROXY_LOG_RATE` | `1000` | Proxy mode: maximum connection events per second the proxy logs. |
 | `log.format`, `log.drops.*` | `NFSYNC_LOG_FORMAT`, `NFSYNC_LOG_DROPS_*` | `text`, drop logging off | Log format and drop logging; see [Logs](#logs). |
 | `backend` | `NFSYNC_BACKEND` | `nftables` | `iptables` is reserved for a later milestone. |
 
@@ -102,10 +104,16 @@ kebab case, with `source.` settings prefixed `--source-` (`--source-url`, `--sou
 `--source-consul-token-file`, ...) and
 `rollback.`, `revocation.` and `proxy.` settings prefixed `--rollback-` / `--revocation-` /
 `--proxy-` (`--rollback-window`, `--revocation-methods rules,conntrack`,
-`--proxy-reload-command '["/bin/sh","-c","kill -USR2 $(cat /run/haproxy.pid)"]'`, ...). The
+`--proxy-check-timeout 20s`, ...). The
 exceptions are `--trigger` (`trigger.type`), `--interval` (`trigger.interval`) and `--jitter-percent`
 (`trigger.jitter_percent`). Boolean flags take an optional value (`--allow-fail-open`,
 `--force-version=false`).
+
+The HAProxy settings of earlier releases, `proxy.haproxy_bin`, `proxy.config_dir` and
+`proxy.reload_command` (with `NFSYNC_PROXY_HAPROXY_BIN`, `NFSYNC_PROXY_CONFIG_DIR`,
+`NFSYNC_PROXY_RELOAD_COMMAND` and `--proxy-haproxy-bin`, `--proxy-config-dir`,
+`--proxy-reload-command`), are rejected since 0.3.0 with an error that says to delete them: proxy
+mode runs the built-in proxy.
 
 ## Rollback timer
 
@@ -197,6 +205,9 @@ Candidates are:
   `on_failure: "closed_new"` instead.
 - Methods are the intersection of the local `revocation.methods` and the policy's
   `revocation.methods`: the remote config can tighten, never loosen.
+- In [proxy mode](proxy-mode.md#source-filtering), the built-in proxy revokes connections on its
+  listeners itself (method `proxy`), with the listener's `drop_established` and `max_kills`. Leaving
+  `proxy` out of the local `revocation.methods`, or `revocation.enabled: false`, stops it.
 
 **When.** For list (element-only) updates, right after the apply. For a structural change, only
 after the [rollback window](#rollback-timer) has passed: until then the change may still be rolled
@@ -248,6 +259,8 @@ to answer pings.
 |---|---|---|
 | `/etc/nfsync/agent.json` | `root` `0600` | This config. May contain credentials in `source.url`. |
 | `/var/lib/nfsync/` | `root` `0700` | `state.json`, last applied manifest and signature, `lists/<sha256>` cache. Can be pre-filled for an image with `nfsync seed-state` ([operations.md](operations.md#baking-last-known-good-into-an-image)). |
+| `/run/nfsync/proxy/` | `root:nfsync-proxy` `2750`, files `0640` | Proxy mode: `config.json` and `freshness.json` for the built-in proxy, written by the agent. |
+| `/run/nfsync-proxy/` | `nfsync-proxy` `0755`, file `0644` | Proxy mode: the proxy's `status.json`, read by the agent. |
 | Consul token file | `root` `0600` | The agent has only `CAP_NET_ADMIN` (no `CAP_DAC_OVERRIDE`), so it can't read a `0600` file owned by another user. |
 
 The agent needs `CAP_NET_ADMIN`; the shipped systemd units grant only that capability.
@@ -255,8 +268,9 @@ The agent needs `CAP_NET_ADMIN`; the shipped systemd units grant only that capab
 ## Status endpoint
 
 `GET /healthz` returns `200` once any config (fresh or last-known-good) is enforced and `503` only
-while the agent has never been configured (in [proxy mode](proxy-mode.md), also while HAProxy does not
-serve a config rendered by the agent yet). A stale config is still healthy on purpose: during a
+while the agent has never been configured (in [proxy mode](proxy-mode.md), also while the proxy has
+not acknowledged the config the agent handed over; such a `503` carries the header
+`X-Nfsync-Unhealthy: not-applied`). A stale config is still healthy on purpose: during a
 source outage you don't want a load balancer or autoscaling group to replace every node.
 
 `source_last_success` is the last fetch (or Consul watch) that found a new manifest or the enforced
@@ -271,8 +285,8 @@ counts and changes, warnings, drift events, rollbacks (`rollbacks`, `last_rollba
 `flows_killed_last_apply` / `sockets_killed_last_apply` (totals of the last revocation run) and
 `revocation` (local settings, probed capabilities, and `last_run` with its trigger, duration,
 conntrack table size, per-policy candidates, kills and skipped limits, and errors), and in proxy mode
-`proxy` (applied version and hash, listeners, last reload, last error; see
-[proxy-mode.md](proxy-mode.md#status-and-metrics)). If a load balancer must reach it, set `listen` to a
+`proxy` (acknowledged version and hash, listeners, last handoff, last error, the proxy process; see
+[proxy-mode.md](proxy-mode.md#health-status-and-metrics)). If a load balancer must reach it, set `listen` to a
 reachable address **and** add the load balancer's source range to the safe list.
 
 ## Logs
@@ -300,12 +314,30 @@ filter and alert on events without parsing messages. Lines without `event` are d
 | `revocation` | INFO/ERROR | `trigger`, `flows_killed`, `sockets_killed`, `policies`, `duration_ms` (or `err`) | Established flows of newly blocked sources were killed. |
 | `revocation_skipped` | WARN | `policy`, `limit`, `max`, `flows`, `sockets` | A blast-radius limit stopped the kills (the block is in force). |
 | `capabilities` | INFO/ERROR | `conntrack`, `sockets`, ... (or `err`) | Revocation capabilities at start; drop logging unavailable. |
-| `proxy_applied` / `proxy_failed` | INFO/ERROR | `version`, `hash`, `listeners` / `err` | Proxy mode. |
+| `proxy_applied` | INFO | `version`, `hash`, `listeners`, `no_revoke` | Proxy mode: the proxy acknowledged the config handed over. |
+| `proxy_failed` | ERROR/WARN | `err`, or `version`, `hash`, `reason` | Proxy mode: the proxy config could not be handed over or restored (`err`), or it was handed over while the proxy is not running (WARN, `reason`). |
 | `drop` | INFO | `rule`, `policy`, `reason`, `iif`, `src`, `dst`, `proto`, `sport`, `dport` | A packet was dropped ([drop logging](#drop-logging)). |
 | `drops_suppressed` | WARN | `count`, `max_per_second` | Drop events over `max_events_per_second` were counted, not logged. |
 
 Event names and their fields are a stable interface: new ones may be added; renaming or removing one
 is a breaking change listed in the changelog.
+
+### Proxy events
+
+In [proxy mode](proxy-mode.md#events), the built-in proxy (`journalctl -u nfsync-proxy`, JSON by
+default) logs these events with the same conventions:
+
+| `event` | Level | Fields | When |
+|---|---|---|---|
+| `proxy_conn` | INFO | `listener`, `client`, `peer`, `proxy_header` (`v1`, `v2`, `local`, `none`), `verdict` (`allow`, `deny`, `bad_header`, `no_server`, `connect_failed`, `fail_closed`), `reason`, `aws_vpce`, `backend`, `server`, `server_addr`, `connect_ms`, `bytes_in`, `bytes_out`, `duration_ms`, `close`, `manifest_version` | One per connection: at close when allowed, at refusal otherwise. Backend fields only once a server was chosen; bytes, duration and `close` (`client_fin`, `server_fin`, `client_rst`, `server_rst`, `idle_timeout`, `revoked`, `drain`, `error`) only when allowed. Selected by `proxy.log_connections`, rate-limited by `proxy.log_rate`. |
+| `proxy_config` | INFO/ERROR | `result` (`applied`, `rejected`), `hash` (first 12 hex digits), `version`, `listeners` / `err` | The proxy applied a new `config.json`, or rejected one and kept the previous config. |
+| `proxy_stale` | INFO/WARN | `listener`, `from`, `to` (`enforcing`, `failed_closed`, `failed_closed_new`, `failed_open`) | A listener's staleness state changed. |
+| `proxy_revoke` | INFO/WARN | `listener`, `trigger`, `closed`, or `candidates`, `max_kills` | Established connections were closed because their clients became denied, or (WARN) none were because there were more than `max_kills`. |
+| `proxy_limit` | WARN | `listener`, `scope` (`listener`, `global`) | A connection limit was reached; the listener stops accepting until a connection ends. Rate-limited. |
+| `proxy_server_state` | INFO/WARN | `backend`, `server`, `addr`, `state` (`up`, `down`), `reason`, `err` | A backend server went up or down. |
+| `proxy_suppressed` | WARN | `listener_denials`, `global` (counts) | Connection events dropped by the rate limits, summarised every 10 s. |
+| `proxy_drain` | INFO | `active`, `drain_timeout` | The proxy is stopping and drains its connections. |
+| `proxy_upgrade` | INFO/ERROR | `pid`, `version` (new process); `result` (`handed_over`), `new_pid`, `drain_timeout` (old process); `result` (`failed`), `err` | Zero-downtime upgrade (`systemctl reload nfsync-proxy`): the new process serves; the old one hands over and drains; or the upgrade failed and the old process keeps serving. |
 
 ### Drop logging
 
@@ -343,8 +375,9 @@ Notes:
   `nfsync_drop_events_total{policy}`, `nfsync_drop_events_suppressed_total`,
   `nfsync_drop_log_overruns_total` (packets the kernel could not deliver because the agent fell
   behind).
-- In proxy mode, connections HAProxy refuses (source not allowed by a proxy listener) are not
-  logged by this feature; they never reach an nftables drop rule.
+- In proxy mode, connections the proxy refuses (source not allowed by a proxy listener) are not
+  logged by this feature; they never reach an nftables drop rule. The proxy logs them as `proxy_conn`
+  events ([Proxy events](#proxy-events)).
 
 ### Shipping logs to CloudWatch, Graylog or Datadog
 
@@ -427,14 +460,14 @@ in-memory state as `/status`; counters (`_total`) count since the agent process 
 | `nfsync_apply_total` | counter | `mode` = `full`\|`elements`\|`noop` | Successful kernel applies (including baseline, drift repair and rollback reverts). |
 | `nfsync_apply_duration_seconds` | gauge | | Duration of the last successful apply. |
 | `nfsync_apply_seconds_total` | counter | | Total time in successful applies (`rate()` / `rate(nfsync_apply_total)` = mean). |
-| `nfsync_rollbacks_total` | counter | | Structural changes reverted by the rollback timer (and, in proxy mode, manifests reverted after a failed HAProxy apply). |
+| `nfsync_rollbacks_total` | counter | | Structural changes reverted by the rollback timer (and, in proxy mode, manifests reverted because the proxy rejected or did not acknowledge their config). |
 | `nfsync_drift_events_total` | counter | | Kernel table found changed or missing and re-applied. |
 | `nfsync_revocation_runs_total` | counter | | Revocation runs. |
 | `nfsync_revoked_flows_total` | counter | | Conntrack entries removed by revocation. |
 | `nfsync_revoked_sockets_total` | counter | | TCP sockets destroyed by revocation. |
 | `nfsync_revocation_skipped_total` | counter | `policy` | Runs in which a policy's kills were skipped by `max_kills` / `max_conntrack_percent`. |
 | `nfsync_revocation_capability` | gauge | `method` = `conntrack`\|`sockets` | 1 when the layer is enabled locally and supported (probed at startup). |
-| `nfsync_proxy_applied`, `nfsync_proxy_config_version`, `nfsync_proxy_listeners`, `nfsync_proxy_reload_total{result}`, `nfsync_proxy_last_reload_timestamp_seconds`, `nfsync_proxy_last_error_timestamp_seconds` | | | Proxy mode only; see [proxy-mode.md](proxy-mode.md#status-and-metrics). |
+| `nfsync_proxy_applied`, `nfsync_proxy_config_version`, `nfsync_proxy_listeners`, `nfsync_proxy_handoff_total{result}`, `nfsync_proxy_last_handoff_timestamp_seconds`, `nfsync_proxy_last_error_timestamp_seconds` | | | Proxy mode only; see [proxy-mode.md](proxy-mode.md#health-status-and-metrics). The proxy's own metrics are served by the proxy, not the agent. |
 
 Per-rule packet/byte counters from the kernel are not exported: reading them back means a netlink
 dump of the table on every scrape (the applier's read-back also decodes every set element, tens of

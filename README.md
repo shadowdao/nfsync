@@ -63,13 +63,16 @@ containers and Kubernetes NodePorts are therefore filtered on the port the clien
 
 ### Proxy mode
 
-> HAProxy will be replaced by a built-in proxy in 0.3.0 ([design note](docs/design/builtin-proxy.md)).
-
 For services that can't run the agent (managed databases, appliances), `mode: "proxy"` runs nfsync on
-a fleet of proxy hosts behind a load balancer: the same nftables filtering, plus an HAProxy config
-rendered from the manifest's `proxy` stanza, validated with `haproxy -c`, swapped in atomically and
-reloaded. `/healthz` turns `200` only once both are applied, so a load balancer sends traffic to a
-host only when it filters and proxies. See [docs/proxy-mode.md](docs/proxy-mode.md).
+a fleet of proxy hosts behind a load balancer: the same nftables filtering, plus the built-in TCP
+proxy (`nfsync proxy`, same binary, its own unprivileged service) serving the manifest's `proxy`
+stanza. The agent hands the proxy its config after nftables is applied; the proxy applies it in place
+and enforces the listeners' allow and deny lists on the client address, also from a PROXY protocol
+header, with revocation and staleness handling like nftables. The proxy's `/healthz` turns `200` only
+once it serves a config the agent handed over in this boot, so a load balancer sends traffic to a
+host only when it filters and proxies. Agent restarts don't touch proxied connections, and
+`systemctl reload nfsync-proxy` upgrades the proxy without closing its ports. See
+[docs/proxy-mode.md](docs/proxy-mode.md).
 
 ### Failure behaviour
 
@@ -125,8 +128,9 @@ install -m 0644 packaging/systemd/*.service /etc/systemd/system/
 systemctl enable --now nfsync-baseline.service nfsync.service
 ```
 
-Proxy mode also needs the drop-ins in `packaging/systemd/*.service.d/`; see
-[docs/proxy-mode.md](docs/proxy-mode.md#setting-up-a-proxy-host).
+Proxy mode also needs `nfsync-proxy.service`, its system user (`packaging/sysusers.d/`) and the
+agent's drop-in in `packaging/systemd/nfsync.service.d/`; see
+[docs/proxy-mode.md](docs/proxy-mode.md#install).
 
 ### Container image (Kubernetes nodes)
 
@@ -190,26 +194,28 @@ nfsync status                                               # what the running a
 - [Running in production](docs/operations.md): boot and config delivery, new instances during
   source outages, long-lived connections, safe lists for clustered services, conntrack, drift.
 - [Writing and publishing a config](docs/publishing.md): manifest, lists, signing, publish order.
-- [Proxy mode](docs/proxy-mode.md): nfsync + HAProxy in front of services that can't run the agent
-  (topology, PROXY protocol, the `proxy` stanza, failure behaviour, UDP).
+- [Proxy mode](docs/proxy-mode.md): nfsync and its built-in proxy in front of services that can't
+  run the agent (topology, install, PROXY protocol, the `proxy` stanza, failure behaviour, metrics,
+  upgrades, UDP).
   - [On AWS: NLB → proxy hosts → service](docs/aws-nlb-proxy.md): client IP, health checks, Terraform, sizing, costs, WAF
     - [Proxy AMI (Packer)](packaging/packer/README.md) and [Terraform module](deploy/terraform/modules/nfsync-proxy/README.md) ([example](deploy/terraform/examples/basic/README.md))
 - [Kubernetes nodes](docs/kubernetes.md): the container image, DaemonSet, what is and isn't
   filtered on a node, safe list per CNI, rollout, removal.
-- [Design specification](nfsync-spec.md); [built-in proxy design note](docs/design/builtin-proxy.md) (draft, replaces HAProxy in 0.3.0)
+- [Design specification](nfsync-spec.md); [built-in proxy design note](docs/design/builtin-proxy.md)
 
 ## Commands
 
 | Command | Purpose |
 |---|---|
 | `nfsync run [--once]` | The agent: reconcile on a timer (or once), serve `/healthz` and `/status`, repair drift. |
+| `nfsync proxy` | Proxy mode: the built-in TCP proxy (`nfsync-proxy.service`). `nfsync proxy reload --pid PID` upgrades a running proxy to the binary on disk without closing its ports (`systemctl reload nfsync-proxy`). |
 | `nfsync apply-baseline` | Early-boot oneshot: last-known-good if valid, otherwise drop-all plus the safe list. |
 | `nfsync seed-state` | Fetch and verify the current manifest into `state_dir` without touching the firewall, to bake last-known-good into a machine image. |
 | `nfsync status` | Print the local agent's `/status` (from `$NFSYNC_LISTEN`, default `127.0.0.1:9180`). |
 | `nfsync healthcheck [--live]` | Container probes: exit 0 iff `/healthz` is 200 (`--live`: the agent answers at all). |
 | `nfsync delete-table` | Uninstall: delete the agent's table (`--table-name`, default `nfsync`) and nothing else. Stop the agent first. Refuses a table without nfsync's marker chain unless `--force` is given. |
 | `nfsync validate <config.json>` | Offline validation; checks local list files and hashes too. |
-| `nfsync render <config.json>` | Print the nftables ruleset for a config (or `--baseline`; `--proxy` prints the HAProxy config). |
+| `nfsync render <config.json>` | Print the nftables ruleset for a config (or `--baseline`; `--proxy` prints the `config.json` the agent would hand over to the proxy). |
 | `nfsync keygen` / `sign` / `hash` | Signing keys, detached signatures, list hashes. |
 | `nfsync build <project-dir> --out DIR` | CI: normalize lists, write a content-addressed release with `config.json` (and `.sig` with `--sign-key`), with safety warnings. |
 | `nfsync diff <old> <new>` | CI: policy and per-list prefix changes between two releases or published locations (`--format markdown` for PR comments). |
@@ -235,12 +241,11 @@ See [publishing.md](docs/publishing.md#building-a-release) for the project forma
   states; each still enforces either the old or the new policy.
 - **EL8 (kernel 4.18).** Expiring entries are removed by the kernel's garbage collector up to about
   a second late, and rejected rulesets report an errno without the kernel's message.
-- **Proxy mode** is TCP only: no HTTP mode, no UDP, no HAProxy logging or tuning settings in the
-  manifest, and backend host names are resolved only when HAProxy reloads. It needs HAProxy 2.4 or
-  newer (EL8 ships 1.8), and `setsebool -P haproxy_connect_any 1` on SELinux-enforcing hosts. With
-  PROXY protocol v2 on an AWS NLB target group, use a TCP health check on the traffic port: the NLB
-  also sends the PROXY header to the `/healthz` port, which then answers 400
-  ([docs/aws-nlb-proxy.md](docs/aws-nlb-proxy.md)).
+- **Proxy mode** is TCP passthrough only: no HTTP mode, no TLS termination, no UDP. Health checks are
+  TCP connects. A crash of the proxy drops every proxied connection on that host (systemd restarts it
+  after a second); planned upgrades with `systemctl reload nfsync-proxy` keep connections. The proxy
+  is new code on an internet-facing path (behind the load balancer and nftables); see
+  [docs/proxy-mode.md](docs/proxy-mode.md).
 - **Agent config changes** (`agent.json`) take effect on restart and don't go through the rollback
   self-check; roll them out to a canary group first. Manifest changes do get the self-check.
 - **The signing key controls every port outside the safe list.** A signed manifest can open a port
@@ -253,7 +258,8 @@ See [publishing.md](docs/publishing.md#building-a-release) for the project forma
 
 ## Security
 
-nfsync runs as root and decides what reaches your hosts. The threat model and what the signature
+nfsync runs as root and decides what reaches your hosts (the proxy-mode proxy runs as its own
+unprivileged user). The threat model and what the signature
 covers are in [docs/security-model.md](docs/security-model.md). Report vulnerabilities privately as
 described in [SECURITY.md](SECURITY.md), never in a public issue.
 
@@ -268,7 +274,8 @@ are tested and merged, and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
 make test            # unit tests, no privileges
 make integration     # real nftables in a disposable Docker container (CAP_NET_ADMIN)
 make s3-integration  # S3 source against MinIO in Docker
-make proxy-integration  # proxy mode: nfsync + HAProxy + nftables in Docker
+make proxy-integration  # proxy mode: agent + built-in proxy + nftables in Docker
+make systemd-integration  # the units from packaging/ under a real systemd (privileged container)
 ```
 
 CI runs the unit and integration tests on `amd64` and `arm64`, plus `govulncheck` on every change

@@ -377,7 +377,7 @@ Put an `expires=<time>` token in an entry's trailing comment to make it temporar
 | `environment` | yes | Must equal the agent's `environment`. Use one per fleet (`prod`, `staging`, ...). |
 | `expires` | yes | RFC 3339 time. Agents refuse the manifest after it, and a source still serving it after that no longer counts as reachable for `max_staleness` (`last_error`: "source serves an expired manifest"). Re-publish before it passes (a week is typical, with a daily CI publish). |
 | `filter` | no | Policies and lists. |
-| `proxy` | no | HAProxy listeners and backends for agents in [proxy mode](proxy-mode.md); ignored by agents in filter mode. See [below](#proxy-stanza). |
+| `proxy` | no | Listeners and backends of the built-in proxy for agents in [proxy mode](proxy-mode.md); ignored by agents in filter mode. See [below](#proxy-stanza). |
 
 ### Policies
 
@@ -425,7 +425,7 @@ killed connections. See [agent configuration](agent-config.md#revocation).
 
 ### Proxy stanza
 
-Only for agents in `mode: "proxy"` (nfsync + HAProxy in front of services that can't run the agent;
+Only for agents in `mode: "proxy"` (nfsync and its built-in proxy in front of services that can't run the agent;
 filter-mode agents ignore the stanza, proxy-mode agents reject a manifest without one). It is
 hashed separately from `filter` and covered by the same signature:
 
@@ -434,24 +434,32 @@ hashed separately from `filter` and covered by the same signature:
   "listeners": [
     { "name": "web", "port": 443, "backend": "app" },
     { "name": "via-cdn", "port": 8443, "backend": "app", "accept_proxy": true,
-      "allow": ["partners"], "deny": ["blocklist-abuse"] }
+      "allow": ["partners"], "deny": ["blocklist-abuse"], "max_connections": 20000 }
   ],
   "backends": [
     { "name": "app", "balance": "leastconn",
       "servers": [ { "name": "app-1", "address": "10.0.1.10:443" }, { "name": "app-2", "address": "app-2.internal:443" } ] }
   ],
-  "timeouts": { "connect": "5s", "client": "10m", "server": "10m" }
+  "timeouts": { "connect": "5s", "client": "10m", "server": "10m", "proxy_header": "3s" },
+  "resolve_interval": "30s"
 }
 ```
 
 Listeners are TCP only (`mode: "http"` and `"udp"` are rejected with an explanation). Clients are
 filtered by the `filter` policies on the listener ports; `allow`/`deny` on a listener name lists from
-`filter.lists` that HAProxy enforces on the PROXY-protocol client address of an `accept_proxy`
-listener. Validation checks names, ports (one listener per port and address), backend and list
-references and server addresses, and warns about listener ports no filter policy covers and about
+`filter.lists` that the proxy enforces on the client address (from the PROXY header on an
+`accept_proxy` listener), with revocation and, optionally, `max_staleness`/`on_failure` as on
+policies. Validation checks names, ports (one listener per port and address), backend and list
+references and server address syntax (DNS names are resolved by the proxy, so a name that does not
+resolve is not a validation error), and warns about listener ports no filter policy covers and about
 `accept_proxy` listeners without lists. Every field and the failure behaviour are in
 [proxy-mode.md](proxy-mode.md#the-proxy-stanza); `nfsync render --proxy config.json` prints the
-resulting `haproxy.cfg`.
+`config.json` the agent would hand over to the proxy.
+
+The listener fields `max_connections`, `on_failure`, `max_staleness` and `revocation`, and
+`timeouts.proxy_header` and `resolve_interval`, are new in 0.3.0. Earlier agents (filter mode
+included) reject manifests that use them, so publish them only once every agent reading the
+manifest runs 0.3.0 or later.
 
 Unknown fields anywhere are errors, reported with their path (for example
 `filter.policies[1].modee: unknown field (did you mean "mode"?)`). Agents also reject manifests that

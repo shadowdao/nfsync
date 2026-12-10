@@ -6,6 +6,60 @@ All notable changes to nfsync are recorded here. The format follows
 manifest format, agent settings or command-line interface; such changes are listed under
 **Changed** with migration notes.
 
+## [Unreleased]
+
+The built-in proxy ([docs/design/builtin-proxy.md](docs/design/builtin-proxy.md)): proxy mode no
+longer drives HAProxy. `nfsync proxy` is a TCP proxy in the same binary, run as its own
+unprivileged service, and the agent hands it the manifest's proxy stanza and lists.
+
+### Changed
+
+- **Proxy mode uses the built-in proxy; HAProxy is no longer supported.** The agent compiles the
+  proxy stanza and the lists its listeners use into `/run/nfsync/proxy/config.json` and waits for
+  `nfsync-proxy.service` to acknowledge it (`proxy.check_timeout`); a config the proxy rejects
+  (for example a listener port it cannot bind) is reported and rolled back like a failed apply.
+  Migration: install `nfsync-proxy.service` and its sysusers file from `packaging/`, enable it,
+  stop and disable HAProxy, and remove `proxy.haproxy_bin`, `proxy.config_dir` and
+  `proxy.reload_command` from the agent config: they are now rejected. Manifests need no change.
+- Backend server DNS names are resolved by the proxy at load and every `resolve_interval`
+  (default 30s). An unresolvable name marks the server down instead of rejecting the manifest.
+- Terraform module: the target groups health-check the proxy's `/healthz` on port 9181, which
+  accepts the NLB's PROXY v2 header, so the same HTTP check works with
+  `client_ip_mode = "proxy_protocol_v2"`. `health_check.on_traffic_port` is removed. The agent's
+  status endpoint listens on `127.0.0.1:9180` only.
+- AMI: no HAProxy package; `nfsync-proxy.service` is installed and enabled, and
+  `nfsync-configure` sets its `GOMEMLIMIT` to 75% of the instance's memory. The Packer variables
+  `haproxy_version` and `haproxy_nofile` and the `haproxy` tag are removed.
+
+### Added
+
+- `nfsync proxy`: listeners with optional PROXY v1/v2 headers, allow and deny lists evaluated per
+  connection, round-robin/least-connections/source balancing, active TCP health checks,
+  connect/idle/header timeouts, and per-listener (`max_connections`) and global
+  (`proxy.max_connections`) connection limits.
+- Revocation in the proxy: a list change closes established connections of clients that become
+  denied, bounded by the listener's `revocation` settings and the agent's `revocation.methods`
+  (new method `proxy`).
+- Staleness and failure modes on proxy listeners (`max_staleness`, `on_failure`), as on filter
+  policies. Staleness keeps counting while the agent is stopped: the agent writes
+  `freshness.json` and the proxy reads it.
+- Zero-downtime upgrades: `systemctl reload nfsync-proxy` (`nfsync proxy reload`) starts the new
+  binary with the listening sockets inherited, and the old process drains its connections for up
+  to `--upgrade-drain-timeout` (default 1h). `systemctl restart` drains for `--drain-timeout` after
+  `--stop-grace`.
+- The proxy's own HTTP endpoint (default `127.0.0.1:9181`, PROXY header optional): `/healthz`,
+  `/status` and `/metrics` (`nfsync_proxy_*` connection, byte, verdict, backend and revocation
+  metrics).
+- Connection events (`proxy.log_connections`: `all` by default, `denied` or `none`, rate-limited
+  by `proxy.log_rate`): `proxy_conn`, `proxy_revoke`, `proxy_limit`, `proxy_stale`,
+  `proxy_server_state`, `proxy_config`, `proxy_drain`, `proxy_upgrade`, `proxy_suppressed`.
+- `nfsync-proxy.service` keeps `CAP_NET_BIND_SERVICE` so listeners can use ports below 1024.
+
+### Removed
+
+- The HAProxy applier, its systemd drop-in (`haproxy.service.d/nfsync.conf`) and the AMI's
+  HAProxy drop-in.
+
 ## [0.2.0] - 2026-12-09
 
 Fixes and options from the pre-pilot code review in
@@ -164,6 +218,7 @@ Tested on Ubuntu 22.04/24.04, Debian 12/13, Amazon Linux 2023, AlmaLinux and Roc
 on amd64 and arm64 (kernels 4.18, 5.14, 6.1, 6.8, 6.12, 6.18, 7.0). See the README for per-kernel
 differences.
 
+[Unreleased]: https://github.com/shadowdao/nfsync/compare/v0.2.0...HEAD
 [0.2.0]: https://github.com/shadowdao/nfsync/releases/tag/v0.2.0
 [0.1.1]: https://github.com/shadowdao/nfsync/releases/tag/v0.1.1
 [0.1.0]: https://github.com/shadowdao/nfsync/releases/tag/v0.1.0
