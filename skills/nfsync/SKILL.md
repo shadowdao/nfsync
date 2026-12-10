@@ -109,8 +109,8 @@ Offer to scaffold the project next.
 - Proxy client IP: preserved (NLB instance targets) → filter policies on listener ports (option A);
   rewritten → `accept_proxy` + listener `allow`/`deny`, policy admits only the LB (option B). Backend
   needs client IP → `send_proxy_v2`.
-- Proxy sizing (c7g.large, measured): ~32,000 new conn/s per 2-vCPU host (~50 µs CPU each), ~15 KB
-  and 2 fds per idle connection, bytes cross the host twice (≤ ½ baseline bandwidth), < ~10,000
+- Proxy sizing (c7g.large, measured): ~32,000 new conn/s per 2-vCPU host (~50 µs CPU each), ~11 KB
+  (4 KB proxy + 7 KB kernel) and 2 fds per idle connection, bytes cross the host twice (≤ ½ baseline bandwidth), < ~10,000
   concurrent connections per backend server address, conntrack ≥ 2 × concurrent + conn/s × 120 s;
   size for 2 × peak with one AZ gone, then load test.
 

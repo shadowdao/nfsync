@@ -455,7 +455,7 @@ policies. Validation checks names, ports (one listener per port and address), ba
 references and server address syntax (DNS names are resolved by the proxy, so a name that does not
 resolve is not a validation error), and warns about listener ports no filter policy covers and about
 `accept_proxy` listeners without lists. Every field and the failure behaviour are in
-[proxy-mode.md](proxy-mode.md#the-proxy-stanza); `nfsync render --proxy config.json` prints the
+[proxy-mode.md](proxy-mode.md#the-proxy-stanza); `nfsync render --config agent.json --proxy config.json` prints the
 `config.json` the agent would hand over to the proxy.
 
 The listener fields `max_connections`, `on_failure`, `max_staleness` and `revocation`, and

@@ -901,7 +901,8 @@ idle. A 4 GiB `c7g.large` should hold 50k idle connections with either engine. A
 `t4g.small` probably cannot with `splice`. Section 8.4 decides.
 
 Measured (section 8.4 shakeout, `c7g.large`, `buffered`): about 770 MB RSS with 50k connections
-held, 2 fds per connection, about 0.03 cores at rest.
+held, 2 fds per connection, about 0.03 cores at rest. The event-loop engine (section 4.6): about
+200 MB (HAProxy about 470 MB), plus about 330 MB of kernel socket memory for either.
 
 Expected limits, in the order they are usually hit: network baseline bandwidth, EC2 conntrack
 allowance, kernel conntrack (`docs/aws-nlb-proxy.md:832-856`, unchanged), then proxy memory.
@@ -1318,13 +1319,13 @@ only in memory, or bring the decision back to the project owner. Results (raw da
 instance details) are committed under `test/load/` and summarised in the release notes and
 `docs/aws-nlb-proxy.md` "Sizing", replacing the HAProxy-based estimates.
 
-#### 8.4.1 Results so far (interim, 2026-12-10)
+#### 8.4.1 Results (2026-12-10)
 
 The rig is in `test/load/` (Terraform, `run.sh`, `analyze.py`). Stacks: proxy `c7g.large`
 (load generator `c7g.4xlarge`, backend `c7g.2xlarge`) and proxy `t4g.small`. HAProxy 3.2.28 runs
-the config nfsync 0.2.0 rendered. The full matrix (L1-L7 on both stacks) has not completed yet:
-the first full run stopped after an hour when the operator's AWS session expired. `run.sh remote`
-now runs each stack from its own load generator.
+the config nfsync 0.2.0 rendered. `run.sh remote` runs each stack from its own load generator.
+The full matrix with the event-loop engine is at the end of this section; the steps before it
+are how the engine got there.
 
 Defects found and fixed in `nfsync proxy`:
 
@@ -1373,7 +1374,39 @@ running several times a second over a small heap. Removing the per-connection al
 hundred milliseconds at p99 for both engines (the proxy host warming up after an idle period);
 the maxima above ignore it.
 
-The full matrix (L1-L7, both stacks) with the event-loop engine: see below once it has run.
+**Full matrix, run 12100339** (`test/load/results/12100339`, summary in
+`summary-comparison.csv`). Rounds alternated HAProxy, nfsync, nfsync, HAProxy on the same hosts;
+L1 is the best of each engine's two rounds, the rest its first round.
+
+| | `c7g.large` HAProxy | `c7g.large` nfsync | `t4g.small` HAProxy | `t4g.small` nfsync |
+|---|---|---|---|---|
+| L1 maximum, plain / lists / PROXY v2 (conn/s) | 32.5k / 30k / 30k | 32.5k / 30k / 30k | 20k / 17.5k / 17.5k | 20k / 17.5k / 17.5k |
+| L2 throughput (Gbit/s; backend alone 14.9 / 12.4) | 12.36 | 12.36 | 4.94 | 4.92 |
+| L3 p99 RTT at 10k req/s, plain / lists / PROXY v2 (µs) | 210 / 205 / 201 | 198 / 198 / 211 | 1515 / 919 / 952 | 1118 / 1093 / 984 |
+| L4 p99 RTT, 50k connections held (µs) | 302 | 369 | 3031 | 3769 |
+| L5 p99 RTT, lists updated every 10 s (µs) | 404 | 537 | 3768 | 3887 |
+| Peak RSS, 50k connections held (MB) | 468 | 198 | 468 | 244 |
+| Held connections lost (of 50k) | 0 | 648 | 8 | 105 |
+| L6: failed connections over two upgrades; p99 connect | 0; 41 ms | 0; 148 ms | 0; 57 ms | 0; 35 ms |
+| L7 soak, 20 min: rate; errors; p99 connect | 22,750/s; 2.1 %; 4.9 ms | 22,750/s; 2.0 %; 3.1 ms | 12,250/s; 0; 44 ms | 14,000/s; 0; 42 ms |
+| L7: RSS at the end; held connections lost (of 10k) | 174 MB; 0 | 59 MB; 0 | 145 MB; 0 | 52 MB; 0 |
+
+L1, L2 and L3 meet their criteria on both stacks. The `c7g.large` soak errors (both engines,
+echo timeouts) are the rig: the load generator's connection tracking. Through the NLB about half
+of all new connections timed out for both engines alike: the rig's NLB has cross-zone load
+balancing off and the proxy sits in one zone, so the NLB rows of L1 say nothing about the proxy
+(L3 through the NLB, on long-lived connections, matched: p99 about 700-750 µs for both). The
+kernel's socket memory for 50k held connections (about 330 MB of unreclaimable slab, the same
+for both engines) comes on top of the RSS above.
+
+The losses of held connections are the proxy's client keepalive (60 s, then 4 probes 15 s
+apart) closing connections whose path had stopped answering: the `c7g.large` proxy host's
+`TcpExtTCPAbortOnTimeout` was 648, exactly the connections lost. HAProxy without keepalive (as
+0.2.0 rendered it) cannot notice a dead path and keeps such connections open; with the same
+keepalive it lost 610 of 50k in an earlier run. A rerun with 9 probes (about 3 minutes 15 s of
+silence before giving up) lost more, not fewer (1,998 of 50k within 10 minutes on `c7g.large`), so the paths stay dead
+for minutes. Neither host runs netfilter connection tracking, so the packets are lost in the
+VPC, not on the hosts. The keepalive stays at 4 probes.
 
 Other findings:
 
@@ -1388,7 +1421,9 @@ Other findings:
   leaving it and never reaching the proxy, while probes in the other direction were answered.
   HAProxy with the same keepalive (`clitcpka` 60 s/15 s/4) lost 610 of 50k the same way.
   HAProxy without keepalive, as 0.2.0 rendered it, lost none. So L4/L5 loss counts compare
-  different keepalive settings, and the drops themselves are not yet explained.
+  different keepalive settings, and the drops themselves are not yet explained. The `t4g.small`
+  proxy host is over its packets-per-second allowance for the whole hold test
+  (`pps_allowance_exceeded`), which explains the drops there.
 - **L3 (HAProxy, first round):** p99 RTT about 200-213 µs direct (backend alone: see the
   baselines), 707-727 µs through the NLB, at 1k and 10k requests/s.
 

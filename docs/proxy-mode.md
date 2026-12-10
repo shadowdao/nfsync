@@ -540,7 +540,7 @@ the proxy's `/healthz` instead.
 | `nfsync_proxy_last_handoff_timestamp_seconds` | gauge | Last `config.json` write. |
 | `nfsync_proxy_last_error_timestamp_seconds` | gauge | When `proxy.last_error` was recorded. |
 
-`nfsync render --proxy <config.json>` prints the `config.json` the agent would hand over for a
+`nfsync render --config <agent.json> --proxy <config.json>` prints the `config.json` the agent would hand over for a
 manifest, and `nfsync diff` lists changed listeners, backends, timeouts and `resolve_interval`.
 
 ## Events

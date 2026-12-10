@@ -769,9 +769,10 @@ it is for very high rates of new connections (item 4). The limits are:
 2. **Tracked connections.** Each proxied connection is two kernel conntrack entries (client → proxy,
    proxy → service), plus entries in TIME_WAIT for a while after close. EC2 also tracks every
    NLB connection at the hypervisor, with a per-instance-type maximum.
-3. **Memory per connection.** Goroutine stacks and socket buffers in the kernel; no userspace
-   buffers while a connection is idle. Measured on `c7g.large`: about 770 MB of proxy RSS with
-   50,000 connections held (about 15 KB each), 2 file descriptors per connection. The AMI's
+3. **Memory per connection.** No userspace buffers while a connection is idle. Measured on
+   `c7g.large`: about 200 MB of proxy RSS with 50,000 connections held (about 4 KB each; HAProxy
+   about 470 MB), plus about 330 MB of kernel socket memory for the 100,000 sockets (the same for
+   any proxy), and 2 file descriptors per connection. The AMI's
    `nfsync-configure` caps the proxy's Go heap at 75% of the instance's memory (`GOMEMLIMIT`, drop-in
    `nfsync-proxy.service.d/30-memory.conf`).
 4. **New connections per second.** Each new connection costs the proxy about 50 µs of CPU on
@@ -780,7 +781,7 @@ it is for very high rates of new connections (item 4). The limits are:
    with the same CPU per connection and the same p99 latency). Hosts that mostly carry
    long-lived connections are far from this; for short connections at high rates, scale out. The
    measurements are in
-   [the design note](design/builtin-proxy.md#841-results-so-far-interim-2026-12-10).
+   [the design note](design/builtin-proxy.md#841-results-2026-12-10).
 5. **Source ports per server address.** Every proxied connection to one server address and port
    uses one local port from `net.ipv4.ip_local_port_range` (default `32768 60999`, about 28,000
    ports). Linux prefers even ports for `connect()`; once about half the range towards one server

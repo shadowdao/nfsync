@@ -154,7 +154,7 @@ Measured numbers (docs/aws-nlb-proxy.md#sizing, `c7g.large`, 2 vCPU):
 | Resource | Measured | Rule of thumb |
 |---|---|---|
 | New connections | ~50 µs CPU each → ~32,000 new conn/s per 2-vCPU host | hosts for rate ≈ peak new conn/s ÷ 32,000, doubled for headroom |
-| Concurrent connections | ~15 KB proxy RSS each (770 MB at 50k), 2 fds each | memory ≈ concurrent × 15 KB; Go heap capped at 75% of RAM by the AMI |
+| Concurrent connections | ~4 KB proxy RSS + ~7 KB kernel socket memory each (200 MB + 330 MB at 50k), 2 fds each | memory ≈ concurrent × 11 KB; Go heap capped at 75% of RAM by the AMI |
 | Bandwidth | every byte crosses the host twice | sustained throughput ≤ ~½ of the **baseline** (not burst) bandwidth |
 | Conntrack | 2 entries per proxied connection + TIME_WAIT | `nf_conntrack_max` ≥ 2 × peak concurrent + new conn/s × 120 s, plus headroom |
 | Source ports | one local port per connection to a server address | above ~10,000 concurrent (incl. TIME_WAIT) to one server address: widen `ip_local_port_range` (e.g. `1024 65535`) or add server addresses/ports |
@@ -169,7 +169,7 @@ Worked example (2 AZs, peak 2,000 new conn/s, 60,000 concurrent, 200 Mbit/s serv
 assume one AZ is gone, so one AZ's hosts carry the whole peak:
 
 - CPU: 2,000 × 50 µs = 0.1 vCPU (5% of a 2-vCPU host); 2× peak still 10%.
-- Memory: 60,000 × 15 KB ≈ 0.9 GB; 2× peak ≈ 1.8 GB → a 4 GiB type is enough.
+- Memory: 60,000 × 11 KB ≈ 0.7 GB; 2× peak ≈ 1.3 GB → a 4 GiB type is enough.
 - Bandwidth: 200 Mbit/s × 2 (in and out) = 400 Mbit/s; 2× peak = 800 Mbit/s. `c7g.large` baseline
   is 0.937 Gbit/s, so one host per AZ is too tight for the 2× target → 2 × `c7g.large` per AZ, or
   1 × `c7gn.large` per AZ (6.25 Gbit/s baseline).
