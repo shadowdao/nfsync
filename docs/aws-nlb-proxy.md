@@ -17,6 +17,7 @@ Prices are **examples** for us-east-1, on-demand, as of that date.
 - [Deploying: AMI + Terraform module](#deploying-ami--terraform-module)
 - [When to use this pattern](#when-to-use-this-pattern)
 - [Client IP: preservation or PROXY protocol](#client-ip-preservation-or-proxy-protocol)
+- [UDP listeners](#udp-listeners)
 - [Security groups](#security-groups)
 - [Health checks](#health-checks)
 - [Example: Terraform without the module (quick start)](#example-terraform-without-the-module-quick-start)
@@ -66,7 +67,7 @@ The repository ships the pieces this guide describes, ready to use:
 | | What it is |
 |---|---|
 | [`packaging/packer`](../packaging/packer/README.md) | Packer template for an **AL2023 proxy AMI** (arm64 or amd64): nfsync (release verified with the release key, or a local dev build), the units and drop-ins from `packaging/systemd` including `nfsync-proxy.service` and its system user, the proxy's health endpoint on `0.0.0.0:9181` with a 25 s stop grace, the conntrack tuning from [Sizing](#sizing), IMDSv2 required, encrypted gp3 root. **No agent config** in the image. |
-| [`deploy/terraform/modules/nfsync-proxy`](../deploy/terraform/modules/nfsync-proxy/README.md) | Terraform module: NLB with security group, one listener + target group per port, health check on the proxy's `/healthz` (port 9181), host security group, launch template, ASG with rolling instance refresh, least-privilege instance role for the S3 source, optional S3 gateway endpoint. Renders `agent.json` from its inputs. |
+| [`deploy/terraform/modules/nfsync-proxy`](../deploy/terraform/modules/nfsync-proxy/README.md) | Terraform module: NLB with security group, one listener + target group per port (TCP, UDP or both), health check on the proxy's `/healthz` (port 9181), host security group, launch template, ASG with rolling instance refresh, least-privilege instance role for the S3 source, optional S3 gateway endpoint. Renders `agent.json` from its inputs. |
 | [`deploy/terraform/examples/basic`](../deploy/terraform/examples/basic/README.md) | Runnable example: its own VPC (public NLB subnets, private host subnets, no NAT), config bucket, the module, a tiny test backend. |
 
 The usual flow:
@@ -104,6 +105,9 @@ the manifest must match (filter policies with client lists for A; `accept_proxy`
 `allow`/`deny` on the listeners and a policy admitting only the module's `nlb_subnet_cidrs`
 output for B). Both modes use the same health check: HTTP `/healthz` on port 9181.
 
+**UDP.** A listener with `protocol = "UDP"` (or `"TCP_UDP"` for both on one port) in the module's
+`listeners` forwards datagrams to the proxy's UDP listeners; see [UDP listeners](#udp-listeners).
+
 The rest of this page explains the choices the module and the AMI make, and shows the same setup
 as plain Terraform and user data, for when you can't build an AMI.
 
@@ -126,7 +130,7 @@ Alternatives, and when they are the better fit:
 | ALB + AWS WAF | HTTP/HTTPS services: IP sets **and** L7 rules (rate limits, managed rule groups, bot control). | HTTP only. IP sets hold up to 10,000 CIDRs each ([WAF quotas](https://docs.aws.amazon.com/waf/latest/developerguide/limits.html)); a web ACL references at most 50 sets/rule groups. |
 | CloudFront + AWS WAF | Public HTTP(S) with global clients; caching; DDoS absorption at the edge. | HTTP(S) only; origin must then accept only CloudFront. |
 | AWS Network Firewall | VPC-wide stateful inspection (Suricata rules, domain filtering) for many workloads, managed by AWS. | Per-endpoint hourly and per-GB charges (see [costs](#keeping-costs-down)); rules are managed through AWS APIs, not your signed lists. |
-| **NLB + nfsync proxy hosts** (this guide) | TCP services, large or fast-changing IP lists, lists shared with non-AWS hosts, revocation of established connections. | You run and size instances; no HTTP-level rules; UDP servers see the proxy's address. |
+| **NLB + nfsync proxy hosts** (this guide) | TCP and UDP services, large or fast-changing IP lists, lists shared with non-AWS hosts, revocation of established connections. | You run and size instances; no HTTP-level rules; UDP servers see the proxy's address. |
 
 These combine: an NLB security group for coarse limits, nfsync lists for the fine-grained ones.
 
@@ -237,6 +241,40 @@ works in both options. A forged header on that port gains nothing.
 If the service itself needs the client address, set `send_proxy_v2: true` on the backend (the
 service must accept PROXY v2 on that port). This is independent of options A and B.
 
+## UDP listeners
+
+The proxy forwards UDP too ([UDP](proxy-mode.md#udp)): a manifest listener with `"mode": "udp"`
+behind an NLB listener of protocol `UDP`, or `TCP_UDP` where the same port carries TCP as well (an
+NLB can't have a TCP and a UDP listener on one port; the manifest then has two listeners on it,
+one TCP and one UDP).
+
+- **Client address: always option A.** UDP and `TCP_UDP` target groups preserve the client address,
+  and AWS can't turn that off
+  ([client IP preservation](https://docs.aws.amazon.com/elasticloadbalancing/latest/network/edit-target-group-attributes.html#client-ip-preservation)).
+  The proxy accepts no PROXY header on UDP, so leave `proxy_protocol_v2` off on these target
+  groups. nftables filters UDP clients with an ordinary filter policy on the port (`ports.udp`, and
+  `ports.tcp` too for `TCP_UDP`), with revocation and staleness as in [option A](#option-a-client-ip-preservation-recommended).
+  A deployment whose TCP listeners use option B therefore has two kinds of policy: TCP ports admit
+  only the NLB subnets, UDP and `TCP_UDP` ports list clients. The module sets the target groups
+  this way whatever its `client_ip_mode`.
+- **What the backend servers see:** the proxy's address (or, with `send_proxy_v2`, a PROXY v2
+  header in front of every datagram). Where the servers need the client's address and can run the
+  agent themselves, an NLB UDP listener straight to them with filter mode is simpler and cheaper.
+- **Health checks.** An NLB checks UDP target groups over TCP, HTTP or HTTPS only, so the check
+  stays HTTP `/healthz` on 9181 and says whether the proxy is up, not whether a UDP backend answers.
+  The proxy's own `udp` checks ([Health checks](proxy-mode.md#health-checks)) take dead servers out
+  of rotation.
+- **Flow timeouts.** The NLB keeps a UDP flow on the same host until 120 s pass without a packet
+  (fixed; `tcp_idle_timeout_seconds` is for TCP listeners only); the proxy's own flow timeout,
+  `timeouts.udp`, is 30 s by default. A client's next datagram after either timeout may go
+  elsewhere, which suits request/response protocols such as DNS, syslog or RADIUS; a protocol that
+  keeps state on the server between datagrams needs stickiness the NLB can't guarantee for longer
+  than 120 s.
+- **Security groups** need a UDP rule on the port in both groups (NLB clients in, NLB to hosts),
+  next to the TCP rules on the health port. The module creates them.
+- **Throughput.** One event loop serves each UDP listener (at most one CPU); see
+  [UDP](proxy-mode.md#udp) and spread heavy traffic over several ports.
+
 ## Security groups
 
 NLBs support security groups since August 2023
@@ -259,8 +297,9 @@ Recommended split (what the module creates):
 - **NLB security group** (optional but useful): coarse limits that rarely change, for example
   "only these countries' partner ranges" or "only 0.0.0.0/0 on 5432". It filters before traffic is
   even forwarded and is free.
-- **Proxy host security group**: the listener ports and the health check port 9181 from the NLB
-  security group (this works with and without preservation), nothing else inbound. No SSH: use
+- **Proxy host security group**: the listener ports (with their protocols: TCP, UDP or both) and
+  the health check port 9181 (TCP) from the NLB security group (this works with and without
+  preservation), nothing else inbound. No SSH: use
   Systems Manager Session Manager (outbound only).
 - **nftables (nfsync)**: the fine-grained, frequently changing lists, signed and versioned.
 
@@ -1098,8 +1137,9 @@ the metrics, and as stalled scale-outs or refreshes.
 
 What this setup needs that nfsync doesn't provide:
 
-- **No HTTP mode** (no `X-Forwarded-For`, no L7 rules). UDP listeners exist, but the servers
-  behind them see the proxy's address; see [UDP](proxy-mode.md#udp).
+- **No HTTP mode** (no `X-Forwarded-For`, no L7 rules).
+- **UDP servers see the proxy's address**, not the client's (unless they accept PROXY v2 per
+  datagram); filtering by client works on the proxy host. See [UDP listeners](#udp-listeners).
 - **No AWS integration.** nfsync doesn't read the NLB's addresses or register targets: the NLB
   subnets in the safe list and in an `nlb-subnets` list are maintained by you (the module derives
   the safe-list entry from its subnets).

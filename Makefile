@@ -56,7 +56,8 @@ proxy-integration:
 systemd-integration:
 	./test/systemd/run.sh
 
-# AWS deployment code (packaging/packer, deploy/terraform): fmt + validate with
+# AWS deployment code (packaging/packer, deploy/terraform): fmt + validate (and the
+# module's mocked plan tests, terraform test) with
 # the official images, so neither tool has to be installed. The sources go in
 # on stdin (works with a remote Docker daemon too). Needs network access for
 # plugin/provider downloads; no AWS credentials.
@@ -79,7 +80,8 @@ tf-validate:
 		terraform fmt -check -diff -recursive . && \
 		for d in modules/nfsync-proxy examples/basic; do \
 			echo "== $$d"; (cd $$d && terraform init -backend=false -input=false >/dev/null && terraform validate) || exit 1; \
-		done'
+		done; \
+		cd modules/nfsync-proxy && terraform test'
 
 schema: build
 	./bin/nfsync schema > schema/v1.json

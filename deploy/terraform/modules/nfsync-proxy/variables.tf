@@ -47,16 +47,29 @@ variable "internal" {
 variable "listeners" {
   type = map(object({
     port         = number
+    protocol     = optional(string, "TCP")
     idle_timeout = optional(number, 350)
   }))
   description = <<-EOT
-    NLB TCP listeners, keyed by a short name (used in the target group name). Each forwards to the
+    NLB listeners, keyed by a short name (used in the target group name). Each forwards to the
     same port on the proxy hosts. Where the proxy sends the traffic is in the signed manifest's proxy
-    stanza, not here. idle_timeout is the NLB's TCP idle timeout (60-6000 s).
+    stanza, not here. protocol: "TCP" (default), "UDP", or "TCP_UDP" (both on one port, for a
+    manifest with a TCP and a UDP listener on that port). UDP and TCP_UDP target groups always
+    preserve the client address and never add a PROXY header, whatever client_ip_mode says.
+    idle_timeout is the NLB's TCP idle timeout (60-6000 s), TCP listeners only; UDP flows idle out
+    after 120 s, fixed by AWS.
   EOT
   validation {
     condition     = length(var.listeners) > 0 && alltrue([for k, l in var.listeners : l.port >= 1 && l.port <= 65535 && l.port != 9180 && l.port != 9181 && can(regex("^[a-z0-9-]{1,11}$", k))])
     error_message = "Need at least one listener; names: 1-11 of [a-z0-9-]; ports 1-65535 and not the status ports 9180 and 9181."
+  }
+  validation {
+    condition     = alltrue([for l in var.listeners : contains(["TCP", "UDP", "TCP_UDP"], l.protocol)])
+    error_message = "A listener's protocol must be TCP, UDP or TCP_UDP."
+  }
+  validation {
+    condition     = length(distinct([for l in var.listeners : l.port])) == length(var.listeners)
+    error_message = "Each listener needs its own port; for TCP and UDP on one port use a single listener with protocol = \"TCP_UDP\"."
   }
 }
 

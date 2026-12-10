@@ -12,7 +12,15 @@ locals {
   preserve_client_ip = var.client_ip_mode == "preserve"
   health_port        = var.health_check.port
   health_protocol    = var.health_check.protocol
-  listener_ports     = toset([for l in var.listeners : l.port])
+
+  # The protocols each listener carries (TCP_UDP is both), for the security groups.
+  listener_protos = { for k, l in var.listeners : k => l.protocol == "TCP_UDP" ? ["tcp", "udp"] : [lower(l.protocol)] }
+  # A UDP or TCP_UDP target group always preserves the client address (AWS can't turn it off)
+  # and gets no PROXY header: the proxy doesn't accept one on UDP.
+  tg_preserve = { for k, l in var.listeners : k => l.protocol == "TCP" ? local.preserve_client_ip : true }
+  # Target group names hash the protocol only when it isn't TCP, so TCP target groups keep the
+  # names they had before listeners had a protocol (no replacement on upgrade).
+  tg_hash_proto = { for k, l in var.listeners : k => l.protocol == "TCP" ? [] : [l.protocol] }
 
   # Where the NLB's health checks (and, with PROXY v2, all proxied
   # connections) come from: its nodes' private addresses in these subnets.
@@ -69,7 +77,9 @@ resource "aws_lb" "this" {
   tags                             = merge(local.tags, { Name = var.name })
 }
 
-# One target group per listener. HTTP and TCP health checks live in two
+# One target group per listener, of the listener's protocol. Health checks are
+# always TCP or HTTP on the proxy's health port, also for UDP target groups.
+# HTTP and TCP health checks live in two
 # resources: the AWS provider can't switch an existing target group's check
 # between HTTP and TCP (it keeps the old matcher and rejects the plan), so a
 # switch replaces the target groups instead.
@@ -78,13 +88,13 @@ resource "aws_lb_target_group" "this" {
 
   # <name>-<listener>-<hash>, at most 32 characters; the hash makes
   # create_before_destroy possible when the port changes.
-  name                   = "${substr("${var.name}-${each.key}", 0, 27)}-${substr(sha1(jsonencode([each.key, each.value.port, "http"])), 0, 4)}"
+  name                   = "${substr("${var.name}-${each.key}", 0, 27)}-${substr(sha1(jsonencode(concat([each.key, each.value.port, "http"], local.tg_hash_proto[each.key]))), 0, 4)}"
   port                   = each.value.port
-  protocol               = "TCP"
+  protocol               = each.value.protocol
   target_type            = "instance"
   vpc_id                 = var.vpc_id
-  preserve_client_ip     = local.preserve_client_ip
-  proxy_protocol_v2      = !local.preserve_client_ip
+  preserve_client_ip     = local.tg_preserve[each.key]
+  proxy_protocol_v2      = !local.tg_preserve[each.key]
   deregistration_delay   = var.deregistration_delay
   connection_termination = var.deregistration_connection_termination
 
@@ -114,13 +124,13 @@ resource "aws_lb_target_group" "this" {
 resource "aws_lb_target_group" "tcp_check" {
   for_each = local.health_protocol == "TCP" ? var.listeners : {}
 
-  name                   = "${substr("${var.name}-${each.key}", 0, 27)}-${substr(sha1(jsonencode([each.key, each.value.port, "tcp"])), 0, 4)}"
+  name                   = "${substr("${var.name}-${each.key}", 0, 27)}-${substr(sha1(jsonencode(concat([each.key, each.value.port, "tcp"], local.tg_hash_proto[each.key]))), 0, 4)}"
   port                   = each.value.port
-  protocol               = "TCP"
+  protocol               = each.value.protocol
   target_type            = "instance"
   vpc_id                 = var.vpc_id
-  preserve_client_ip     = local.preserve_client_ip
-  proxy_protocol_v2      = !local.preserve_client_ip
+  preserve_client_ip     = local.tg_preserve[each.key]
+  proxy_protocol_v2      = !local.tg_preserve[each.key]
   deregistration_delay   = var.deregistration_delay
   connection_termination = var.deregistration_connection_termination
 
@@ -154,8 +164,8 @@ resource "aws_lb_listener" "this" {
 
   load_balancer_arn        = aws_lb.this.arn
   port                     = each.value.port
-  protocol                 = "TCP"
-  tcp_idle_timeout_seconds = each.value.idle_timeout
+  protocol                 = each.value.protocol
+  tcp_idle_timeout_seconds = each.value.protocol == "TCP" ? each.value.idle_timeout : null
 
   default_action {
     type             = "forward"

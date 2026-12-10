@@ -55,6 +55,7 @@ variable "client_ip_mode" {
 variable "listeners" {
   type = map(object({
     port         = number
+    protocol     = optional(string, "TCP")
     idle_timeout = optional(number, 350)
   }))
   default = { web = { port = 80 } }

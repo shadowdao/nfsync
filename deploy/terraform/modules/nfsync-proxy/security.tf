@@ -22,19 +22,27 @@ resource "aws_security_group" "proxy" {
 }
 
 locals {
+  # (port, protocol) of every listener; TCP keys stay "<port>" and "<port>|<cidr>" as before
+  # UDP existed, so upgrading doesn't replace the existing rules.
+  listener_port_protos = flatten([for k, l in var.listeners : [for pr in local.listener_protos[k] : {
+    key = pr == "tcp" ? tostring(l.port) : "${l.port}/${pr}", port = l.port, proto = pr
+  }]])
   client_rules = merge(
-    { for p in setproduct(local.listener_ports, var.allowed_client_cidrs) : "${p[0]}|${p[1]}" => { port = p[0], v4 = p[1], v6 = null } },
-    { for p in setproduct(local.listener_ports, var.allowed_client_ipv6_cidrs) : "${p[0]}|${p[1]}" => { port = p[0], v4 = null, v6 = p[1] } },
+    { for p in setproduct(local.listener_port_protos, var.allowed_client_cidrs) : "${p[0].key}|${p[1]}" => { port = p[0].port, proto = p[0].proto, v4 = p[1], v6 = null } },
+    { for p in setproduct(local.listener_port_protos, var.allowed_client_ipv6_cidrs) : "${p[0].key}|${p[1]}" => { port = p[0].port, proto = p[0].proto, v4 = null, v6 = p[1] } },
   )
-  # Listener ports plus the health check port.
-  host_ports = toset([for p in setunion(local.listener_ports, [local.health_port]) : tostring(p)])
+  # Listener ports plus the health check port (always TCP).
+  host_ports = merge(
+    { for p in local.listener_port_protos : p.key => { port = p.port, proto = p.proto, health = false } },
+    { (tostring(local.health_port)) = { port = local.health_port, proto = "tcp", health = true } },
+  )
 }
 
 resource "aws_vpc_security_group_ingress_rule" "nlb_clients" {
   for_each          = local.client_rules
   security_group_id = aws_security_group.nlb.id
   description       = "clients"
-  ip_protocol       = "tcp"
+  ip_protocol       = each.value.proto
   from_port         = each.value.port
   to_port           = each.value.port
   cidr_ipv4         = each.value.v4
@@ -45,10 +53,10 @@ resource "aws_vpc_security_group_ingress_rule" "nlb_clients" {
 resource "aws_vpc_security_group_egress_rule" "nlb_to_hosts" {
   for_each                     = local.host_ports
   security_group_id            = aws_security_group.nlb.id
-  description                  = each.value == tostring(local.health_port) ? "health check" : "to proxy hosts"
-  ip_protocol                  = "tcp"
-  from_port                    = tonumber(each.value)
-  to_port                      = tonumber(each.value)
+  description                  = each.value.health ? "health check" : "to proxy hosts"
+  ip_protocol                  = each.value.proto
+  from_port                    = each.value.port
+  to_port                      = each.value.port
   referenced_security_group_id = aws_security_group.proxy.id
   tags                         = local.tags
 }
@@ -56,10 +64,10 @@ resource "aws_vpc_security_group_egress_rule" "nlb_to_hosts" {
 resource "aws_vpc_security_group_ingress_rule" "hosts_from_nlb" {
   for_each                     = local.host_ports
   security_group_id            = aws_security_group.proxy.id
-  description                  = each.value == tostring(local.health_port) ? "NLB health check" : "from NLB"
-  ip_protocol                  = "tcp"
-  from_port                    = tonumber(each.value)
-  to_port                      = tonumber(each.value)
+  description                  = each.value.health ? "NLB health check" : "from NLB"
+  ip_protocol                  = each.value.proto
+  from_port                    = each.value.port
+  to_port                      = each.value.port
   referenced_security_group_id = aws_security_group.nlb.id
   tags                         = local.tags
 }

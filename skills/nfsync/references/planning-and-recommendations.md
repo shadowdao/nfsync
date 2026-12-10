@@ -139,6 +139,7 @@ cluster and passes health checks while still at the baseline.
 | NLB, same VPC, instance targets (client IP preserved) | **Option A**: filter policies with client lists on the listener ports; listeners without `accept_proxy`/lists. |
 | Source address rewritten (IP targets w/o preservation, TGW, CDN, second LB) | **Option B**: target group PROXY v2; listener `accept_proxy: true` + `allow`/`deny`; filter policy admits **only the NLB subnets** (dedicated /28 per AZ). |
 | Backend needs the client IP | Backend `send_proxy_v2: true` (backend must accept PROXY v2). |
+| UDP service behind an NLB | NLB listener `UDP` (`TCP_UDP` if the port also carries TCP; module `listeners.<name>.protocol`). Always option A for it: filter policy with client lists on `ports.udp`, no `accept_proxy`, even if TCP ports use option B. Proxy `timeouts.udp` < the NLB's fixed 120 s. Backend servers see the proxy's address. |
 | TLS, several hostnames on one port | Listener `routes` by SNI (no termination). |
 | Long-lived idle connections (DB) | `timeouts.client`/`server` ≥ the idle period **and** raise the NLB idle timeout (350 s default, TCP listener 60–6000 s), or client keepalives < 5 min. |
 | Short connections at high rate | Size on new conn/s (below); consider `per_client` `max_rate`. |

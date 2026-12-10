@@ -9,11 +9,12 @@ manifest's `proxy` stanza, not in Terraform.
 It creates:
 
 - an NLB (internet-facing or internal) with a security group, cross-zone load balancing off, one
-  TCP listener and target group per entry in `listeners` (instance targets, client IP preservation
-  or PROXY v2, health check `HTTP /healthz` on the proxy's port 9181 in both modes);
-- security groups: the NLB's (clients on the listener ports from `allowed_client_cidrs`; egress to
-  the hosts on the listener and health ports) and the hosts' (listener and health ports from the NLB
-  group only; no SSH);
+  listener and target group per entry in `listeners`, TCP, UDP or both on one port (instance
+  targets, client IP preservation or PROXY v2, health check `HTTP /healthz` on the proxy's port
+  9181 in both modes; see [UDP listeners](#udp-listeners));
+- security groups: the NLB's (clients on the listener ports and protocols from
+  `allowed_client_cidrs`; egress to the hosts on the listener and health ports) and the hosts'
+  (listener and health ports from the NLB group only; no SSH);
 - a launch template (the AMI, IMDSv2 only, no public IP, encrypted gp3 root, `standard` CPU
   credits on t3/t4g) whose user data points the proxy's status endpoint (`NFSYNC_PROXY_LISTEN`) at
   `0.0.0.0:<health_check.port>`, renders `/etc/nfsync/agent.json` and runs `nfsync-configure`;
@@ -111,7 +112,37 @@ exists (see [packaging/packer](../../../../packaging/packer/README.md#booting-wi
 | Health check | HTTP `/healthz` on 9181 | the same (the endpoint accepts the NLB's PROXY header) |
 
 The module only sets the target group side; the manifest must match, and `nfsync validate` can't
-know which mode the NLB uses.
+know which mode the NLB uses. `client_ip_mode` applies to TCP listeners only: UDP and `TCP_UDP`
+listeners always preserve the client address (next section).
+
+## UDP listeners
+
+```hcl
+  listeners = {
+    web    = { port = 443 }                        # TCP (the default)
+    syslog = { port = 514, protocol = "UDP" }
+    dns    = { port = 53, protocol = "TCP_UDP" }   # TCP and UDP on one port
+  }
+```
+
+- **Protocols.** `protocol` is `TCP` (default), `UDP` or `TCP_UDP`. An NLB can't have a TCP and a
+  UDP listener on the same port, so a manifest with both on one port (two proxy listeners, one with
+  `"mode": "udp"`) needs one `TCP_UDP` listener here. Each listener needs its own port.
+- **Client address.** A UDP or `TCP_UDP` target group always preserves the client address (AWS
+  can't turn that off) and never adds a PROXY header, whatever `client_ip_mode` says. The filter
+  policy on such a port lists clients (`ports.udp`, and `ports.tcp` for `TCP_UDP`), as in
+  `preserve` mode, and the manifest's listeners there have no `accept_proxy`. With
+  `client_ip_mode = "proxy_protocol_v2"` this differs from the TCP ports, whose policy admits only
+  the NLB subnets.
+- **Health checks** stay on the proxy's TCP port 9181 (an NLB can't health-check over UDP), so they
+  report the proxy host, not each UDP backend: the proxy's own `udp` checks do that.
+- **Timeouts.** `idle_timeout` applies to TCP listeners only. The NLB forgets a UDP flow after 120
+  s without packets (fixed by AWS); the next packet may reach another host. Keep the manifest's
+  `timeouts.udp` (default 30 s) below that.
+- **Security groups** get a UDP rule (and for `TCP_UDP` a TCP one too) per listener port.
+
+Existing TCP listeners keep their target group names and rule keys, so adding `protocol` to the
+module changes nothing for them.
 
 ## Health check
 
@@ -149,8 +180,8 @@ of interruption).
 | `name` | `nfsync-proxy` | Prefix for all resources (≤ 20 chars). |
 | `vpc_id`, `nlb_subnet_ids`, `proxy_subnet_ids` | required | At least two AZs each, same AZs. |
 | `internal` | `false` | Internal NLB. |
-| `listeners` | required | `{ <name> = { port, idle_timeout = 350 } }`; name ≤ 11 chars `[a-z0-9-]`; not ports 9180 or 9181. |
-| `client_ip_mode` | `preserve` | or `proxy_protocol_v2`. |
+| `listeners` | required | `{ <name> = { port, protocol = "TCP", idle_timeout = 350 } }`; name ≤ 11 chars `[a-z0-9-]`; not ports 9180 or 9181; one listener per port; `protocol` `TCP`, `UDP` or `TCP_UDP` ([UDP listeners](#udp-listeners)); `idle_timeout` TCP only. |
+| `client_ip_mode` | `preserve` | or `proxy_protocol_v2`; TCP listeners only. |
 | `allowed_client_cidrs` / `allowed_client_ipv6_cidrs` | `["0.0.0.0/0"]` / `[]` | NLB security group sources on the listener ports. |
 | `cross_zone_load_balancing` | `false` | |
 | `deregistration_delay` | `120` | Seconds. |
