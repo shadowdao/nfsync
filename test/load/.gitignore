@@ -1,0 +1,6 @@
+.build/
+.run_id
+terraform/.terraform/
+terraform/.terraform.lock.hcl
+terraform/terraform.tfstate*
+results/*/ssm/
