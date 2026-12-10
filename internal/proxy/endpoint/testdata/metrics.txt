@@ -1,0 +1,116 @@
+# HELP nfsync_proxy_active_connections Open client connections by listener.
+# TYPE nfsync_proxy_active_connections gauge
+nfsync_proxy_active_connections{listener="api"} 4
+nfsync_proxy_active_connections{listener="ssh"} 0
+# HELP nfsync_proxy_backend_connect_errors_total Failed connect attempts to backend servers, by reason.
+# TYPE nfsync_proxy_backend_connect_errors_total counter
+nfsync_proxy_backend_connect_errors_total{backend="api",server="api-2",reason="refused"} 1
+nfsync_proxy_backend_connect_errors_total{backend="db",server="db-1",reason="other"} 1
+# HELP nfsync_proxy_backend_connect_seconds Time to connect to a backend server (successful connects), by backend.
+# TYPE nfsync_proxy_backend_connect_seconds histogram
+nfsync_proxy_backend_connect_seconds_bucket{backend="api",le="0.0005"} 1
+nfsync_proxy_backend_connect_seconds_bucket{backend="api",le="0.001"} 1
+nfsync_proxy_backend_connect_seconds_bucket{backend="api",le="0.0025"} 2
+nfsync_proxy_backend_connect_seconds_bucket{backend="api",le="0.005"} 2
+nfsync_proxy_backend_connect_seconds_bucket{backend="api",le="0.01"} 2
+nfsync_proxy_backend_connect_seconds_bucket{backend="api",le="0.025"} 2
+nfsync_proxy_backend_connect_seconds_bucket{backend="api",le="0.05"} 2
+nfsync_proxy_backend_connect_seconds_bucket{backend="api",le="0.1"} 2
+nfsync_proxy_backend_connect_seconds_bucket{backend="api",le="0.25"} 2
+nfsync_proxy_backend_connect_seconds_bucket{backend="api",le="0.5"} 2
+nfsync_proxy_backend_connect_seconds_bucket{backend="api",le="1"} 2
+nfsync_proxy_backend_connect_seconds_bucket{backend="api",le="2.5"} 2
+nfsync_proxy_backend_connect_seconds_bucket{backend="api",le="5"} 2
+nfsync_proxy_backend_connect_seconds_bucket{backend="api",le="+Inf"} 3
+nfsync_proxy_backend_connect_seconds_sum{backend="api"} 7.0023
+nfsync_proxy_backend_connect_seconds_count{backend="api"} 3
+# HELP nfsync_proxy_build_info Proxy build information; the value is always 1.
+# TYPE nfsync_proxy_build_info gauge
+nfsync_proxy_build_info{version="0.3.0",goversion="GOVERSION"} 1
+# HELP nfsync_proxy_bytes_total Bytes forwarded by listener; direction in is client to server, out is server to client.
+# TYPE nfsync_proxy_bytes_total counter
+nfsync_proxy_bytes_total{listener="api",direction="in"} 5131
+nfsync_proxy_bytes_total{listener="api",direction="out"} 880234
+nfsync_proxy_bytes_total{listener="ssh",direction="in"} 0
+nfsync_proxy_bytes_total{listener="ssh",direction="out"} 0
+# HELP nfsync_proxy_config_applied_timestamp_seconds When the served config was applied (Unix time).
+# TYPE nfsync_proxy_config_applied_timestamp_seconds gauge
+nfsync_proxy_config_applied_timestamp_seconds 1.7652753025e+09
+# HELP nfsync_proxy_config_info The served config; the value is always 1.
+# TYPE nfsync_proxy_config_info gauge
+nfsync_proxy_config_info{manifest_version="143",hash="sha256:abc"} 1
+# HELP nfsync_proxy_connection_duration_seconds Duration of allowed connections, by listener.
+# TYPE nfsync_proxy_connection_duration_seconds histogram
+nfsync_proxy_connection_duration_seconds_bucket{listener="api",le="1"} 1
+nfsync_proxy_connection_duration_seconds_bucket{listener="api",le="5"} 1
+nfsync_proxy_connection_duration_seconds_bucket{listener="api",le="10"} 1
+nfsync_proxy_connection_duration_seconds_bucket{listener="api",le="30"} 1
+nfsync_proxy_connection_duration_seconds_bucket{listener="api",le="60"} 1
+nfsync_proxy_connection_duration_seconds_bucket{listener="api",le="300"} 2
+nfsync_proxy_connection_duration_seconds_bucket{listener="api",le="900"} 2
+nfsync_proxy_connection_duration_seconds_bucket{listener="api",le="1800"} 2
+nfsync_proxy_connection_duration_seconds_bucket{listener="api",le="3600"} 2
+nfsync_proxy_connection_duration_seconds_bucket{listener="api",le="+Inf"} 3
+nfsync_proxy_connection_duration_seconds_sum{listener="api"} 7261.734
+nfsync_proxy_connection_duration_seconds_count{listener="api"} 3
+# HELP nfsync_proxy_connections_total Finished client connections by listener and verdict.
+# TYPE nfsync_proxy_connections_total counter
+nfsync_proxy_connections_total{listener="api",verdict="allow"} 2
+nfsync_proxy_connections_total{listener="api",verdict="bad_header"} 0
+nfsync_proxy_connections_total{listener="api",verdict="connect_failed"} 0
+nfsync_proxy_connections_total{listener="api",verdict="deny"} 1
+nfsync_proxy_connections_total{listener="api",verdict="fail_closed"} 0
+nfsync_proxy_connections_total{listener="api",verdict="no_server"} 0
+nfsync_proxy_connections_total{listener="api",verdict="other"} 1
+nfsync_proxy_connections_total{listener="ssh",verdict="allow"} 0
+nfsync_proxy_connections_total{listener="ssh",verdict="bad_header"} 1
+nfsync_proxy_connections_total{listener="ssh",verdict="connect_failed"} 0
+nfsync_proxy_connections_total{listener="ssh",verdict="deny"} 0
+nfsync_proxy_connections_total{listener="ssh",verdict="fail_closed"} 0
+nfsync_proxy_connections_total{listener="ssh",verdict="no_server"} 0
+# HELP nfsync_proxy_dns_errors_total Failed DNS resolutions of backend server addresses.
+# TYPE nfsync_proxy_dns_errors_total counter
+nfsync_proxy_dns_errors_total{backend="db",server="db-1"} 1
+# HELP nfsync_proxy_events_suppressed_total Log events dropped by the proxy's rate limits.
+# TYPE nfsync_proxy_events_suppressed_total counter
+nfsync_proxy_events_suppressed_total 12
+# HELP nfsync_proxy_header_errors_total Connections closed because of a missing or invalid PROXY header, by reason.
+# TYPE nfsync_proxy_header_errors_total counter
+nfsync_proxy_header_errors_total{listener="ssh",reason="bad_v1"} 1
+nfsync_proxy_header_errors_total{listener="ssh",reason="other"} 1
+nfsync_proxy_header_errors_total{listener="ssh",reason="timeout"} 1
+# HELP nfsync_proxy_health_checks_total Backend server health checks by result.
+# TYPE nfsync_proxy_health_checks_total counter
+nfsync_proxy_health_checks_total{backend="api",server="api-1",result="ok"} 2
+nfsync_proxy_health_checks_total{backend="api",server="api-2",result="fail"} 1
+# HELP nfsync_proxy_limit_reached_total Times a listener stopped accepting because a connection limit was reached, by scope (listener or global); new connections wait in the accept queue.
+# TYPE nfsync_proxy_limit_reached_total counter
+nfsync_proxy_limit_reached_total{listener="api",scope="listener"} 1
+nfsync_proxy_limit_reached_total{listener="ssh",scope="global"} 1
+# HELP nfsync_proxy_listener_state Listener state, one-hot: enforcing, failed_closed, failed_closed_new, failed_open.
+# TYPE nfsync_proxy_listener_state gauge
+nfsync_proxy_listener_state{listener="api",state="enforcing"} 1
+nfsync_proxy_listener_state{listener="api",state="failed_closed"} 0
+nfsync_proxy_listener_state{listener="api",state="failed_closed_new"} 0
+nfsync_proxy_listener_state{listener="api",state="failed_open"} 0
+nfsync_proxy_listener_state{listener="ssh",state="enforcing"} 0
+nfsync_proxy_listener_state{listener="ssh",state="failed_closed"} 0
+nfsync_proxy_listener_state{listener="ssh",state="failed_closed_new"} 1
+nfsync_proxy_listener_state{listener="ssh",state="failed_open"} 0
+# HELP nfsync_proxy_panics_total Panics recovered in connection handlers.
+# TYPE nfsync_proxy_panics_total counter
+nfsync_proxy_panics_total 1
+# HELP nfsync_proxy_revocation_skipped_total Revocations not carried out because they exceeded max_kills.
+# TYPE nfsync_proxy_revocation_skipped_total counter
+nfsync_proxy_revocation_skipped_total{listener="api"} 1
+# HELP nfsync_proxy_revoked_connections_total Established connections closed because the client became denied.
+# TYPE nfsync_proxy_revoked_connections_total counter
+nfsync_proxy_revoked_connections_total{listener="api"} 3
+# HELP nfsync_proxy_server_up 1 when a backend server receives new connections (healthy and resolved).
+# TYPE nfsync_proxy_server_up gauge
+nfsync_proxy_server_up{backend="api",server="api-1"} 1
+nfsync_proxy_server_up{backend="api",server="api-2"} 0
+nfsync_proxy_server_up{backend="db",server="db-1"} 0
+# HELP nfsync_proxy_start_time_seconds Proxy process start time (Unix time).
+# TYPE nfsync_proxy_start_time_seconds gauge
+nfsync_proxy_start_time_seconds 1.76527e+09
