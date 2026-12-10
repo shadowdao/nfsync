@@ -164,6 +164,24 @@ resource "aws_iam_role_policy" "bucket" {
   })
 }
 
+# run.sh remote drives a stack from its load generator: SendCommand to the
+# rig's own instances only.
+resource "aws_iam_role_policy" "controller" {
+  name = "lt-controller"
+  role = aws_iam_role.this.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect   = "Allow"
+        Action   = "ssm:SendCommand"
+        Resource = concat([for i in aws_instance.this : i.arn], ["arn:aws:ssm:*::document/AWS-RunShellScript"])
+      },
+      { Effect = "Allow", Action = ["ssm:GetCommandInvocation", "ssm:ListCommandInvocations"], Resource = "*" },
+    ]
+  })
+}
+
 resource "aws_iam_instance_profile" "this" {
   name_prefix = "nfsync-lt-"
   role        = aws_iam_role.this.name

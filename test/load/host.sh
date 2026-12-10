@@ -277,6 +277,28 @@ iperf) # TAG HOST PORT SECONDS
 	jq -c '{gbps: (.end.sum_received.bits_per_second/1e9), retransmits: .end.sum_sent.retransmits}' "$res/$tag.json"
 	;;
 
+ctl-start) # STACK RUN_ID [VAR=VALUE...]: run.sh stack STACK on this host (see run.sh remote)
+	s=$1 id=$2
+	shift 2
+	d=$lt/ctl
+	mkdir -p "$d"
+	aws s3 cp --quiet "s3://$bucket/ctl/run.sh" "$d/run.sh"
+	aws s3 cp --quiet "s3://$bucket/ctl/outputs.json" "$d/outputs.json"
+	chmod +x "$d/run.sh"
+	echo "$id" >"$d/.run_id"
+	envs=()
+	for kv in "$@" LT_OUTPUTS=$d/outputs.json AWS_REGION=$(cloud-init query region 2>/dev/null || echo us-east-1); do
+		envs+=(--setenv="$kv")
+	done
+	systemctl reset-failed "lt-ctl-$s" 2>/dev/null || true
+	systemd-run --unit "lt-ctl-$s" "${envs[@]}" --property=StandardOutput=null \
+		/bin/bash -c "$d/run.sh stack $s; rc=\$?; aws s3 cp --quiet $d/results/$id/$s.log s3://$bucket/results/$s.log; echo \"exit \$rc\" | aws s3 cp --quiet - s3://$bucket/results/$s.exit"
+	;;
+ctl-status) # STACK: progress of ctl-start
+	echo "lt-ctl-$1: $(systemctl is-active "lt-ctl-$1" || true)"
+	grep -hE '^[0-9]{2}:[0-9]{2}:[0-9]{2} |Failed|TimedOut' "$lt"/ctl/results/*/"$1".log 2>/dev/null | tail -4
+	;;
+
 *)
 	echo "unknown command $cmd" >&2
 	exit 2

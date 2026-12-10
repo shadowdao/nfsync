@@ -4,9 +4,13 @@
 # terraform/main.tf), runs the scenarios through SSM, downloads the results
 # to results/RUN_ID/ and destroys everything.
 #
-#   test/load/run.sh all            up, every stack in parallel, down
-#   test/load/run.sh up | down
-#   test/load/run.sh stack NAME     the scenarios for one stack (after up)
+#   test/load/run.sh all              up, every stack in parallel, fetch, down
+#   test/load/run.sh up | build | down
+#   test/load/run.sh stack NAME       the scenarios for one stack (after up)
+#   test/load/run.sh remote [NAME...] the same, run on each stack's load
+#                                     generator (no local credentials needed
+#                                     while it runs); then status, fetch
+#   test/load/run.sh ssm|send|wait    one command on one host
 #
 # Needs: aws CLI with credentials, terraform, jq, Go. Region: $AWS_REGION
 # (default us-east-1). Costs: about 8 instances and 2 NLBs for 3-4 hours.
@@ -33,7 +37,15 @@ mkdir -p "$out"
 
 log() { echo "$(date -u +%H:%M:%S) $*" >&2; }
 
-tfo() { terraform -chdir="$tf" output -json "$1"; }
+# The Terraform outputs; from $LT_OUTPUTS (terraform output -json) when set,
+# so a stack can be driven from a rig host under its instance role.
+tfo() {
+	if [[ -n ${LT_OUTPUTS:-} ]]; then
+		jq -c --arg k "$1" '.[$k].value' "$LT_OUTPUTS"
+	else
+		terraform -chdir="$tf" output -json "$1"
+	fi
+}
 bucket() { tfo bucket | jq -r .; }
 iid() { tfo hosts | jq -r --arg h "$1" '.[$h].id'; }
 ip() { tfo hosts | jq -r --arg h "$1" '.[$h].ip'; }
@@ -249,8 +261,32 @@ stack() {
 	log "[$s] done"
 }
 
+# remote STACK...: run each stack on its own load generator (systemd unit
+# lt-ctl-STACK) under the instance role, so a run of several hours does not
+# depend on this machine or its (often short-lived) credentials. Results go
+# to the bucket as usual: `status` shows progress, `fetch` downloads them.
+remote() {
+	local b s
+	b=$(bucket)
+	if [[ -n ${LT_OUTPUTS:-} ]]; then cp "$LT_OUTPUTS" "$out/outputs.json"; else terraform -chdir="$tf" output -json >"$out/outputs.json"; fi
+	aws s3 cp --quiet "$here/run.sh" "s3://$b/ctl/run.sh"
+	aws s3 cp --quiet "$out/outputs.json" "s3://$b/ctl/outputs.json"
+	for s in "$@"; do
+		ssm "$s-loadgen" 120 ctl-start "$s" "$RUN_ID" "STEP=$STEP" "L2_SECS=$L2_SECS" "L3_SECS=$L3_SECS" \
+			"L4_SECS=$L4_SECS" "SOAK=$SOAK" "\"ENGINES=$ENGINES\""
+		log "[$s] started on $s-loadgen"
+	done
+}
+
 case ${1:-} in
 up) up ;;
+remote)
+	shift
+	remote "${@:-$STACKS}"
+	;;
+status)
+	for s in $STACKS; do ssm "$s-loadgen" 60 ctl-status "$s"; done
+	;;
 down) down ;;
 build) build ;;
 fetch) fetch_results ;;
