@@ -45,6 +45,8 @@ const usage = `nfsync - sync nftables IP filtering from a signed source
 
 Agent:
   nfsync run [--once] [--config /etc/nfsync/agent.json]   daemon (or one reconcile)
+  nfsync proxy [--listen ADDR] [--handoff-dir DIR]        built-in proxy (nfsync-proxy.service, proxy mode)
+  nfsync proxy reload --pid PID                           zero-downtime upgrade of a running proxy
   nfsync apply-baseline [--config ...]                    last-known-good, else baseline + safe list
   nfsync seed-state [--config ...]                        fetch + verify into state_dir only (image builds)
   nfsync status [--listen 127.0.0.1:9180]                 query the local agent
@@ -76,6 +78,8 @@ func main() {
 	switch cmd {
 	case "run":
 		err = cmdRun(args)
+	case "proxy":
+		err = cmdProxy(args)
 	case "apply-baseline":
 		err = cmdApplyBaseline(args)
 	case "seed-state":

@@ -38,6 +38,8 @@ const (
 	ProxyRevoke      = "proxy_revoke"       // built-in proxy: established connections closed or skipped (listener, closed)
 	ProxyLimit       = "proxy_limit"        // built-in proxy: a connection limit was reached (listener, scope)
 	ProxySuppressed  = "proxy_suppressed"   // built-in proxy: connection events not logged (counts by reason)
+	ProxyDrain       = "proxy_drain"        // built-in proxy: stopping or upgrading; draining connections (active, timeout)
+	ProxyUpgrade     = "proxy_upgrade"      // built-in proxy: binary upgrade started, done or failed (pid, err)
 	Drop             = "drop"               // a packet was dropped (drop logging; rule, policy, src, dst, ports)
 	DropsSuppressed  = "drops_suppressed"   // drop events not logged because of the agent-side cap (count)
 )

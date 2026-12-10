@@ -49,6 +49,15 @@ type eventLimiter struct {
 	perDeny    map[string]*bucket
 	suppressed map[string]int // by reason
 	lastSum    time.Time
+	total      uint64
+}
+
+// EventsSuppressed is the number of connection events not logged because
+// of the rate limits.
+func (p *Proxy) EventsSuppressed() uint64 {
+	p.logs.mu.Lock()
+	defer p.logs.mu.Unlock()
+	return p.logs.total
 }
 
 func newEventLimiter(now func() time.Time) *eventLimiter {
@@ -80,6 +89,9 @@ func (e *eventLimiter) allow(listener string, denial bool, rate int) (ok bool, s
 	if ok && !e.global.take(now) {
 		ok = false
 		e.suppressed["global"]++
+	}
+	if !ok {
+		e.total++
 	}
 	if len(e.suppressed) > 0 && now.Sub(e.lastSum) >= 10*time.Second {
 		summary = e.suppressed

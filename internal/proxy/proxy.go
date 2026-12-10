@@ -15,9 +15,11 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"os"
 	"slices"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/shadowdao/nfsync/internal/events"
@@ -54,7 +56,7 @@ type Options struct {
 	// of the whole proxy on Shutdown, may continue. Default 120s.
 	DrainTimeout time.Duration
 	// MaxConnections is the global limit used when the config sets 0
-	// (automatic). Default 100000.
+	// (automatic). Default: DefaultMaxConnections().
 	MaxConnections int
 	// Metrics receives counters; may be nil.
 	Metrics Metrics
@@ -137,7 +139,7 @@ func New(o Options) *Proxy {
 		o.DrainTimeout = 120 * time.Second
 	}
 	if o.MaxConnections <= 0 {
-		o.MaxConnections = 100000
+		o.MaxConnections = DefaultMaxConnections()
 	}
 	m := o.Metrics
 	if m == nil {
@@ -500,6 +502,31 @@ func (p *Proxy) Shutdown(ctx context.Context) {
 	<-done
 }
 
+// ListenerFiles returns a duplicate of every listening socket, keyed by
+// bind key ("127.0.0.1:443", "[::]:5432"), for a binary upgrade: the new
+// process accepts from the same sockets, so the ports never close. The
+// caller closes the files.
+func (p *Proxy) ListenerFiles() (map[string]*os.File, error) {
+	p.applyMu.Lock()
+	defer p.applyMu.Unlock()
+	out := map[string]*os.File{}
+	for k, s := range p.sockets {
+		fl, ok := s.ln.(interface{ File() (*os.File, error) })
+		if !ok {
+			continue
+		}
+		f, err := fl.File()
+		if err != nil {
+			for _, f := range out {
+				f.Close()
+			}
+			return nil, err
+		}
+		out[k] = f
+	}
+	return out, nil
+}
+
 // Active returns the number of open connections.
 func (p *Proxy) Active() int { return p.conns.len() }
 
@@ -508,4 +535,17 @@ func (p *Proxy) ActiveByListener() map[string]int {
 	out := map[string]int{}
 	p.conns.each(func(c *conn) { out[c.listener]++ })
 	return out
+}
+
+// DefaultMaxConnections derives the automatic global connection limit from
+// the soft RLIMIT_NOFILE: two descriptors per proxied connection, less 512
+// for listeners, health checks, DNS and the status endpoint. 1024 if the
+// limit cannot be read; at least 64.
+func DefaultMaxConnections() int {
+	var rl syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &rl); err != nil || rl.Cur == 0 {
+		return 1024
+	}
+	n := (int64(min(rl.Cur, 1<<30)) - 512) / 2
+	return int(max(n, 64))
 }

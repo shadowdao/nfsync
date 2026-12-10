@@ -66,6 +66,19 @@ type FileInfo struct {
 	MTime int64
 }
 
+// TrustedUIDs are the owners accepted for the handoff directory chain and
+// its files: root only. Tests that cannot run as root add their own uid.
+var TrustedUIDs = []uint32{0}
+
+func trusted(uid uint32) bool {
+	for _, u := range TrustedUIDs {
+		if u == uid {
+			return true
+		}
+	}
+	return false
+}
+
 // readOpts says what a reader accepts.
 type readOpts struct {
 	max int64
@@ -80,7 +93,7 @@ type readOpts struct {
 // o.max.
 func readFile(dir, name string, o readOpts) ([]byte, FileInfo, error) {
 	if o.rootOwned {
-		if err := securedir.Check(dir, "handoff dir", 0); err != nil {
+		if err := securedir.Check(dir, "handoff dir", TrustedUIDs...); err != nil {
 			return nil, FileInfo{}, err
 		}
 	}
@@ -102,7 +115,7 @@ func readFile(dir, name string, o readOpts) ([]byte, FileInfo, error) {
 		return nil, FileInfo{}, fmt.Errorf("%s: cannot read the owner", p)
 	}
 	if o.rootOwned {
-		if st.Uid != 0 {
+		if !trusted(st.Uid) {
 			return nil, FileInfo{}, fmt.Errorf("%s: owned by uid %d, must be owned by root", p, st.Uid)
 		}
 		if fi.Mode().Perm()&0o022 != 0 {
