@@ -61,6 +61,10 @@ unprivileged service, and the agent hands it the manifest's proxy stanza and lis
   `max_connections` (connections over it wait in a FIFO queue for `timeouts.queue`), backend
   `slow_start`, health check types `tcp` with `send`/`expect`, `http` and `udp`, a check `port` and
   `tls`, and `nfsync proxy server drain|ready` to take a server out of rotation at run time.
+- A Claude skill (`skills/nfsync`, released as `nfsync-skill_<version>.zip` and listed in
+  `SHA256SUMS`): Claude asks about the planned usage, recommends a setup with reasons, and helps
+  build, sign and publish the lists and configure the agents and proxy
+  ([skills/README.md](skills/README.md)).
 - Listener `routes`: the backend is chosen by the TLS server name (SNI) without terminating TLS.
 - Listener `per_client` limits: concurrent and new connections per client address.
 - UDP listeners (`mode: "udp"`): per-client flows with an idle timeout (`timeouts.udp`), filtered,

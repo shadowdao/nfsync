@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Builds release archives the way HashiCorp ships Terraform: one zip per
 # platform containing the static binary (plus LICENSE), and a SHA256SUMS
-# file. Output: dist/nfsync_<version>_linux_<arch>.zip, dist/nfsync_<version>_SHA256SUMS
+# file. Output: dist/nfsync_<version>_linux_<arch>.zip, dist/nfsync_<version>_SHA256SUMS,
+# and dist/nfsync-skill_<version>.zip: the Claude skill (skills/nfsync), a zip
+# with the nfsync/ folder at its root, as Claude Code and claude.ai install it.
 #
 # Archives are reproducible: file timestamps come from the commit time and
 # the binaries are built with -trimpath and no VCS stamping.
@@ -38,5 +40,22 @@ PY
 	rm -rf "$work"
 done
 
-(cd "$out" && sha256sum nfsync_"${version}"_linux_*.zip > "nfsync_${version}_SHA256SUMS")
+python3 -I - "$out/nfsync-skill_${version}.zip" "$epoch" skills <<'PY'
+import os, sys, time, zipfile
+name, epoch, root = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+stamp = time.gmtime(max(epoch, 315532800))[:6]
+files = sorted(
+    os.path.relpath(os.path.join(d, f), root)
+    for d, _, fs in os.walk(os.path.join(root, "nfsync")) for f in fs)
+with zipfile.ZipFile(name, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+    for f in files:
+        info = zipfile.ZipInfo(f, date_time=stamp)
+        info.external_attr = (0o100000 | 0o644) << 16
+        info.compress_type = zipfile.ZIP_DEFLATED
+        info.create_system = 3
+        with open(os.path.join(root, f), "rb") as fh:
+            z.writestr(info, fh.read())
+PY
+
+(cd "$out" && sha256sum nfsync_"${version}"_linux_*.zip nfsync-skill_"${version}".zip > "nfsync_${version}_SHA256SUMS")
 cat "$out/nfsync_${version}_SHA256SUMS"

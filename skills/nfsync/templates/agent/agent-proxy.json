@@ -1,0 +1,14 @@
+{
+  "environment": "staging-proxy",
+  "mode": "proxy",
+  "source": { "url": "s3://acme-nfsync/staging-proxy/", "region": "us-east-1" },
+  "trigger": { "type": "pull", "interval": "60s", "jitter_percent": 20 },
+  "signing": { "public_keys": [ { "key_id": "staging-2026", "public_key": "<printed by nfsync keygen>" } ] },
+  "safe_list": [
+    { "name": "nlb-health", "proto": "tcp", "ports": [9181], "sources": ["10.20.0.0/28", "10.20.0.16/28"] }
+  ],
+  "default_inbound": "drop",
+  "allow_fail_open": false,
+  "proxy": { "check_timeout": "10s", "log_connections": "all" },
+  "log": { "format": "json" }
+}

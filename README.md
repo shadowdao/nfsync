@@ -202,6 +202,9 @@ nfsync status                                               # what the running a
 - [Kubernetes nodes](docs/kubernetes.md): the container image, DaemonSet, what is and isn't
   filtered on a node, safe list per CNI, rollout, removal.
 - [Design specification](nfsync-spec.md); [built-in proxy design note](docs/design/builtin-proxy.md)
+- [Claude skill](skills/README.md): lets Claude plan a deployment with you (filter or proxy mode,
+  source, signing, failure behaviour, sizing), scaffold and build the project, sign, publish and
+  configure the agents.
 
 ## Commands
 

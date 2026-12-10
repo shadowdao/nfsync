@@ -1,0 +1,34 @@
+{
+  "environment": "staging-proxy",
+  "expires_in": "168h",
+  "policies": [
+    {
+      "name": "pg-clients",
+      "ports": { "tcp": [5432] },
+      "mode": "allow_listed",
+      "allow": ["clients"],
+      "deny": ["abuse"],
+      "on_failure": "closed_new",
+      "max_staleness": "24h"
+    }
+  ],
+  "lists": {
+    "clients": { "file": "lists/clients.txt" },
+    "abuse":   { "file": "lists/abuse.txt" }
+  },
+  "proxy": {
+    "listeners": [
+      { "name": "postgres", "port": 5432, "backend": "db" }
+    ],
+    "backends": [
+      {
+        "name": "db",
+        "balance": "leastconn",
+        "servers": [
+          { "name": "primary", "address": "db-1.internal.example:5432" }
+        ]
+      }
+    ],
+    "timeouts": { "connect": "5s", "client": "30m", "server": "30m" }
+  }
+}

@@ -1,0 +1,4 @@
+# Office and VPN egress ranges. One IP or CIDR per line; '#' starts a comment.
+# Replace these documentation ranges with your own.
+192.0.2.0/24        # office A
+2001:db8:100::/48   # office A, IPv6

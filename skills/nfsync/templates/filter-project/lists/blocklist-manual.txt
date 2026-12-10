@@ -1,0 +1,3 @@
+# Manually blocked sources. Give temporary blocks an expiry in the trailing comment:
+# the token is expires=<RFC 3339 time>, e.g. expires=2099-01-01T00:00Z.
+198.51.100.7        # abuse ticket 42 expires=2099-01-01T00:00Z

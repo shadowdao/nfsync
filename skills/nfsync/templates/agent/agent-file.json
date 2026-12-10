@@ -1,0 +1,13 @@
+{
+  "environment": "staging",
+  "source": { "type": "file", "url": "/srv/nfsync/staging" },
+  "trigger": { "type": "pull", "interval": "60s", "jitter_percent": 20 },
+  "signing": { "public_keys": [ { "key_id": "staging-2026", "public_key": "<printed by nfsync keygen>" } ] },
+  "safe_list": [
+    { "name": "ssh", "proto": "tcp", "ports": [22], "sources": ["10.0.0.0/8"] }
+  ],
+  "default_inbound": "drop",
+  "allow_fail_open": false,
+  "rollback": { "window": "30s", "on_list_changes": true },
+  "log": { "format": "json" }
+}

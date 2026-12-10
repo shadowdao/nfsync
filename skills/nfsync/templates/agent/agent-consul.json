@@ -1,0 +1,18 @@
+{
+  "environment": "staging",
+  "source": {
+    "url": "consul://127.0.0.1:8500/nfsync/staging/",
+    "consul": { "token_file": "/etc/nfsync/consul-token" }
+  },
+  "trigger": { "type": "watch", "interval": "5m" },
+  "signing": { "public_keys": [ { "key_id": "staging-2026", "public_key": "<printed by nfsync keygen>" } ] },
+  "safe_list": [
+    { "name": "ssh", "proto": "tcp", "ports": [22], "sources": ["10.0.0.0/8"] },
+    { "name": "consul-gossip", "ports": [8301], "sources": ["10.0.0.0/16"] },
+    { "name": "consul-rpc", "proto": "tcp", "ports": [8300], "sources": ["10.0.0.0/16"] }
+  ],
+  "default_inbound": "drop",
+  "allow_fail_open": false,
+  "rollback": { "window": "30s", "on_list_changes": true },
+  "log": { "format": "json" }
+}

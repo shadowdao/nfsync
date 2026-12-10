@@ -1,0 +1,2 @@
+# Blocked clients.
+198.51.100.7        # expires=2099-01-01T00:00Z

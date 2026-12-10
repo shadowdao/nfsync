@@ -1,0 +1,2 @@
+# Third-party feed (for example Spamhaus DROP), refreshed and committed by a scheduled CI job.
+203.0.113.0/24

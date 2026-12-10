@@ -1,0 +1,24 @@
+{
+  "environment": "staging",
+  "expires_in": "168h",
+  "policies": [
+    {
+      "name": "public-web",
+      "ports": { "tcp": [80, 443] },
+      "mode": "deny_listed",
+      "deny": ["blocklist-manual", "threat-feed"]
+    },
+    {
+      "name": "admin",
+      "ports": { "tcp": [8443] },
+      "mode": "allow_listed",
+      "allow": ["office-vpn"],
+      "deny": ["blocklist-manual"]
+    }
+  ],
+  "lists": {
+    "office-vpn":       { "file": "lists/office-vpn.txt" },
+    "blocklist-manual": { "file": "lists/blocklist-manual.txt" },
+    "threat-feed":      { "file": "feeds/threat-feed.txt" }
+  }
+}
