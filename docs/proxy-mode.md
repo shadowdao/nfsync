@@ -487,7 +487,7 @@ rejected (the previous config stays in `config`); listener `state` is `enforcing
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
-| `nfsync_proxy_connections_total` | counter | `listener`, `verdict` | Finished client connections (`allow`, `deny`, `bad_header`, `no_server`, `connect_failed`, `fail_closed`). |
+| `nfsync_proxy_connections_total` | counter | `listener`, `verdict` | Finished client connections (`allow`, `deny`, `bad_header`, `no_server`, `no_route`, `limited`, `connect_failed`, `fail_closed`). |
 | `nfsync_proxy_active_connections` | gauge | `listener` | Open client connections. |
 | `nfsync_proxy_bytes_total` | counter | `listener`, `direction` | Bytes forwarded; `in` is client to server. |
 | `nfsync_proxy_connection_duration_seconds` | histogram | `listener` | Duration of allowed connections. |

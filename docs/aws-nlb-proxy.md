@@ -967,7 +967,7 @@ What to use instead:
 
 | Need | Use |
 |---|---|
-| HTTP/HTTPS service with L7 rules (IP sets, rate limiting, managed rules) | An **ALB with WAF** instead of the NLB, or in front of the service. nfsync's proxy mode is TCP only, so it doesn't add to this; nfsync in filter mode on the service hosts still can. |
+| HTTP/HTTPS service with L7 rules (IP sets, rate limiting, managed rules) | An **ALB with WAF** instead of the NLB, or in front of the service. nfsync's proxy mode works at layer 4 (TCP, UDP, TLS server names), so it doesn't add to this; nfsync in filter mode on the service hosts still can. |
 | Public HTTP(S) with global clients | **CloudFront + WAF**, with the origin accepting only CloudFront (the AWS-managed CloudFront origin-facing prefix list in the origin's security group). |
 | DDoS protection for the NLB | **Shield Standard** is automatic for all AWS customers at no extra charge ([docs](https://docs.aws.amazon.com/waf/latest/developerguide/ddos-standard-summary.html)). **Shield Advanced** protects an NLB only **through Elastic IP addresses** associated with it, not as an NLB resource ([protections by resource type](https://docs.aws.amazon.com/waf/latest/developerguide/ddos-protections-by-resource-type.html)): give the internet-facing NLB an Elastic IP per subnet (`subnet_mapping { allocation_id = ... }`) and protect those. Advanced is IPv4 only and has a monthly subscription fee. |
 | Managed stateful inspection for a whole VPC | **AWS Network Firewall** in front of the NLB subnets (routed through firewall endpoints). Much more expensive than this setup (see the cost example) and managed through AWS APIs. |

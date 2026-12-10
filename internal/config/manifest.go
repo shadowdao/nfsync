@@ -152,7 +152,7 @@ type ValidateOptions struct {
 // max_staleness positive, revocation methods and max_kills, list sha256 is 64
 // lowercase hex, list ref is a non-empty relative path without "..", and the
 // proxy stanza (see validateProxy: names, ports, backend and list
-// references, server address syntax, tcp-only listeners, timeouts, and the
+// references, server address syntax, listener modes, timeouts, and the
 // listeners' max_connections, on_failure, max_staleness and revocation).
 //
 // Checks that need list contents are in ValidateListSizes and WarnDenyAll.

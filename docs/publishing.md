@@ -445,7 +445,9 @@ hashed separately from `filter` and covered by the same signature:
 }
 ```
 
-Listeners are TCP only (`mode: "http"` and `"udp"` are rejected with an explanation). Clients are
+Listeners are TCP, or UDP with `mode: "udp"` (`mode: "http"` is rejected with an explanation); routing
+by TLS server name, per-client limits, server weights, queues and the health-check types are in
+[Proxy mode](proxy-mode.md#the-proxy-stanza). Clients are
 filtered by the `filter` policies on the listener ports; `allow`/`deny` on a listener name lists from
 `filter.lists` that the proxy enforces on the client address (from the PROXY header on an
 `accept_proxy` listener), with revocation and, optionally, `max_staleness`/`on_failure` as on

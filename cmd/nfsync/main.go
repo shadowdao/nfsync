@@ -47,6 +47,7 @@ Agent:
   nfsync run [--once] [--config /etc/nfsync/agent.json]   daemon (or one reconcile)
   nfsync proxy [--listen ADDR] [--handoff-dir DIR]        built-in proxy (nfsync-proxy.service, proxy mode)
   nfsync proxy reload --pid PID                           zero-downtime upgrade of a running proxy
+  nfsync proxy server drain|ready BACKEND SERVER          take a server out of rotation, or back
   nfsync apply-baseline [--config ...]                    last-known-good, else baseline + safe list
   nfsync seed-state [--config ...]                        fetch + verify into state_dir only (image builds)
   nfsync status [--listen 127.0.0.1:9180]                 query the local agent
