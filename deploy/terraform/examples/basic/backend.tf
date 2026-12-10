@@ -1,7 +1,7 @@
 # Test backend (example only): stock AL2023 on a t4g.nano in a private subnet.
 #   :8080  python3 http.server (plain HTTP)
-#   :8081  tiny HTTP server that expects a PROXY v2 header (HAProxy backend
-#          option send_proxy_v2) and answers with the client address in it.
+#   :8081  tiny HTTP server that expects a PROXY v2 header (the proxy
+#          backend's send_proxy_v2) and answers with the client address in it.
 # No internet access needed: python3 is part of the AMI.
 
 data "aws_ssm_parameter" "al2023_arm64" {

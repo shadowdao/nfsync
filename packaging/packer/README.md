@@ -9,30 +9,26 @@ What the image contains:
 | | |
 |---|---|
 | Base | Latest AL2023 (`/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-<arch>`), `arm64` (default, Graviton) or `amd64` |
-| nfsync | `/usr/bin/nfsync`, from a GitHub release (GPG signature + SHA256SUMS verified) or a local zip (dev builds) |
-| HAProxy | AL2023 package, pinned to `haproxy_version` and version-locked (`dnf versionlock`) |
-| Units | `nfsync.service`, `nfsync-baseline.service` and both drop-ins from [`packaging/systemd`](../systemd), all enabled |
-| AMI drop-ins | `nfsync{,-baseline}.service.d/10-require-config.conf`, `haproxy.service.d/20-nfsync-ami.conf` ([files/](files)) |
-| Helper | `/usr/local/sbin/nfsync-configure`: installs `agent.json` (from stdin, a file or an SSM parameter) and starts the agent |
-| Tuning | `nf_conntrack` loaded at boot, `net.netfilter.nf_conntrack_max = 262144`, HAProxy `LimitNOFILE=1048576` |
-| Not included | **No agent config** (`/etc/nfsync/agent.json`), no state, no SSH keys, no cloud-init state, empty `/etc/haproxy/conf.d` |
+| nfsync | `/usr/bin/nfsync`, from a GitHub release (GPG signature + SHA256SUMS verified) or a local zip (dev builds). It is both the agent and the [built-in proxy](../../docs/proxy-mode.md) (`nfsync proxy`); needs nfsync 0.3.0 or later |
+| Units | `nfsync.service`, `nfsync-baseline.service`, `nfsync-proxy.service` and the agent's proxy drop-in from [`packaging/systemd`](../systemd), all enabled; the `nfsync-proxy` system user ([`sysusers.d`](../sysusers.d)) |
+| AMI drop-ins | `nfsync{,-baseline,-proxy}.service.d/10-require-config.conf`, `nfsync-proxy.service.d/20-nfsync-ami.conf` (health endpoint on `0.0.0.0:9181`, 25s stop grace sized for the Terraform module's health check, see [docs/aws-nlb-proxy.md](../../docs/aws-nlb-proxy.md#upgrades-restarts-and-the-stop-grace)) ([files/](files)) |
+| Helper | `/usr/local/sbin/nfsync-configure`: installs `agent.json` (from stdin, a file or an SSM parameter), sets the proxy's `GOMEMLIMIT` to 75% of RAM and starts the agent and the proxy |
+| Tuning | `nf_conntrack` loaded at boot, `net.netfilter.nf_conntrack_max = 262144`; the proxy unit's `LimitNOFILE=1048576` |
+| Not included | **No agent config** (`/etc/nfsync/agent.json`), no state, no SSH keys, no cloud-init state |
 | Instance settings | IMDSv2 required (`imds_support = v2.0`), encrypted gp3 root (8 GiB) |
-| Tags | `nfsync_version`, `nfsync_source` (`github`/`local`), `haproxy`, `arch`, `os`, `base_ami`, `base_ami_name`, plus `tags` |
+| Tags | `nfsync_version`, `nfsync_source` (`github`/`local`), `arch`, `os`, `base_ami`, `base_ami_name`, plus `tags` |
 
 ## Booting without a config
 
 The image has no `agent.json`, and that is safe by design:
 
-- `nfsync-baseline.service` and `nfsync.service` carry `ConditionPathExists=/etc/nfsync/agent.json`.
+- `nfsync-baseline.service`, `nfsync.service` and `nfsync-proxy.service` carry `ConditionPathExists=/etc/nfsync/agent.json`.
   Without the file they are **skipped**, not failed: no nftables table is created, the instance
   boots like a stock AL2023 instance and only its security groups filter it. Without this
   condition, the baseline unit would run early in every boot, and with a config given only through
   `NFSYNC_*` variables it could apply "drop all inbound except the safe list" with an empty safe
   list and lock the instance out.
-- `haproxy.service` carries `ConditionPathExists=/etc/haproxy/nfsync/current/haproxy.cfg`, so it
-  is skipped too until nfsync has rendered a config (nfsync's reload command,
-  `systemctl reload-or-restart haproxy`, starts it on the first apply). The system reaches
-  `running`, not `degraded`.
+- The system reaches `running`, not `degraded`.
 - `/healthz` isn't served, so a load balancer never sends such an instance traffic.
 
 Configuring an instance is one command (what the Terraform module's user data does):
@@ -43,10 +39,12 @@ nfsync-configure --ssm-parameter /nfsync-proxy/agent.json [--region us-east-1]
 ```
 
 It writes `/etc/nfsync/agent.json` (`0600`, atomically), then starts `nfsync-baseline.service`
-(last-known-good or baseline + safe list) and `nfsync.service`. From then on the conditions are
+(last-known-good or baseline + safe list), `nfsync.service` and `nfsync-proxy.service`. The proxy
+answers `/healthz` with 503 until the agent hands it a config, so the load balancer sends no
+traffic before then. From then on the conditions are
 true, and on every reboot the baseline restores last-known-good before the network comes up, as
 on any nfsync host. If you deliver the config some other way, run
-`systemctl start nfsync-baseline.service nfsync.service` afterwards.
+`systemctl start nfsync-baseline.service nfsync.service nfsync-proxy.service` afterwards.
 
 ## Building
 
@@ -63,8 +61,8 @@ fingerprint `997F4330460FBB04B967FF0E5F4050088E1457E9`):
 ```sh
 cd packaging/packer
 packer init .
-packer build -var nfsync_version=0.2.0 .                     # arm64
-packer build -var nfsync_version=0.2.0 -var arch=amd64 .     # amd64
+packer build -var nfsync_version=0.3.0 .                     # arm64
+packer build -var nfsync_version=0.3.0 -var arch=amd64 .     # amd64
 ```
 
 On the build instance the script downloads `nfsync_<v>_linux_<arch>.zip`, `nfsync_<v>_SHA256SUMS`
@@ -75,12 +73,12 @@ zip to be listed in `SHA256SUMS` and to match, and checks that `nfsync version` 
 Dev build (a local zip from `scripts/dist.sh`; checksums and signature optional):
 
 ```sh
-./scripts/dist.sh 0.1.0-dev.$(git rev-parse --short HEAD)
+./scripts/dist.sh 0.3.0-dev.$(git rev-parse --short HEAD)
 cd packaging/packer
 packer build \
-  -var nfsync_version=0.1.0-dev.abc1234 \
-  -var nfsync_zip=../../dist/nfsync_0.1.0-dev.abc1234_linux_arm64.zip \
-  -var nfsync_sha256sums=../../dist/nfsync_0.1.0-dev.abc1234_SHA256SUMS .
+  -var nfsync_version=0.3.0-dev.abc1234 \
+  -var nfsync_zip=../../dist/nfsync_0.3.0-dev.abc1234_linux_arm64.zip \
+  -var nfsync_sha256sums=../../dist/nfsync_0.3.0-dev.abc1234_SHA256SUMS .
 ```
 
 A dev build signed with your own key: add `-var nfsync_sha256sums_sig=... -var signing_key_file=dev.asc
@@ -92,7 +90,7 @@ read-only):
 ```sh
 docker run --rm -it -v "$PWD":/src:ro -v "$HOME/.aws":/root/.aws:ro \
   -e AWS_PROFILE -e AWS_REGION -w /src/packaging/packer hashicorp/packer:latest \
-  sh -c 'packer init . && packer build -var nfsync_version=0.2.0 .'
+  sh -c 'packer init . && packer build -var nfsync_version=0.3.0 .'
 ```
 
 (With a remote Docker daemon, bind mounts refer to the daemon's filesystem: copy the sources into a
@@ -113,9 +111,7 @@ The build writes `packer-manifest.json` (AMI ids per region) in the working dire
 | `nfsync_sha256sums`, `nfsync_sha256sums_sig` | `""` | Local checksums / signature for `nfsync_zip`. |
 | `github_repo` | `shadowdao/nfsync` | Release source. |
 | `signing_key_file`, `signing_key_fingerprint` | release key | Key the `SHA256SUMS` signature must verify against. |
-| `haproxy_version` | `3.0.30` | Exact AL2023 package version (`dnf --showduplicates list haproxy`). The build fails if it isn't available; bump it deliberately. |
 | `conntrack_max` | `262144` | `nf_conntrack_max`. |
-| `haproxy_nofile` | `1048576` | HAProxy `LimitNOFILE`. |
 | `root_volume_size` | `8` | GiB, gp3, encrypted. |
 | `kms_key_id` | `""` | Snapshot KMS key; empty = `aws/ebs`. |
 | `vpc_id`, `subnet_id` | default VPC | Where the build instance runs. |
@@ -148,8 +144,8 @@ A sketch for when releases exist on GitHub:
 2. It reads the AMI ids from `packer-manifest.json` and writes them to SSM parameters such as
    `/nfsync/proxy-ami/<arch>/latest` (and `/<version>`) in each region, so Terraform can use an
    `aws_ssm_parameter` data source instead of hard-coded ids.
-3. A scheduled job rebuilds weekly with the latest AL2023 base (security updates), bumping
-   `haproxy_version` when AL2023 ships a new one, and deregisters images (and their snapshots)
+3. A scheduled job rebuilds weekly with the latest AL2023 base (security updates) and
+   deregisters images (and their snapshots)
    older than a retention window.
 4. Deployments pick the new AMI in the module's `ami_id`; the ASG's instance refresh rolls it out
    (launch a replacement, wait for `/healthz`, terminate an old host).

@@ -63,8 +63,18 @@ mv -f "$tmp" "$dest"
 rm -f "$errf"
 trap - EXIT
 
-# The units' ConditionPathExists is true now. The baseline runs first
-# (Requires=), then the agent fetches, applies nftables and starts HAProxy.
+# Bound the proxy's Go heap to 75% of this instance's memory (the AMI runs
+# on several instance sizes).
+mem_kib=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
+install -d -m 0755 /etc/systemd/system/nfsync-proxy.service.d
+printf '[Service]\nEnvironment=GOMEMLIMIT=%dMiB\n' $((mem_kib * 3 / 4 / 1024)) \
+	>/etc/systemd/system/nfsync-proxy.service.d/30-memory.conf
+systemctl daemon-reload
+
+# The units' ConditionPathExists is true now. The baseline runs first, then
+# the agent fetches, applies nftables and hands the proxy config over; the
+# proxy picks it up (start order does not matter).
 systemctl restart nfsync-baseline.service
 systemctl restart nfsync.service
-echo "nfsync-configure: $dest installed; nfsync started"
+systemctl restart nfsync-proxy.service
+echo "nfsync-configure: $dest installed; nfsync and nfsync-proxy started"

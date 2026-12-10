@@ -16,14 +16,9 @@ x86_64) [ "$ARCH" = amd64 ] ;;
 esac || { echo "build instance is $(uname -m), expected $ARCH" >&2; exit 1; }
 
 # --- Packages ---------------------------------------------------------------
-# HAProxy pinned to an exact version so the AMI's tag is true. unzip for the
-# release archive; gnupg2 (AL2023 ships gnupg2-minimal, which has gpg) for
-# the signature.
-dnf install -y "haproxy-${HAPROXY_VERSION}" unzip
-got=$(rpm -q --qf '%{VERSION}' haproxy)
-[ "$got" = "$HAPROXY_VERSION" ] || { echo "installed HAProxy $got, wanted $HAPROXY_VERSION" >&2; exit 1; }
-# Don't let a later "dnf upgrade" on a host change it behind the AMI's back.
-dnf install -y 'dnf-command(versionlock)' && dnf versionlock add haproxy
+# unzip for the release archive; gnupg2 (AL2023 ships gnupg2-minimal, which
+# has gpg) for the signature. nfsync is the whole proxy: no HAProxy.
+dnf install -y unzip
 
 # --- nfsync release ----------------------------------------------------------
 zip="nfsync_${v}_linux_${ARCH}.zip"
@@ -81,30 +76,20 @@ case "$got" in
 esac
 
 # --- systemd units -----------------------------------------------------------
-install -m 0644 "$b/systemd/nfsync.service" "$b/systemd/nfsync-baseline.service" /etc/systemd/system/
+install -D -m 0644 "$b/sysusers.d/nfsync-proxy.conf" /usr/lib/sysusers.d/nfsync-proxy.conf
+systemd-sysusers /usr/lib/sysusers.d/nfsync-proxy.conf
+install -m 0644 "$b/systemd/nfsync.service" "$b/systemd/nfsync-baseline.service" "$b/systemd/nfsync-proxy.service" /etc/systemd/system/
 install -D -m 0644 "$b/systemd/nfsync.service.d/proxy.conf" /etc/systemd/system/nfsync.service.d/proxy.conf
-install -D -m 0644 "$b/systemd/haproxy.service.d/nfsync.conf" /etc/systemd/system/haproxy.service.d/nfsync.conf
-install -D -m 0644 "$b/files/require-config.conf" /etc/systemd/system/nfsync.service.d/10-require-config.conf
-install -D -m 0644 "$b/files/require-config.conf" /etc/systemd/system/nfsync-baseline.service.d/10-require-config.conf
-sed "s/@HAPROXY_NOFILE@/${HAPROXY_NOFILE}/" "$b/files/haproxy-ami.conf" >/etc/systemd/system/haproxy.service.d/20-nfsync-ami.conf
-chmod 0644 /etc/systemd/system/haproxy.service.d/20-nfsync-ami.conf
+for u in nfsync nfsync-baseline nfsync-proxy; do
+	install -D -m 0644 "$b/files/require-config.conf" "/etc/systemd/system/$u.service.d/10-require-config.conf"
+done
+install -D -m 0644 "$b/files/nfsync-proxy-ami.conf" /etc/systemd/system/nfsync-proxy.service.d/20-nfsync-ami.conf
 install -m 0755 "$b/files/nfsync-configure" /usr/local/sbin/nfsync-configure
 
 # No agent config in the image (see require-config.conf). The directory
 # exists so user data only has to write the file.
 install -d -m 0700 /etc/nfsync
 rm -f /etc/nfsync/agent.json
-install -d -m 0755 /etc/haproxy/nfsync
-# The AL2023 unit also loads $CFGDIR (/etc/haproxy/conf.d): anything there
-# would be merged into nfsync's config. Keep it empty.
-install -d -m 0755 /etc/haproxy/conf.d
-find /etc/haproxy/conf.d -mindepth 1 -delete
-
-# SELinux is permissive on AL2023 by default; if someone enforces it, HAProxy
-# must still reach backends on any port.
-if command -v selinuxenabled >/dev/null && selinuxenabled; then
-	setsebool -P haproxy_connect_any 1
-fi
 
 # --- Kernel tuning (docs/aws-nlb-proxy.md, Sizing) ----------------------------
 echo nf_conntrack >/etc/modules-load.d/nfsync-proxy.conf
@@ -114,13 +99,10 @@ net.netfilter.nf_conntrack_max = ${CONNTRACK_MAX}
 EOF
 
 systemctl daemon-reload
-systemctl enable haproxy.service nfsync-baseline.service nfsync.service
+systemctl enable nfsync-baseline.service nfsync.service nfsync-proxy.service
 # Nothing may be running from the build: no config, so nothing should have.
-systemctl is-active nfsync.service nfsync-baseline.service haproxy.service || true
+systemctl is-active nfsync.service nfsync-baseline.service nfsync-proxy.service || true
 
 # --- Show what was baked (build log) ------------------------------------------
-# Not "haproxy -vv | head -1": head exits after one line, haproxy gets
-# SIGPIPE, and with pipefail the build fails (exit 141) depending on timing.
-haproxy -v
 nfsync version
-systemctl cat haproxy.service nfsync.service nfsync-baseline.service
+systemctl cat nfsync.service nfsync-baseline.service nfsync-proxy.service

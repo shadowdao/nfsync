@@ -23,11 +23,8 @@ StateDirectoryMode=0700
 ConfigurationDirectory=nfsync
 # agent.json may carry source credentials (e.g. in source.url).
 ConfigurationDirectoryMode=0700
-# Read-only file system except StateDirectory (and, in proxy mode,
-# proxy.config_dir via nfsync.service.d/proxy.conf). Everything below is
-# inherited by the commands the agent runs in proxy mode (haproxy -c and
-# proxy.reload_command, by default systemctl, which talks to PID 1 over
-# AF_UNIX).
+# Read-only file system except StateDirectory (and, in proxy mode, the
+# handoff directory /run/nfsync/proxy via nfsync.service.d/proxy.conf).
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes

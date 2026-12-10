@@ -51,12 +51,12 @@ variable "listeners" {
   }))
   description = <<-EOT
     NLB TCP listeners, keyed by a short name (used in the target group name). Each forwards to the
-    same port on the proxy hosts. Where HAProxy sends the traffic is in the signed manifest's proxy
+    same port on the proxy hosts. Where the proxy sends the traffic is in the signed manifest's proxy
     stanza, not here. idle_timeout is the NLB's TCP idle timeout (60-6000 s).
   EOT
   validation {
-    condition     = length(var.listeners) > 0 && alltrue([for k, l in var.listeners : l.port >= 1 && l.port <= 65535 && l.port != 9180 && can(regex("^[a-z0-9-]{1,11}$", k))])
-    error_message = "Need at least one listener; names: 1-11 of [a-z0-9-]; ports 1-65535 and not the status port 9180."
+    condition     = length(var.listeners) > 0 && alltrue([for k, l in var.listeners : l.port >= 1 && l.port <= 65535 && l.port != 9180 && l.port != 9181 && can(regex("^[a-z0-9-]{1,11}$", k))])
+    error_message = "Need at least one listener; names: 1-11 of [a-z0-9-]; ports 1-65535 and not the status ports 9180 and 9181."
   }
 }
 
@@ -68,7 +68,7 @@ variable "client_ip_mode" {
     "preserve" (recommended): client IP preservation; nftables filters real clients with the
     manifest's filter policies on the listener ports.
     "proxy_protocol_v2": preservation off, the NLB prepends a PROXY v2 header; the manifest's
-    listeners need accept_proxy = true plus allow/deny lists (HAProxy filters), and the filter
+    listeners need accept_proxy = true plus allow/deny lists (the proxy filters), and the filter
     policy on the listener ports must admit only the NLB subnets (output nlb_subnet_cidrs).
   EOT
   validation {
@@ -110,12 +110,12 @@ variable "deregistration_connection_termination" {
 variable "unhealthy_connection_termination" {
   type        = bool
   default     = true
-  description = "Close a target's connections as soon as it turns unhealthy (NLB default). false keeps them over a short agent outage."
+  description = "Close a target's connections as soon as it turns unhealthy (NLB default). false lets them continue for deregistration_delay, e.g. while a host drains on `systemctl restart nfsync-proxy` (a reload keeps the host healthy). The agent being down does not make a host unhealthy."
 }
 
 variable "health_check" {
   type = object({
-    port                = optional(number, 9180)
+    port                = optional(number, 9181)
     path                = optional(string, "/healthz")
     protocol            = optional(string, "HTTP")
     matcher             = optional(string, "200")
@@ -123,18 +123,15 @@ variable "health_check" {
     timeout             = optional(number, 5)
     healthy_threshold   = optional(number, 2)
     unhealthy_threshold = optional(number, 2)
-    on_traffic_port     = optional(bool, false)
   })
   default     = {}
   description = <<-EOT
-    Target group health check. Defaults: HTTP GET /healthz on nfsync's status port 9180, which is
-    200 only when the host enforces a config and HAProxy serves the agent's config. port is also
-    where nfsync listens (listen = 0.0.0.0:<port>) and what the safe list admits. protocol = "TCP"
+    Target group health check. Defaults: HTTP GET /healthz on the nfsync proxy's port 9181, which
+    is 200 only when the proxy serves a config the agent handed over in this boot and every
+    listener is bound. It accepts the PROXY v2 header the NLB sends with
+    client_ip_mode = "proxy_protocol_v2", so the same check works in both modes. port is also
+    where the proxy listens and what the safe list admits (from the NLB subnets). protocol = "TCP"
     checks only that the port accepts connections (then matcher/path are ignored).
-    on_traffic_port = true: a TCP check on each listener's own port instead (HAProxy answers it).
-    Needed with client_ip_mode = "proxy_protocol_v2": the NLB then puts a PROXY v2 header in front
-    of its HTTP health checks too, /healthz answers 400 and every target fails. A TCP check passes
-    as soon as HAProxy listens, possibly with a config from a previous boot (tested 2026-12-09).
   EOT
 }
 
@@ -150,7 +147,7 @@ variable "health_check_grace_period" {
 
 variable "ami_id" {
   type        = string
-  description = "AMI built from packaging/packer (nfsync + HAProxy + units, no agent config). Its architecture must match instance_type."
+  description = "AMI built from packaging/packer (nfsync agent and proxy + units, no agent config). Its architecture must match instance_type."
 }
 
 variable "instance_type" {

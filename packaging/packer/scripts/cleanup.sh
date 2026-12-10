@@ -7,8 +7,8 @@ set -x
 
 rm -rf /tmp/nfsync-build
 
-# Nothing nfsync- or HAProxy-specific may carry over.
-rm -rf /var/lib/nfsync /etc/haproxy/nfsync/* /etc/nfsync/agent.json
+# Nothing nfsync-specific may carry over (/run is a tmpfs anyway).
+rm -rf /var/lib/nfsync /etc/nfsync/agent.json /etc/systemd/system/nfsync-proxy.service.d/30-memory.conf
 
 dnf clean all
 rm -rf /var/cache/dnf/*

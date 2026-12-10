@@ -1,4 +1,4 @@
-# nfsync proxy-host AMI: Amazon Linux 2023 + nfsync + HAProxy + systemd units.
+# nfsync proxy-host AMI: Amazon Linux 2023 + nfsync (agent and built-in proxy) + systemd units.
 # See README.md in this directory for build commands and variables.
 
 packer {
@@ -78,22 +78,10 @@ variable "signing_key_fingerprint" {
   description = "Full fingerprint the signature must be made by (the release key in README.md)."
 }
 
-variable "haproxy_version" {
-  type        = string
-  default     = "3.0.30"
-  description = "Exact HAProxy package version from the AL2023 repositories (dnf --showduplicates list haproxy). Pinned so the AMI tag is truthful."
-}
-
 variable "conntrack_max" {
   type        = number
   default     = 262144
   description = "net.netfilter.nf_conntrack_max baked into /etc/sysctl.d."
-}
-
-variable "haproxy_nofile" {
-  type        = number
-  default     = 1048576
-  description = "LimitNOFILE for haproxy.service."
 }
 
 variable "root_volume_size" {
@@ -174,7 +162,6 @@ locals {
     Name           = "${var.ami_name_prefix}-${var.arch}"
     nfsync_version = var.nfsync_version
     nfsync_source  = local.source_mode
-    haproxy        = var.haproxy_version
     os             = "al2023"
     arch           = var.arch
   })
@@ -191,7 +178,7 @@ source "amazon-ebs" "al2023" {
   source_ami      = data.amazon-parameterstore.al2023.value
   instance_type   = local.instance_type
   ami_name        = "${var.ami_name_prefix}-${var.arch}-nfsync-${var.nfsync_version}-${local.stamp}"
-  ami_description = "nfsync ${var.nfsync_version} proxy host (HAProxy ${var.haproxy_version}) on AL2023 ${var.arch}; agent config not included"
+  ami_description = "nfsync ${var.nfsync_version} proxy host on AL2023 ${var.arch}; agent config not included"
 
   vpc_id                                    = var.vpc_id
   subnet_id                                 = var.subnet_id
@@ -246,7 +233,7 @@ build {
 
   # Unit files from packaging/systemd plus the AMI's own drop-ins and tuning.
   provisioner "file" {
-    sources     = ["${path.root}/../systemd", "${path.root}/files"]
+    sources     = ["${path.root}/../systemd", "${path.root}/../sysusers.d", "${path.root}/files"]
     destination = "/tmp/nfsync-build/"
   }
 
@@ -267,9 +254,7 @@ build {
       "SIGNING_KEY_FPR=${var.signing_key_fingerprint}",
       "GITHUB_REPO=${var.github_repo}",
       "ARCH=${var.arch}",
-      "HAPROXY_VERSION=${var.haproxy_version}",
       "CONNTRACK_MAX=${var.conntrack_max}",
-      "HAPROXY_NOFILE=${var.haproxy_nofile}",
     ]
     script = "${path.root}/scripts/install.sh"
   }
@@ -284,7 +269,6 @@ build {
     strip_path = true
     custom_data = {
       nfsync_version = var.nfsync_version
-      haproxy        = var.haproxy_version
       arch           = var.arch
     }
   }

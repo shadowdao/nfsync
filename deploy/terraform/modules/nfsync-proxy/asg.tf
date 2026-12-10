@@ -13,9 +13,15 @@ resource "aws_ssm_parameter" "agent_config" {
 }
 
 locals {
+  # The proxy's /healthz port (the AMI defaults to 9181).
+  proxy_listen = join("\n", [
+    "install -d -m 0755 /etc/systemd/system/nfsync-proxy.service.d",
+    "printf '[Service]\\nEnvironment=NFSYNC_PROXY_LISTEN=0.0.0.0:${local.health_port}\\n' >/etc/systemd/system/nfsync-proxy.service.d/25-listen.conf",
+  ])
   user_data = var.agent_config_delivery == "user_data" ? join("\n", [
     "#!/bin/bash",
     "set -euo pipefail",
+    local.proxy_listen,
     "/usr/local/sbin/nfsync-configure --stdin <<'NFSYNC_AGENT_JSON'",
     local.agent_config_json,
     "NFSYNC_AGENT_JSON",
@@ -23,6 +29,7 @@ locals {
     ]) : join("\n", [
     "#!/bin/bash",
     "set -euo pipefail",
+    local.proxy_listen,
     "/usr/local/sbin/nfsync-configure --ssm-parameter '${aws_ssm_parameter.agent_config[0].name}' --region '${data.aws_region.current.region}'",
     "# agent config version: ${sha256(local.agent_config_json)}",
     ""

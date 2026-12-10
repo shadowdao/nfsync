@@ -11,7 +11,7 @@ locals {
 
   preserve_client_ip = var.client_ip_mode == "preserve"
   health_port        = var.health_check.port
-  health_protocol    = var.health_check.on_traffic_port ? "TCP" : var.health_check.protocol
+  health_protocol    = var.health_check.protocol
   listener_ports     = toset([for l in var.listeners : l.port])
 
   # Where the NLB's health checks (and, with PROXY v2, all proxied
@@ -35,7 +35,10 @@ locals {
       jitter_percent = var.trigger_jitter_percent
     }
     signing = { public_keys = var.signing_public_keys }
-    listen  = "0.0.0.0:${local.health_port}"
+    # The agent's own status endpoint stays local; the load balancer checks
+    # the proxy's endpoint (health_check.port), which accepts the PROXY v2
+    # header the NLB sends with client_ip_mode = "proxy_protocol_v2".
+    listen = "127.0.0.1:9180"
     safe_list = concat([{
       name    = "nlb-health"
       proto   = "tcp"
@@ -44,9 +47,7 @@ locals {
     }], var.safe_list_extra)
     default_inbound = "drop"
     proxy = {
-      config_dir     = "/etc/haproxy/nfsync"
-      reload_command = ["systemctl", "reload-or-restart", "haproxy"]
-      check_timeout  = "10s"
+      check_timeout = "10s"
     }
   }, var.agent_config_overrides)
 
@@ -113,7 +114,7 @@ resource "aws_lb_target_group" "this" {
 resource "aws_lb_target_group" "tcp_check" {
   for_each = local.health_protocol == "TCP" ? var.listeners : {}
 
-  name                   = "${substr("${var.name}-${each.key}", 0, 27)}-${substr(sha1(jsonencode([each.key, each.value.port, "tcp", var.health_check.on_traffic_port])), 0, 4)}"
+  name                   = "${substr("${var.name}-${each.key}", 0, 27)}-${substr(sha1(jsonencode([each.key, each.value.port, "tcp"])), 0, 4)}"
   port                   = each.value.port
   protocol               = "TCP"
   target_type            = "instance"
@@ -125,7 +126,7 @@ resource "aws_lb_target_group" "tcp_check" {
 
   health_check {
     protocol            = "TCP"
-    port                = var.health_check.on_traffic_port ? "traffic-port" : tostring(local.health_port)
+    port                = tostring(local.health_port)
     interval            = var.health_check.interval
     timeout             = var.health_check.timeout
     healthy_threshold   = var.health_check.healthy_threshold
@@ -204,13 +205,4 @@ resource "aws_vpc_endpoint" "ssm" {
   security_group_ids  = [aws_security_group.ssm_endpoint[0].id]
   private_dns_enabled = true
   tags                = merge(local.tags, { Name = "${var.name}-ssm" })
-}
-
-# The NLB sends the PROXY v2 header on HTTP health checks too (verified: the
-# header precedes "GET /healthz"), which nfsync's status server rejects.
-check "proxy_protocol_health_check" {
-  assert {
-    condition     = local.preserve_client_ip || local.health_protocol == "TCP"
-    error_message = "client_ip_mode = \"proxy_protocol_v2\" with an HTTP health check: the NLB prefixes its health checks with a PROXY v2 header, /healthz answers 400 and every target is unhealthy. Set health_check = { on_traffic_port = true } (TCP check on the listener port)."
-  }
 }

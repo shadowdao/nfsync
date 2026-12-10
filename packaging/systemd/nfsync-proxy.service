@@ -1,0 +1,62 @@
+[Unit]
+Description=nfsync proxy (TCP forwarding for nfsync proxy mode)
+Documentation=https://github.com/shadowdao/nfsync/blob/main/docs/proxy-mode.md
+Wants=network-online.target
+After=network-online.target
+# Deliberately no Requires/BindsTo/PartOf on nfsync.service: proxied
+# connections survive agent restarts, upgrades and crashes. Without a config
+# from the agent (in /run, so from this boot) the proxy serves nothing.
+
+[Service]
+Type=notify
+# The new process of an upgrade (systemctl reload) becomes the main process.
+NotifyAccess=all
+ExecStart=/usr/bin/nfsync proxy
+# Zero-downtime upgrade to the binary on disk: the new process takes over
+# the listening sockets; the old one drains (--upgrade-drain-timeout).
+ExecReload=/usr/bin/nfsync proxy reload --pid $MAINPID --timeout 60s
+Restart=always
+RestartSec=1s
+KillSignal=SIGTERM
+# Stop: stop grace + drain timeout (default 120s) + margin.
+TimeoutStopSec=180s
+User=nfsync-proxy
+Group=nfsync-proxy
+RuntimeDirectory=nfsync-proxy
+# The agent (root without CAP_DAC_OVERRIDE) reads status.json here.
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+# Ports below 1024 (the manifest chooses the ports). Remove both lines in a
+# drop-in if every listener uses a high port.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+LimitNOFILE=1048576
+TasksMax=4096
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+# systemd 247+; older versions ignore these two with a warning.
+ProtectProc=invisible
+ProcSubset=pid
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+SystemCallErrorNumber=EPERM
+UMask=0022
+
+[Install]
+WantedBy=multi-user.target

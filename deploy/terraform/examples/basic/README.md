@@ -41,7 +41,8 @@ plus ≈ $0.06/hour with the debug endpoints. Destroy it when you're done.
    ```
 
    `terraform apply -var-file=my.tfvars`. The hosts boot, apply the baseline and wait for a
-   manifest; the targets stay unhealthy (`/healthz` 503) until one is published.
+   manifest; the targets stay unhealthy (the proxy's `/healthz` on port 9181 answers 503: no
+   config from the agent yet) until one is published.
 
 4. Publish a manifest. A project directory:
 
@@ -84,7 +85,17 @@ Things to try:
 - Put your address into `blocked.txt`, build and publish: within one pull interval (20 s here) your
   connections are dropped by nftables on every host. Remove it again and they work.
 - Point the backend at `:8081` with `"send_proxy_v2": true`: the answer shows
-  `client=<your address>`, which HAProxy only knows because the NLB preserved it.
+  `client=<your address>`, which the proxy only knows because the NLB preserved it.
+- Set `client_ip_mode = "proxy_protocol_v2"`, change the manifest as in
+  [Option B](../../../../docs/aws-nlb-proxy.md#option-b-proxy-protocol-v2) (`accept_proxy` and
+  `allow`/`deny` on the listener, the policy on port 80 admitting only the `nlb_subnet_cidrs`
+  output) and apply: the health check stays the same, and the proxy filters on the address in the
+  PROXY header.
+- With `create_debug_endpoints`, keep a connection open (`nc <nlb_dns_name> 80`) and run
+  `systemctl reload nfsync-proxy` on the hosts: the connection stays up and the targets stay
+  healthy. `systemctl restart nfsync-proxy`
+  instead takes the target out for a while (see
+  [Upgrades, restarts and the stop grace](../../../../docs/aws-nlb-proxy.md#upgrades-restarts-and-the-stop-grace)).
 - Change `ami_id` or the signing keys and apply: the ASG replaces the hosts one by one.
 
 `terraform destroy -var-file=my.tfvars` removes everything, including the bucket's contents.
