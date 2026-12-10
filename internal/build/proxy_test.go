@@ -83,21 +83,25 @@ func TestDiffProxy(t *testing.T) {
 		Backends:  []config.Backend{{Name: "app", Servers: []config.Server{{Name: "a1", Address: "10.0.1.10:443"}}}},
 	}
 	newR.Manifest.Proxy = &config.Proxy{
-		Listeners: []config.Listener{{Name: "web", Port: 8443, Backend: "app"}, {Name: "new", Port: 9443, Backend: "app", AcceptProxy: true}},
-		Backends:  []config.Backend{{Name: "app", Balance: "leastconn", Servers: []config.Server{{Name: "a2", Address: "10.0.1.11:443"}}}},
-		Timeouts:  &config.ProxyTimeouts{Connect: &config.Duration{Duration: 3e9}},
+		Listeners:       []config.Listener{{Name: "web", Port: 8443, Backend: "app"}, {Name: "new", Port: 9443, Backend: "app", AcceptProxy: true}},
+		Backends:        []config.Backend{{Name: "app", Balance: "leastconn", Servers: []config.Server{{Name: "a2", Address: "10.0.1.11:443"}}}},
+		Timeouts:        &config.ProxyTimeouts{Connect: &config.Duration{Duration: 3e9}},
+		ResolveInterval: &config.Duration{Duration: 10e9},
 	}
 	d := Diff(oldR, newR)
 	var got []string
 	for _, p := range d.Proxy {
 		got = append(got, p.Status+" "+p.label())
 	}
-	want := "removed listener gone,added listener new,changed listener web,changed backend app,changed timeouts"
+	want := "removed listener gone,added listener new,changed listener web,changed backend app,changed timeouts,changed settings"
 	if strings.Join(got, ",") != want {
 		t.Fatalf("proxy diff: %q, want %q", strings.Join(got, ","), want)
 	}
 	if c := d.Proxy[2].Changes; len(c) != 1 || c[0].Field != "port" || c[0].Old != "443" || c[0].New != "8443" {
 		t.Errorf("web changes: %+v", c)
+	}
+	if c := d.Proxy[5].Changes; len(c) != 1 || c[0].Field != "resolve_interval" || c[0].Old != "" || c[0].New != `"10s"` {
+		t.Errorf("settings changes: %+v", c)
 	}
 	var b strings.Builder
 	if err := d.WriteText(&b, 0); err != nil {

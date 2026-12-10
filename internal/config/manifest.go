@@ -29,6 +29,9 @@ const (
 	RevokeRules     = "rules"
 	RevokeConntrack = "conntrack"
 	RevokeSockets   = "sockets"
+	// RevokeProxy is local-only (agent revocation.methods): it allows the
+	// built-in proxy to close established connections on its listeners.
+	RevokeProxy = "proxy"
 )
 
 // localOnlyKeys are agent-config keys that must never appear in a remote
@@ -149,7 +152,8 @@ type ValidateOptions struct {
 // max_staleness positive, revocation methods and max_kills, list sha256 is 64
 // lowercase hex, list ref is a non-empty relative path without "..", and the
 // proxy stanza (see validateProxy: names, ports, backend and list
-// references, server addresses, tcp-only listeners).
+// references, server address syntax, tcp-only listeners, timeouts, and the
+// listeners' max_connections, on_failure, max_staleness and revocation).
 //
 // Checks that need list contents are in ValidateListSizes and WarnDenyAll.
 func ValidateManifest(m *Manifest, opts ValidateOptions) (warnings []string, err error) {
@@ -166,7 +170,7 @@ func ValidateManifest(m *Manifest, opts ValidateOptions) (warnings []string, err
 	}
 
 	used := map[string]bool{}
-	warnings = append(warnings, validateProxy(m, used, &errs)...)
+	warnings = append(warnings, validateProxy(m, opts, used, &errs)...)
 
 	f := m.Filter
 	if f == nil {
@@ -334,8 +338,8 @@ func checkRef(ref string) string {
 //
 //   - An allow_listed policy whose allow lists are all empty is rejected
 //     (it would lock everyone out of its ports).
-//   - A proxy listener whose allow lists are all empty is rejected (HAProxy
-//     would reject every client).
+//   - A proxy listener whose allow lists are all empty is rejected (the
+//     proxy would reject every client).
 //   - A list used as an allow list by any policy or listener that shrinks
 //     by more than shrinkPercent percent versus last applied is rejected.
 //     shrinkPercent 0 disables the check. Lists only used for deny are not
@@ -389,7 +393,7 @@ func ValidateListSizes(m *Manifest, sizes map[string]int, last map[string]int, s
 			}
 			if known && total == 0 {
 				errs.addf(joinIndex("proxy.listeners", i)+".allow", nil,
-					"listener %q has only empty allow lists; HAProxy would reject every client", l.Name)
+					"listener %q has only empty allow lists; the proxy would reject every client", l.Name)
 			}
 		}
 	}

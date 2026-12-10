@@ -335,8 +335,9 @@ func (a *Agent) rollbackLocked(ctx context.Context, prev saved, des *desired, sh
 	if revertErr != nil {
 		a.revertTo = target // retried at the start of the next pass
 	}
-	// Proxy mode: put the previous HAProxy config back as well (a no-op
-	// when the applier already restored it after its own failure).
+	// Proxy mode: hand the previous proxy config back as well (with
+	// no_revoke: a rollback never closes connections, D14), or remove
+	// config.json when there is none.
 	if err := a.restoreProxy(rctx, prev.current); err != nil {
 		a.d.Log.Error("rollback: restoring the previous proxy config failed; retried on the next pass", events.Attr(events.ProxyFailed), "err", err)
 	}

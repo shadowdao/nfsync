@@ -55,24 +55,33 @@
     },
     "ProxyConfig": {
       "properties": {
-        "haproxy_bin": {
-          "type": "string",
-          "minLength": 1
-        },
-        "config_dir": {
-          "type": "string",
-          "pattern": "^/"
-        },
-        "reload_command": {
-          "items": {
-            "type": "string"
-          },
-          "type": "array",
-          "minItems": 1
-        },
         "check_timeout": {
           "type": "string",
           "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$"
+        },
+        "handoff_dir": {
+          "type": "string",
+          "pattern": "^/"
+        },
+        "status_dir": {
+          "type": "string",
+          "pattern": "^/"
+        },
+        "max_connections": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "log_connections": {
+          "type": "string",
+          "enum": [
+            "all",
+            "denied",
+            "none"
+          ]
+        },
+        "log_rate": {
+          "type": "integer",
+          "minimum": 1
         }
       },
       "additionalProperties": false,
@@ -106,7 +115,8 @@
             "enum": [
               "rules",
               "conntrack",
-              "sockets"
+              "sockets",
+              "proxy"
             ]
           },
           "type": "array",

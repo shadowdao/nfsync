@@ -148,6 +148,25 @@
           },
           "type": "array",
           "uniqueItems": true
+        },
+        "max_connections": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "on_failure": {
+          "type": "string",
+          "enum": [
+            "closed",
+            "closed_new",
+            "open"
+          ]
+        },
+        "max_staleness": {
+          "type": "string",
+          "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$"
+        },
+        "revocation": {
+          "$ref": "#/$defs/Revocation"
         }
       },
       "additionalProperties": false,
@@ -270,6 +289,10 @@
         },
         "timeouts": {
           "$ref": "#/$defs/ProxyTimeouts"
+        },
+        "resolve_interval": {
+          "type": "string",
+          "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$"
         }
       },
       "additionalProperties": false,
@@ -290,6 +313,10 @@
           "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$"
         },
         "server": {
+          "type": "string",
+          "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$"
+        },
+        "proxy_header": {
           "type": "string",
           "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$"
         }

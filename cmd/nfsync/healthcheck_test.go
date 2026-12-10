@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/shadowdao/nfsync/internal/report"
 )
 
 func TestHealthcheck(t *testing.T) {
@@ -131,5 +133,29 @@ func TestFetchStatus(t *testing.T) {
 	var b strings.Builder
 	if err := fetchStatus(strings.TrimPrefix(srv.URL, "http://"), &b); err != nil || b.String() != `{"configured":true}` {
 		t.Fatalf("got %q, %v", b.String(), err)
+	}
+}
+
+// The rollback self-check passes a 503 caused only by the proxy (it has not
+// acknowledged the config, e.g. it is not running); any other 503 fails.
+func TestRollbackHealthCheckIgnoresProxy(t *testing.T) {
+	rep := report.New("test")
+	rep.Update(func(s *report.Status) {
+		s.Configured = true
+		s.Proxy = &report.ProxyStatus{Enabled: true}
+	})
+	srv := httptest.NewServer(rep.Handler())
+	defer srv.Close()
+	listen := strings.TrimPrefix(srv.URL, "http://")
+	ctx := context.Background()
+	if err := healthcheck(ctx, listen, false); err == nil {
+		t.Fatal("healthcheck passed while the proxy has not acknowledged")
+	}
+	if err := rollbackHealthCheck(listen)(ctx); err != nil {
+		t.Fatalf("rollback self-check failed because of the proxy: %v", err)
+	}
+	rep.Update(func(s *report.Status) { s.Configured = false })
+	if err := rollbackHealthCheck(listen)(ctx); err == nil {
+		t.Fatal("rollback self-check passed an unconfigured agent")
 	}
 }

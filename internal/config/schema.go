@@ -72,6 +72,8 @@ func ManifestSchema() ([]byte, error) {
 	setProp(li, "backend", nameSchema)
 	setProp(li, "port", func(p *jsonschema.Schema) { p.Minimum = "1"; p.Maximum = "65535" })
 	setProp(li, "mode", enum(ProxyModeTCP))
+	setProp(li, "on_failure", enum(FailClosed, FailClosedNew, FailOpen))
+	setProp(li, "max_connections", func(p *jsonschema.Schema) { p.Minimum = "0" })
 	for _, f := range []string{"allow", "deny"} {
 		setProp(li, f, func(p *jsonschema.Schema) { p.Items.Pattern = NamePattern; p.UniqueItems = true })
 	}
@@ -112,7 +114,7 @@ func AgentConfigSchema() ([]byte, error) {
 	setProp(s, "allowlist_shrink_percent", percent)
 	setProp(defs["RevocationConfig"], "max_conntrack_percent", percent)
 	setProp(defs["RevocationConfig"], "methods", func(p *jsonschema.Schema) {
-		enum(RevokeRules, RevokeConntrack, RevokeSockets)(p.Items)
+		enum(RevokeRules, RevokeConntrack, RevokeSockets, RevokeProxy)(p.Items)
 		p.UniqueItems = true
 	})
 	setProp(defs["SourceConfig"], "type", enum(SourceFile, SourceHTTP, SourceS3, SourceConsul))
@@ -122,9 +124,13 @@ func AgentConfigSchema() ([]byte, error) {
 	setProp(defs["SafeEntry"], "proto", enum("", "tcp", "udp"))
 	setProp(defs["SafeEntry"], "sources", func(p *jsonschema.Schema) { p.MinItems = new(uint64(1)) })
 	setProp(defs["PublicKey"], "key_id", func(p *jsonschema.Schema) { p.MinLength = new(uint64(1)) })
-	setProp(defs["ProxyConfig"], "haproxy_bin", func(p *jsonschema.Schema) { p.MinLength = new(uint64(1)) })
-	setProp(defs["ProxyConfig"], "config_dir", func(p *jsonschema.Schema) { p.Pattern = "^/" })
-	setProp(defs["ProxyConfig"], "reload_command", func(p *jsonschema.Schema) { p.MinItems = new(uint64(1)) })
+	pc := defs["ProxyConfig"]
+	for _, f := range []string{"handoff_dir", "status_dir"} {
+		setProp(pc, f, func(p *jsonschema.Schema) { p.Pattern = "^/" })
+	}
+	setProp(pc, "max_connections", func(p *jsonschema.Schema) { p.Minimum = "0" })
+	setProp(pc, "log_connections", enum(ProxyLogAll, ProxyLogDenied, ProxyLogNone))
+	setProp(pc, "log_rate", func(p *jsonschema.Schema) { p.Minimum = "1" })
 	return marshalSchema(s)
 }
 

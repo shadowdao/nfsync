@@ -5,8 +5,8 @@ import (
 	"strings"
 )
 
-// maxErrorLen caps the error strings /status exposes (a failing reload
-// command or haproxy -c can print a lot).
+// maxErrorLen caps the error strings /status exposes (a failing rollback
+// command or a source error can be long).
 const maxErrorLen = 4096
 
 // urlRE matches URL-like substrings: scheme, optional userinfo, host and

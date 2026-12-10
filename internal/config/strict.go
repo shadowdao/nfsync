@@ -186,6 +186,9 @@ type walker struct {
 	// partial lists struct types whose required fields are not enforced,
 	// because the value may be completed by another layer (agent config).
 	partial map[reflect.Type]bool
+	// removed maps struct types to keys that were removed from them, with
+	// the message to report instead of "unknown field".
+	removed map[reflect.Type]map[string]string
 }
 
 func (w *walker) walk(n *jnode, t reflect.Type, path string) {
@@ -343,6 +346,10 @@ func (w *walker) walkStruct(n *jnode, t reflect.Type, path string) {
 			continue
 		}
 		f, ok := byName[k]
+		if msg, gone := w.removed[t][k]; !ok && gone {
+			w.errs.add(p, msg, ErrRemoved)
+			continue
+		}
 		if !ok {
 			w.errs.add(p, unknownFieldMsg(k, fields), ErrUnknownField)
 			continue

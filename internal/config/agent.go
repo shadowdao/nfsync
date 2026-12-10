@@ -42,23 +42,47 @@ const (
 	DefaultMaxConntrackPercent = 20
 	// DefaultMaxKills is a policy's revocation.max_kills when unset (D7).
 	DefaultMaxKills = 5000
-	// Proxy mode (D18).
-	DefaultHAProxyBin        = "haproxy"
-	DefaultProxyConfigDir    = "/etc/haproxy/nfsync"
-	DefaultProxyCheckTimeout = 10 * time.Second
+	// Proxy mode (D18, built-in proxy).
+	DefaultProxyCheckTimeout   = 10 * time.Second
+	DefaultProxyHandoffDir     = "/run/nfsync/proxy"
+	DefaultProxyStatusDir      = "/run/nfsync-proxy"
+	DefaultProxyLogConnections = ProxyLogAll
+	DefaultProxyLogRate        = 1000
 )
 
-// DefaultProxyReloadCommand is proxy.reload_command. reload-or-restart
-// (rather than reload) also starts HAProxy when it is not running yet, e.g.
-// on first boot before any config existed.
-var DefaultProxyReloadCommand = []string{"systemctl", "reload-or-restart", "haproxy"}
+// proxy.log_connections values.
+const (
+	ProxyLogAll    = "all"
+	ProxyLogDenied = "denied"
+	ProxyLogNone   = "none"
+)
+
+// HAProxyRemoved explains why the HAProxy settings of proxy mode (file
+// keys, environment variables, flags) are rejected (0.3.0, design note
+// "built-in proxy", decision 1).
+const HAProxyRemoved = "removed: HAProxy is no longer used; proxy mode runs the built-in proxy " +
+	"(nfsync proxy, nfsync-proxy.service), which gets its config from the agent through proxy.handoff_dir. " +
+	"Delete this setting (see docs/proxy-mode.md)"
+
+// removedAgentKeys are agent-config keys that were removed, by the struct
+// they belonged to, with the reason given when a file still sets them.
+var removedAgentKeys = map[reflect.Type]map[string]string{
+	reflect.TypeFor[ProxyConfig](): {
+		"haproxy_bin":    HAProxyRemoved,
+		"reload_command": HAProxyRemoved,
+		"config_dir":     HAProxyRemoved,
+	},
+}
+
+// removedAgentEnv are environment variables that were removed.
+var removedAgentEnv = []string{"NFSYNC_PROXY_HAPROXY_BIN", "NFSYNC_PROXY_RELOAD_COMMAND", "NFSYNC_PROXY_CONFIG_DIR"}
 
 // DefaultWatchInterval is trigger.interval for the watch trigger: the
 // blocking query wait and the longest time between two reconciles.
 const DefaultWatchInterval = 5 * time.Minute
 
 // AllRevocationMethods is the default local revocation.methods.
-var AllRevocationMethods = []string{RevokeRules, RevokeConntrack, RevokeSockets}
+var AllRevocationMethods = []string{RevokeRules, RevokeConntrack, RevokeSockets, RevokeProxy}
 
 // Source types.
 const (
@@ -116,14 +140,15 @@ type AgentFlags struct {
 	LogDropsMaxEvents      *int           // --log-drops-max-events-per-second
 	// RollbackCommand: JSON array or space-separated words (--rollback-command).
 	RollbackCommand               string
-	RevocationEnabled             *bool  // --revocation-enabled
-	RevocationMethods             string // --revocation-methods, comma-separated
-	RevocationMaxConntrackPercent *int   // --revocation-max-conntrack-percent
-	ProxyHAProxyBin               string // --proxy-haproxy-bin
-	ProxyConfigDir                string // --proxy-config-dir
-	// ProxyReloadCommand: JSON array or space-separated words (--proxy-reload-command).
-	ProxyReloadCommand string
-	ProxyCheckTimeout  *time.Duration // --proxy-check-timeout
+	RevocationEnabled             *bool          // --revocation-enabled
+	RevocationMethods             string         // --revocation-methods, comma-separated
+	RevocationMaxConntrackPercent *int           // --revocation-max-conntrack-percent
+	ProxyCheckTimeout             *time.Duration // --proxy-check-timeout
+	ProxyHandoffDir               string         // --proxy-handoff-dir
+	ProxyStatusDir                string         // --proxy-status-dir
+	ProxyMaxConnections           *int           // --proxy-max-connections
+	ProxyLogConnections           string         // --proxy-log-connections
+	ProxyLogRate                  *int           // --proxy-log-rate
 	// PublicKeys: each "key_id:base64-public-key" (--public-key, repeatable).
 	PublicKeys []string
 	// SafeList: each in the safe-list spec format of ParseSafeListSpec
@@ -195,14 +220,18 @@ type AgentFlags struct {
 //	                                 log.drops.max_events_per_second (integer)
 //	NFSYNC_REVOCATION_ENABLED        revocation.enabled (true/false)
 //	NFSYNC_REVOCATION_METHODS        revocation.methods, comma-separated
-//	                                 ("rules,conntrack,sockets")
+//	                                 ("rules,conntrack,sockets,proxy")
 //	NFSYNC_REVOCATION_MAX_CONNTRACK_PERCENT
 //	                                 revocation.max_conntrack_percent (0-100)
-//	NFSYNC_PROXY_HAPROXY_BIN         proxy.haproxy_bin
-//	NFSYNC_PROXY_CONFIG_DIR          proxy.config_dir
-//	NFSYNC_PROXY_RELOAD_COMMAND      proxy.reload_command (JSON array or words,
-//	                                 like NFSYNC_ROLLBACK_COMMAND)
 //	NFSYNC_PROXY_CHECK_TIMEOUT       proxy.check_timeout (Go duration)
+//	NFSYNC_PROXY_HANDOFF_DIR         proxy.handoff_dir
+//	NFSYNC_PROXY_STATUS_DIR          proxy.status_dir
+//	NFSYNC_PROXY_MAX_CONNECTIONS     proxy.max_connections (integer; 0 = automatic)
+//	NFSYNC_PROXY_LOG_CONNECTIONS     proxy.log_connections ("all", "denied", "none")
+//	NFSYNC_PROXY_LOG_RATE            proxy.log_rate (integer)
+//
+// NFSYNC_PROXY_HAPROXY_BIN, NFSYNC_PROXY_RELOAD_COMMAND and
+// NFSYNC_PROXY_CONFIG_DIR were removed with HAProxy and are rejected.
 //
 // An empty variable counts as unset. The consul source also reads the
 // standard Consul variables CONSUL_HTTP_TOKEN, CONSUL_HTTP_TOKEN_FILE and
@@ -257,7 +286,7 @@ func ParseAgentConfig(data []byte) (*AgentConfig, error) {
 		reflectTypeOfAgent:               true,
 		reflect.TypeFor[SourceConfig]():  true,
 		reflect.TypeFor[SigningConfig](): true,
-	}}
+	}, removed: removedAgentKeys}
 	if err := decodeStrict(data, &c, w); err != nil {
 		return nil, err
 	}
@@ -386,15 +415,15 @@ func applyEnv(c *AgentConfig, env map[string]string, errs *Errors) []safeOrigin 
 		}
 	}
 	integer("NFSYNC_REVOCATION_MAX_CONNTRACK_PERCENT", &c.Revocation.MaxConntrackPercent)
-	str("NFSYNC_PROXY_HAPROXY_BIN", &c.Proxy.HAProxyBin)
-	str("NFSYNC_PROXY_CONFIG_DIR", &c.Proxy.ConfigDir)
 	dur("NFSYNC_PROXY_CHECK_TIMEOUT", &c.Proxy.CheckTimeout)
-	if v, ok := get("NFSYNC_PROXY_RELOAD_COMMAND"); ok {
-		argv, err := parseCommandSpec(v)
-		if err != nil {
-			errs.add(loc("NFSYNC_PROXY_RELOAD_COMMAND"), err.Error(), nil)
-		} else {
-			c.Proxy.ReloadCommand = argv
+	str("NFSYNC_PROXY_HANDOFF_DIR", &c.Proxy.HandoffDir)
+	str("NFSYNC_PROXY_STATUS_DIR", &c.Proxy.StatusDir)
+	integer("NFSYNC_PROXY_MAX_CONNECTIONS", &c.Proxy.MaxConnections)
+	str("NFSYNC_PROXY_LOG_CONNECTIONS", &c.Proxy.LogConnections)
+	integer("NFSYNC_PROXY_LOG_RATE", &c.Proxy.LogRate)
+	for _, k := range removedAgentEnv {
+		if _, ok := get(k); ok {
+			errs.add(loc(k), HAProxyRemoved, ErrRemoved)
 		}
 	}
 
@@ -504,16 +533,15 @@ func applyFlags(c *AgentConfig, f AgentFlags, errs *Errors) []safeOrigin {
 	if f.RevocationMaxConntrackPercent != nil {
 		c.Revocation.MaxConntrackPercent = new(*f.RevocationMaxConntrackPercent)
 	}
-	str(f.ProxyHAProxyBin, &c.Proxy.HAProxyBin)
-	str(f.ProxyConfigDir, &c.Proxy.ConfigDir)
 	dur(f.ProxyCheckTimeout, &c.Proxy.CheckTimeout, "--proxy-check-timeout")
-	if f.ProxyReloadCommand != "" {
-		argv, err := parseCommandSpec(f.ProxyReloadCommand)
-		if err != nil {
-			errs.add("flag --proxy-reload-command", err.Error(), nil)
-		} else {
-			c.Proxy.ReloadCommand = argv
-		}
+	str(f.ProxyHandoffDir, &c.Proxy.HandoffDir)
+	str(f.ProxyStatusDir, &c.Proxy.StatusDir)
+	str(f.ProxyLogConnections, &c.Proxy.LogConnections)
+	if f.ProxyMaxConnections != nil {
+		c.Proxy.MaxConnections = new(*f.ProxyMaxConnections)
+	}
+	if f.ProxyLogRate != nil {
+		c.Proxy.LogRate = new(*f.ProxyLogRate)
 	}
 	if f.RollbackCommand != "" {
 		argv, err := parseCommandSpec(f.RollbackCommand)
@@ -740,12 +768,12 @@ func ApplyAgentDefaults(c *AgentConfig) {
 		c.Revocation.Methods = slices.Clone(AllRevocationMethods)
 	}
 	defInt(&c.Revocation.MaxConntrackPercent, DefaultMaxConntrackPercent)
-	def(&c.Proxy.HAProxyBin, DefaultHAProxyBin)
-	def(&c.Proxy.ConfigDir, DefaultProxyConfigDir)
-	if c.Proxy.ReloadCommand == nil {
-		c.Proxy.ReloadCommand = slices.Clone(DefaultProxyReloadCommand)
-	}
 	defDur(&c.Proxy.CheckTimeout, DefaultProxyCheckTimeout)
+	def(&c.Proxy.HandoffDir, DefaultProxyHandoffDir)
+	def(&c.Proxy.StatusDir, DefaultProxyStatusDir)
+	defInt(&c.Proxy.MaxConnections, 0)
+	def(&c.Proxy.LogConnections, DefaultProxyLogConnections)
+	defInt(&c.Proxy.LogRate, DefaultProxyLogRate)
 	def(&c.Log.Format, LogFormatText)
 	defInt(&c.Log.Drops.NFLOGGroup, DefaultNFLOGGroup)
 	defInt(&c.Log.Drops.RatePerSecond, DefaultDropLogRate)
@@ -791,18 +819,7 @@ func ValidateAgentConfig(c *AgentConfig) error {
 	}
 	// The proxy settings are checked in every mode (they have defaults), so
 	// a broken value is found before the mode is switched to "proxy".
-	if strings.TrimSpace(c.Proxy.HAProxyBin) == "" {
-		errs.add("proxy.haproxy_bin", "must not be empty", nil)
-	}
-	if d := c.Proxy.ConfigDir; !filepath.IsAbs(d) || filepath.Clean(d) == "/" {
-		errs.addf("proxy.config_dir", nil, "must be an absolute path other than /, got %q", d)
-	}
-	if cmd := c.Proxy.ReloadCommand; len(cmd) == 0 || strings.TrimSpace(cmd[0]) == "" {
-		errs.add("proxy.reload_command", "must be a non-empty argv list whose first element is the program", nil)
-	}
-	if d := c.Proxy.CheckTimeout; d != nil && d.Duration <= 0 {
-		errs.add("proxy.check_timeout", "must be positive", nil)
-	}
+	validateProxyConfig(&c.Proxy, &errs)
 	switch c.Backend {
 	case BackendNftables:
 	case BackendIptables:
@@ -933,9 +950,9 @@ func ValidateAgentConfig(c *AgentConfig) error {
 	for i, m := range c.Revocation.Methods {
 		mp := joinIndex("revocation.methods", i)
 		switch m {
-		case RevokeRules, RevokeConntrack, RevokeSockets:
+		case RevokeRules, RevokeConntrack, RevokeSockets, RevokeProxy:
 		default:
-			errs.addf(mp, nil, "invalid method %q: must be one of %q, %q, %q", m, RevokeRules, RevokeConntrack, RevokeSockets)
+			errs.addf(mp, nil, "invalid method %q: must be one of %q, %q, %q, %q", m, RevokeRules, RevokeConntrack, RevokeSockets, RevokeProxy)
 			continue
 		}
 		if seenMethod[m] {
@@ -949,8 +966,35 @@ func ValidateAgentConfig(c *AgentConfig) error {
 	return errs.err()
 }
 
-// parseCommandSpec parses NFSYNC_ROLLBACK_COMMAND and
-// NFSYNC_PROXY_RELOAD_COMMAND: a JSON array of strings,
+// validateProxyConfig checks the proxy block. It runs in every mode (the
+// settings have defaults), so a broken value is found before the mode is
+// switched to "proxy".
+func validateProxyConfig(p *ProxyConfig, errs *Errors) {
+	if d := p.CheckTimeout; d != nil && d.Duration <= 0 {
+		errs.add("proxy.check_timeout", "must be positive", nil)
+	}
+	for _, d := range []struct{ path, v string }{{"proxy.handoff_dir", p.HandoffDir}, {"proxy.status_dir", p.StatusDir}} {
+		if !filepath.IsAbs(d.v) || filepath.Clean(d.v) == "/" {
+			errs.addf(d.path, nil, "must be an absolute path other than /, got %q", d.v)
+		}
+	}
+	if filepath.IsAbs(p.HandoffDir) && filepath.Clean(p.HandoffDir) == filepath.Clean(p.StatusDir) {
+		errs.add("proxy.status_dir", "must differ from proxy.handoff_dir (each directory is written by one side only)", nil)
+	}
+	if n := p.MaxConnections; n != nil && *n < 0 {
+		errs.addf("proxy.max_connections", nil, "must not be negative (0: automatic), got %d", *n)
+	}
+	switch p.LogConnections {
+	case ProxyLogAll, ProxyLogDenied, ProxyLogNone:
+	default:
+		errs.addf("proxy.log_connections", nil, "invalid value %q: must be %q, %q or %q", p.LogConnections, ProxyLogAll, ProxyLogDenied, ProxyLogNone)
+	}
+	if r := p.LogRate; r != nil && *r < 1 {
+		errs.addf("proxy.log_rate", nil, "must be at least 1, got %d", *r)
+	}
+}
+
+// parseCommandSpec parses NFSYNC_ROLLBACK_COMMAND: a JSON array of strings,
 // or whitespace-separated words (no quoting; use the JSON form for
 // arguments containing spaces).
 func parseCommandSpec(v string) ([]string, error) {

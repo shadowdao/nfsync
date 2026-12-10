@@ -56,55 +56,77 @@ type Status struct {
 	FlowsKilled   uint64            `json:"flows_killed_last_apply"`
 	SocketsKilled uint64            `json:"sockets_killed_last_apply"`
 	Revocation    *RevocationStatus `json:"revocation,omitempty"`
-	// Proxy is the HAProxy applier's state in mode "proxy" (decision D18).
-	// In mode "filter" it is only present, with Ignored set, when the
-	// applied manifest has a proxy stanza.
+	// Proxy is the state of the proxy handoff in mode "proxy" (decision
+	// D18, built-in proxy). In mode "filter" it is only present, with
+	// Ignored set, when the applied manifest has a proxy stanza.
 	Proxy        *ProxyStatus `json:"proxy,omitempty"`
 	AgentVersion string       `json:"agent_version"`
 }
 
-// ProxyStatus describes the proxy applier (spec section 14, D18).
+// ProxyStatus describes the handoff to the built-in proxy (spec section
+// 14, D18; docs/design/builtin-proxy.md section 3.7).
 type ProxyStatus struct {
 	// Enabled is true in mode "proxy".
 	Enabled bool `json:"enabled"`
 	// Ignored is true in mode "filter" when the manifest has a proxy
 	// stanza, which this agent does not apply.
 	Ignored bool `json:"ignored,omitempty"`
-	// Applied is true once HAProxy serves a config rendered by this agent
-	// process (fresh or from last-known-good). /healthz requires it in
-	// mode "proxy".
+	// Applied is true when the proxy has acknowledged the config.json this
+	// agent process handed over for the current config (fresh or from
+	// last-known-good). /healthz requires it in mode "proxy".
 	Applied bool `json:"applied"`
-	// ConfigVersion is the manifest version whose proxy stanza is applied.
+	// ConfigVersion is the manifest version whose proxy stanza was last
+	// handed over (applied, or waiting for a proxy that is not running).
 	ConfigVersion uint64 `json:"config_version,omitempty"`
 	// SectionSHA256 is the hash of that manifest's proxy stanza.
 	SectionSHA256 string `json:"section_sha256,omitempty"`
-	// ConfigHash identifies the rendered files (haproxy.cfg and ACL files).
+	// ConfigHash is the sha256 of the config.json bytes handed over (the
+	// hash the proxy reports in its status file).
 	ConfigHash string `json:"config_hash,omitempty"`
-	// ConfigPath is the path HAProxy must be started with.
-	ConfigPath string     `json:"config_path,omitempty"`
-	AppliedAt  *time.Time `json:"applied_at,omitempty"`
-	// Listeners of the applied config.
+	// HandoffPath is the config.json path.
+	HandoffPath string     `json:"handoff_path,omitempty"`
+	AppliedAt   *time.Time `json:"applied_at,omitempty"`
+	// Listeners of the handed-over config.
 	Listeners []ProxyListener `json:"listeners,omitempty"`
-	// LastReload is the time of the last reload command run, with its
-	// result ("success" or "error").
-	LastReload       *time.Time `json:"last_reload,omitempty"`
-	LastReloadResult string     `json:"last_reload_result,omitempty"`
-	// LastError is the last proxy failure (render, validate, reload,
-	// listener check); cleared by the next successful proxy apply.
+	// LastHandoff is the time config.json was last written, with the
+	// result ("applied", "rejected" or "not_running").
+	LastHandoff       *time.Time `json:"last_handoff,omitempty"`
+	LastHandoffResult string     `json:"last_handoff_result,omitempty"`
+	// LastError is the last proxy failure (compile, validate, write,
+	// rejection, no acknowledgement); cleared when a different config is
+	// acknowledged.
 	LastError   string     `json:"last_error,omitempty"`
 	LastErrorAt *time.Time `json:"last_error_at,omitempty"`
+	// Process is the proxy process as reported by its status file, read
+	// when /status is served.
+	Process *ProxyProcess `json:"process,omitempty"`
 }
 
-// ProxyListener is one applied HAProxy listener.
+// ProxyProcess describes the `nfsync proxy` process (from its untrusted
+// status file).
+type ProxyProcess struct {
+	// Running is false when there is no status file or its heartbeat is
+	// older than 10s.
+	Running bool `json:"running"`
+	// Reason says why the proxy counts as not running.
+	Reason  string `json:"reason,omitempty"`
+	PID     int    `json:"pid,omitempty"`
+	Version string `json:"version,omitempty"`
+	// HeartbeatAgeSeconds is the age of the last heartbeat; absent when
+	// unknown.
+	HeartbeatAgeSeconds *float64 `json:"heartbeat_age_seconds,omitempty"`
+}
+
+// ProxyListener is one handed-over listener.
 type ProxyListener struct {
 	Name        string `json:"name"`
 	Port        int    `json:"port"`
 	Address     string `json:"address,omitempty"`
 	Backend     string `json:"backend"`
 	AcceptProxy bool   `json:"accept_proxy,omitempty"`
-	// HAProxyFiltering is true when HAProxy enforces allow/deny lists on
+	// ProxyFiltering is true when the proxy enforces allow/deny lists on
 	// the listener (otherwise only nftables filters its clients).
-	HAProxyFiltering bool `json:"haproxy_filtering,omitempty"`
+	ProxyFiltering bool `json:"proxy_filtering,omitempty"`
 }
 
 // RollbackEvent describes the last structural change the rollback timer
@@ -188,6 +210,18 @@ type Reporter struct {
 	st  Status
 	c   counters // cumulative, for /metrics only
 	now func() time.Time
+	// proxyProcess, if set, describes the proxy process when a snapshot
+	// is taken (mode "proxy").
+	proxyProcess func() *ProxyProcess
+}
+
+// SetProxyProcess sets the function that describes the proxy process for
+// /status (proxy.process). It is called without the Reporter's lock held
+// and must not call back into the Reporter.
+func (r *Reporter) SetProxyProcess(f func() *ProxyProcess) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.proxyProcess = f
 }
 
 // New returns a Reporter in the baseline (never configured) state.
@@ -214,6 +248,13 @@ func (r *Reporter) SetError(err error) {
 
 // Snapshot returns a copy of the status with stale_seconds computed.
 func (r *Reporter) Snapshot() Status {
+	r.mu.RLock()
+	probe := r.proxyProcess
+	r.mu.RUnlock()
+	var proc *ProxyProcess
+	if probe != nil {
+		proc = probe()
+	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	s := r.st
@@ -246,6 +287,11 @@ func (r *Reporter) Snapshot() Status {
 		p := *s.Proxy
 		p.Listeners = append([]ProxyListener(nil), p.Listeners...)
 		p.LastError = redactError(p.LastError)
+		if p.Enabled && proc != nil {
+			pp := *proc
+			pp.Reason = redactError(pp.Reason)
+			p.Process = &pp
+		}
 		s.Proxy = &p
 	}
 	if s.SourceLastSuccess != nil {
@@ -259,14 +305,19 @@ func (s Status) Healthy() bool {
 	return s.Configured && (s.Proxy == nil || !s.Proxy.Enabled || s.Proxy.Applied)
 }
 
+// ProxyHealthHeader is set on a /healthz 503 caused only by the proxy.
+const ProxyHealthHeader = "X-Nfsync-Unhealthy"
+
 // Handler serves /healthz, /status and /metrics (Prometheus text format,
 // see metrics.go).
 //
 // /healthz is 503 only when the agent has never applied a config (baseline)
-// or, in mode "proxy", HAProxy does not serve a config yet (spec 14: a load
-// balancer health check passes only once the node has applied its
+// or, in mode "proxy", the proxy has not acknowledged the current config
+// (spec 14: a health check passes only once the node has applied its
 // config); a stale but enforced config is healthy (spec 6, "Health
-// semantics").
+// semantics"). A 503 caused only by the proxy carries the header
+// ProxyHealthHeader, so the agent's own rollback self-check can tell it
+// from a filter problem.
 func (r *Reporter) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -278,8 +329,13 @@ func (r *Reporter) Handler() http.Handler {
 			return
 		}
 		if p := s.Proxy; p != nil && p.Enabled && !p.Applied {
+			msg := "proxy: the proxy has not acknowledged the current config"
+			if p.Process != nil && !p.Process.Running {
+				msg = "proxy: " + p.Process.Reason
+			}
+			w.Header().Set(ProxyHealthHeader, "not-applied")
 			w.WriteHeader(http.StatusServiceUnavailable)
-			w.Write([]byte("proxy: no HAProxy config applied yet\n"))
+			w.Write([]byte(msg + "\n"))
 			return
 		}
 		w.Write([]byte("ok\n"))

@@ -22,6 +22,9 @@ var (
 	// ErrNotImplemented: a recognised but not yet implemented option
 	// (mode "proxy", backend "iptables", ...).
 	ErrNotImplemented = errors.New("not yet implemented")
+	// ErrRemoved: a setting that existed in an earlier release and is now
+	// rejected (the HAProxy settings of proxy mode).
+	ErrRemoved = errors.New("setting removed")
 )
 
 // FieldError is one problem located at a JSON path such as

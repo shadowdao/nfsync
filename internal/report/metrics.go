@@ -48,7 +48,7 @@ type counters struct {
 	revokedSockets    uint64
 	revocationSkipped map[string]uint64
 	revocationRuns    uint64
-	proxyReloads      map[string]uint64
+	proxyHandoffs     map[string]uint64
 	startTime         time.Time
 	dropEvents        map[string]uint64 // by policy ("" = not a policy rule)
 	dropSuppressed    uint64
@@ -85,25 +85,26 @@ func (r *Reporter) ObserveDropsLost() {
 	r.c.dropLost++
 }
 
-// Proxy reload results counted by ObserveProxyReloads.
+// Proxy handoff results counted by ObserveProxyHandoff.
 const (
-	ProxyReloadSuccess = "success"
-	ProxyReloadError   = "error"
+	// ProxyHandoffApplied: the proxy acknowledged the config.
+	ProxyHandoffApplied = "applied"
+	// ProxyHandoffRejected: the proxy rejected it, did not bind every
+	// listener, or did not acknowledge it within proxy.check_timeout.
+	ProxyHandoffRejected = "rejected"
+	// ProxyHandoffNotRunning: the proxy was not running; the config waits
+	// in the handoff directory.
+	ProxyHandoffNotRunning = "not_running"
 )
 
-// ObserveProxyReloads counts HAProxy reload command runs: total runs and
-// how many of them failed.
-func (r *Reporter) ObserveProxyReloads(runs, failures int) {
-	if runs <= 0 {
-		return
-	}
+// ObserveProxyHandoff counts one written config.json by its result.
+func (r *Reporter) ObserveProxyHandoff(result string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.c.proxyReloads == nil {
-		r.c.proxyReloads = map[string]uint64{}
+	if r.c.proxyHandoffs == nil {
+		r.c.proxyHandoffs = map[string]uint64{}
 	}
-	r.c.proxyReloads[ProxyReloadSuccess] += uint64(max(runs-failures, 0))
-	r.c.proxyReloads[ProxyReloadError] += uint64(max(failures, 0))
+	r.c.proxyHandoffs[result]++
 }
 
 // IncReconcile counts one reconcile pass with its result (ReconcileSuccess,
@@ -289,7 +290,7 @@ func (r *Reporter) metricFamilies() []family {
 		revokedSockets:    r.c.revokedSockets,
 		revocationSkipped: cloneCounts(r.c.revocationSkipped),
 		revocationRuns:    r.c.revocationRuns,
-		proxyReloads:      cloneCounts(r.c.proxyReloads),
+		proxyHandoffs:     cloneCounts(r.c.proxyHandoffs),
 		startTime:         r.c.startTime,
 		dropEvents:        cloneCounts(r.c.dropEvents),
 		dropSuppressed:    r.c.dropSuppressed,
@@ -394,17 +395,17 @@ func (r *Reporter) metricFamilies() []family {
 
 	if p := s.Proxy; p != nil && p.Enabled {
 		fams = append(fams,
-			g("nfsync_proxy_applied", "1 when HAProxy serves a config rendered by the agent (mode proxy).", v(b2f(p.Applied))),
-			g("nfsync_proxy_listeners", "Listeners in the applied HAProxy config.", v(float64(len(p.Listeners)))),
-			ctr("nfsync_proxy_reload_total", "HAProxy reload command runs by result.",
-				counts(c.proxyReloads, "result", ProxyReloadSuccess, ProxyReloadError)...),
-			g("nfsync_proxy_last_reload_timestamp_seconds", "Time of the last HAProxy reload command run (Unix time).",
-				opt(p.LastReload)...),
+			g("nfsync_proxy_applied", "1 when the proxy has acknowledged the config handed over by the agent (mode proxy).", v(b2f(p.Applied))),
+			g("nfsync_proxy_listeners", "Listeners in the config handed over to the proxy.", v(float64(len(p.Listeners)))),
+			ctr("nfsync_proxy_handoff_total", "Configs handed over to the proxy (config.json written), by result.",
+				counts(c.proxyHandoffs, "result", ProxyHandoffApplied, ProxyHandoffRejected, ProxyHandoffNotRunning)...),
+			g("nfsync_proxy_last_handoff_timestamp_seconds", "Time config.json was last written for the proxy (Unix time).",
+				opt(p.LastHandoff)...),
 			g("nfsync_proxy_last_error_timestamp_seconds", "When the current proxy last_error was recorded (Unix time); absent when there is none.",
 				opt(p.LastErrorAt)...),
 		)
 		if p.Applied {
-			fams = append(fams, g("nfsync_proxy_config_version", "Manifest version whose proxy stanza HAProxy serves.",
+			fams = append(fams, g("nfsync_proxy_config_version", "Manifest version whose proxy stanza the proxy serves.",
 				v(float64(p.ConfigVersion))))
 		}
 	}

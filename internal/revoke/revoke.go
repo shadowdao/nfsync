@@ -260,10 +260,14 @@ type policyPlan struct {
 // EffectiveMethods returns the methods for a policy: the local allow-list
 // intersected with the policy's methods (all when unset). Rules are always
 // in force but listed only when both sides allow it. drop_established:
-// false leaves only rules.
+// false leaves only rules. "proxy" (the built-in proxy's own revocation on
+// its listeners) never applies to a policy.
 func EffectiveMethods(local []string, rv *config.Revocation) []string {
 	var out []string
 	for _, m := range local {
+		if m == config.RevokeProxy {
+			continue
+		}
 		if rv != nil && len(rv.Methods) > 0 && !slices.Contains(rv.Methods, m) {
 			continue
 		}

@@ -20,12 +20,26 @@ func TestProxyHealthStatusMetrics(t *testing.T) {
 	r.Update(func(s *Status) {
 		s.Configured = true
 		s.Enforcement = EnforcementClosed
-		s.Proxy = &ProxyStatus{Enabled: true, ConfigPath: "/etc/haproxy/nfsync/current/haproxy.cfg"}
+		s.Proxy = &ProxyStatus{Enabled: true, HandoffPath: "/run/nfsync/proxy/config.json"}
 	})
-	// Filter applied but HAProxy not yet: an LB must not send traffic.
-	if w := get("/healthz"); w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "proxy") {
+	// Filter applied but the proxy has not acknowledged: an LB must not
+	// send traffic.
+	w := get("/healthz")
+	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "not acknowledged") ||
+		w.Header().Get(ProxyHealthHeader) == "" {
 		t.Fatalf("healthz without proxy config: %d %s", w.Code, w.Body)
 	}
+	// The process description comes from the probe, at snapshot time.
+	age := 1.5
+	r.SetProxyProcess(func() *ProxyProcess {
+		return &ProxyProcess{Running: false, Reason: "proxy not running (no /run/nfsync-proxy/status.json)", HeartbeatAgeSeconds: &age}
+	})
+	if w := get("/healthz"); w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "proxy not running") {
+		t.Fatalf("healthz with proxy not running: %d %s", w.Code, w.Body)
+	}
+	r.SetProxyProcess(func() *ProxyProcess {
+		return &ProxyProcess{Running: true, PID: 42, Version: "v0.3.0", HeartbeatAgeSeconds: &age}
+	})
 	var b strings.Builder
 	r.WriteMetrics(&b)
 	if !strings.Contains(b.String(), "\nnfsync_proxy_applied 0\n") || strings.Contains(b.String(), "nfsync_proxy_config_version") {
@@ -33,13 +47,14 @@ func TestProxyHealthStatusMetrics(t *testing.T) {
 	}
 
 	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
-	r.ObserveProxyReloads(2, 1)
-	r.ObserveProxyReloads(1, 0)
+	r.ObserveProxyHandoff(ProxyHandoffApplied)
+	r.ObserveProxyHandoff(ProxyHandoffApplied)
+	r.ObserveProxyHandoff(ProxyHandoffRejected)
 	r.Update(func(s *Status) {
 		p := s.Proxy
 		p.Applied, p.ConfigVersion, p.ConfigHash, p.AppliedAt = true, 9, "abc", &now
-		p.Listeners = []ProxyListener{{Name: "web", Port: 443, Backend: "app"}}
-		p.LastReload, p.LastReloadResult = &now, ProxyReloadSuccess
+		p.Listeners = []ProxyListener{{Name: "web", Port: 443, Backend: "app", ProxyFiltering: true}}
+		p.LastHandoff, p.LastHandoffResult = &now, ProxyHandoffApplied
 	})
 	if c := get("/healthz").Code; c != http.StatusOK {
 		t.Fatalf("healthz with proxy config = %d", c)
@@ -48,8 +63,18 @@ func TestProxyHealthStatusMetrics(t *testing.T) {
 	if err := json.Unmarshal(get("/status").Body.Bytes(), &s); err != nil {
 		t.Fatal(err)
 	}
-	if s.Proxy == nil || !s.Proxy.Applied || s.Proxy.ConfigVersion != 9 || len(s.Proxy.Listeners) != 1 {
+	if s.Proxy == nil || !s.Proxy.Applied || s.Proxy.ConfigVersion != 9 || len(s.Proxy.Listeners) != 1 ||
+		s.Proxy.HandoffPath != "/run/nfsync/proxy/config.json" || s.Proxy.LastHandoffResult != "applied" {
 		t.Fatalf("status proxy: %+v", s.Proxy)
+	}
+	if p := s.Proxy.Process; p == nil || !p.Running || p.PID != 42 || p.Version != "v0.3.0" || *p.HeartbeatAgeSeconds != 1.5 {
+		t.Fatalf("status proxy process: %+v", s.Proxy.Process)
+	}
+	raw := get("/status").Body.String()
+	for _, want := range []string{`"proxy_filtering": true`, `"handoff_path"`, `"last_handoff"`, `"heartbeat_age_seconds": 1.5`} {
+		if !strings.Contains(raw, want) {
+			t.Errorf("/status lacks %s:\n%s", want, raw)
+		}
 	}
 	b.Reset()
 	r.WriteMetrics(&b)
@@ -57,10 +82,11 @@ func TestProxyHealthStatusMetrics(t *testing.T) {
 		"\nnfsync_proxy_applied 1\n",
 		"\nnfsync_proxy_config_version 9\n",
 		"\nnfsync_proxy_listeners 1\n",
-		"\nnfsync_proxy_reload_total{result=\"success\"} 2\n",
-		"\nnfsync_proxy_reload_total{result=\"error\"} 1\n",
-		"# TYPE nfsync_proxy_reload_total counter\n",
-		"\nnfsync_proxy_last_reload_timestamp_seconds 1.7967312e+09\n",
+		"\nnfsync_proxy_handoff_total{result=\"applied\"} 2\n",
+		"\nnfsync_proxy_handoff_total{result=\"rejected\"} 1\n",
+		"\nnfsync_proxy_handoff_total{result=\"not_running\"} 0\n",
+		"# TYPE nfsync_proxy_handoff_total counter\n",
+		"\nnfsync_proxy_last_handoff_timestamp_seconds 1.7967312e+09\n",
 	} {
 		if !strings.Contains(b.String(), want) {
 			t.Errorf("metrics lack %q:\n%s", want, b.String())

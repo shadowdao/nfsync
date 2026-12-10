@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"strconv"
 	"strings"
 	"testing"
@@ -179,28 +180,134 @@ func TestValidateListSizesProxyAllow(t *testing.T) {
 		t.Fatal(err)
 	}
 	err = ValidateListSizes(m, map[string]int{"a": 1, "b": 0}, nil, 50)
-	wantErrs(t, err, []string{`proxy.listeners[0].allow: listener "lb" has only empty allow lists; HAProxy would reject every client`})
+	wantErrs(t, err, []string{`proxy.listeners[0].allow: listener "lb" has only empty allow lists; the proxy would reject every client`})
 	err = ValidateListSizes(m, map[string]int{"a": 1, "b": 10}, map[string]int{"b": 100}, 50)
 	wantErrs(t, err, []string{`filter.lists.b: allow list shrank by 90%`})
 }
 
 func TestProxyModeAgentConfig(t *testing.T) {
 	cfg, err := LoadAgentConfig("", map[string]string{
-		"NFSYNC_ENVIRONMENT":          "prod",
-		"NFSYNC_SOURCE_URL":           "/srv/nfsync",
-		"NFSYNC_PUBLIC_KEYS":          "k1:" + testKey,
-		"NFSYNC_MODE":                 "proxy",
-		"NFSYNC_PROXY_HAPROXY_BIN":    "/usr/sbin/haproxy",
-		"NFSYNC_PROXY_RELOAD_COMMAND": `["/bin/sh","-c","kill -USR2 $(cat /run/haproxy.pid)"]`,
-		"NFSYNC_PROXY_CHECK_TIMEOUT":  "3s",
-	}, AgentFlags{ProxyConfigDir: "/run/nfsync/haproxy"})
+		"NFSYNC_ENVIRONMENT":           "prod",
+		"NFSYNC_SOURCE_URL":            "/srv/nfsync",
+		"NFSYNC_PUBLIC_KEYS":           "k1:" + testKey,
+		"NFSYNC_MODE":                  "proxy",
+		"NFSYNC_PROXY_HANDOFF_DIR":     "/run/a",
+		"NFSYNC_PROXY_STATUS_DIR":      "/run/b",
+		"NFSYNC_PROXY_MAX_CONNECTIONS": "100",
+		"NFSYNC_PROXY_LOG_CONNECTIONS": "denied",
+		"NFSYNC_PROXY_LOG_RATE":        "5",
+		"NFSYNC_PROXY_CHECK_TIMEOUT":   "3s",
+		"NFSYNC_REVOCATION_METHODS":    "rules,proxy",
+	}, AgentFlags{ProxyStatusDir: "/run/c", ProxyLogRate: new(7)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	p := cfg.Proxy
-	if cfg.Mode != ModeProxy || p.HAProxyBin != "/usr/sbin/haproxy" || p.ConfigDir != "/run/nfsync/haproxy" ||
-		len(p.ReloadCommand) != 3 || p.ReloadCommand[2] != "kill -USR2 $(cat /run/haproxy.pid)" || p.CheckTimeout.Duration != 3e9 {
+	if cfg.Mode != ModeProxy || p.HandoffDir != "/run/a" || p.StatusDir != "/run/c" || *p.MaxConnections != 100 ||
+		p.LogConnections != "denied" || *p.LogRate != 7 || p.CheckTimeout.Duration != 3e9 {
 		t.Fatalf("proxy config: %+v", p)
+	}
+	if strings.Join(cfg.Revocation.Methods, ",") != "rules,proxy" {
+		t.Fatalf("revocation methods: %v", cfg.Revocation.Methods)
+	}
+}
+
+func TestAgentConfigRejectsHAProxySettings(t *testing.T) {
+	_, err := ParseAgentConfig([]byte(`{"proxy":{"haproxy_bin":"haproxy","config_dir":"/etc/haproxy/nfsync",` +
+		`"reload_command":["systemctl","reload","haproxy"],"check_timeout":"5s","handof_dir":"/run/x"}}`))
+	wantErrs(t, err, []string{
+		`proxy.haproxy_bin: removed: HAProxy is no longer used`,
+		`proxy.config_dir: removed: HAProxy is no longer used`,
+		`proxy.reload_command: removed: HAProxy is no longer used`,
+		`proxy.handof_dir: unknown field (did you mean "handoff_dir"?)`,
+	})
+	if !errors.Is(err, ErrRemoved) {
+		t.Errorf("not ErrRemoved: %v", err)
+	}
+}
+
+func TestValidateProxyListenerPolicy(t *testing.T) {
+	tests := []struct {
+		name          string
+		listener      string
+		allowFailOpen bool
+		errs          []string
+		warnings      []string
+	}{
+		{
+			name: "valid on a filtered listener",
+			listener: `{"name":"lb","port":443,"backend":"app","accept_proxy":true,"deny":["a"],"max_connections":100,` +
+				`"max_staleness":"1h","on_failure":"closed_new","revocation":{"drop_established":false,"max_kills":10}}`,
+		},
+		{
+			name:     "needs lists",
+			listener: `{"name":"web","port":443,"backend":"app","max_staleness":"1h","on_failure":"closed","revocation":{"max_kills":1}}`,
+			errs: []string{
+				`proxy.listeners[0].on_failure: only valid on a listener with allow or deny lists`,
+				`proxy.listeners[0].max_staleness: only valid on a listener with allow or deny lists`,
+				`proxy.listeners[0].revocation: only valid on a listener with allow or deny lists`,
+			},
+		},
+		{
+			name: "bad values",
+			listener: `{"name":"lb","port":443,"backend":"app","allow":["b"],"max_connections":-1,"max_staleness":"0s",` +
+				`"on_failure":"maybe","revocation":{"methods":["conntrack"],"max_kills":-1}}`,
+			errs: []string{
+				`proxy.listeners[0].max_connections: must not be negative`,
+				`proxy.listeners[0].max_staleness: must be a positive duration`,
+				`proxy.listeners[0].on_failure: invalid value "maybe"`,
+				`proxy.listeners[0].revocation.methods: not allowed on proxy listeners`,
+				`proxy.listeners[0].revocation.max_kills: must not be negative`,
+			},
+		},
+		{
+			name:     "fail-open not permitted",
+			listener: `{"name":"lb","port":443,"backend":"app","allow":["b"],"on_failure":"open","max_staleness":"1h"}`,
+			errs:     []string{`proxy.listeners[0].on_failure: "open" requested but the agent does not permit fail-open`},
+		},
+		{
+			name:          "fail-open permitted",
+			listener:      `{"name":"lb","port":443,"backend":"app","allow":["b"],"on_failure":"open","max_staleness":"1h"}`,
+			allowFailOpen: true,
+			warnings:      []string{`proxy.listeners[0].on_failure: fail-open requested`},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			m, err := ParseManifest(proxyManifest(`{"listeners":[` + tc.listener + `],"backends":[` + okBackend + `]}`))
+			if err != nil {
+				t.Fatalf("parse: %v", err)
+			}
+			warnings, err := ValidateManifest(m, ValidateOptions{AllowFailOpen: tc.allowFailOpen})
+			wantErrs(t, err, tc.errs)
+			ws := strings.Join(warnings, "\n")
+			for _, w := range tc.warnings {
+				if !strings.Contains(ws, w) {
+					t.Errorf("warnings lack %q:\n%s", w, ws)
+				}
+			}
+		})
+	}
+}
+
+func TestValidateProxyStanzaSettings(t *testing.T) {
+	m, err := ParseManifest(proxyManifest(`{"listeners":[{"name":"web","port":443,"backend":"app"}],"backends":[` +
+		`{"name":"app","servers":[{"name":"s1","address":"0.0.0.0:443"},{"name":"s2","address":"[::]:443"},` +
+		`{"name":"s3","address":"does-not-resolve.invalid:443"}]}],` +
+		`"timeouts":{"proxy_header":"0s"},"resolve_interval":"500ms"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = ValidateManifest(m, ValidateOptions{})
+	wantErrs(t, err, []string{
+		`proxy.backends[0].servers[0].address: invalid address "0.0.0.0:443": the unspecified address is not a server`,
+		`proxy.backends[0].servers[1].address: invalid address "[::]:443"`,
+		`proxy.timeouts.proxy_header: must be at least 1ms`,
+		`proxy.resolve_interval: must be at least 1s`,
+	})
+	// DNS names are not resolved at validation time.
+	if strings.Contains(err.Error(), "servers[2]") {
+		t.Errorf("unresolvable name rejected: %v", err)
 	}
 }
 

@@ -18,6 +18,12 @@ const (
 	DefaultHealthCheckInterval = 2 * time.Second
 	DefaultHealthCheckFall     = 3
 	DefaultHealthCheckRise     = 2
+	// DefaultProxyHeaderTimeout is timeouts.proxy_header.
+	DefaultProxyHeaderTimeout = 3 * time.Second
+	// DefaultResolveInterval is the stanza's resolve_interval;
+	// MinResolveInterval its lower bound.
+	DefaultResolveInterval = 30 * time.Second
+	MinResolveInterval     = time.Second
 	// MaxHealthCheckCount bounds fall and rise.
 	MaxHealthCheckCount = 100
 )
@@ -60,23 +66,28 @@ func ParseServerAddress(s string) (host string, port int, err error) {
 	return h, n, nil
 }
 
-// Lists returns the names of the lists a listener uses for HAProxy
-// source filtering (deny lists first).
+// Lists returns the names of the lists a listener uses for source
+// filtering in the proxy (deny lists first).
 func (l Listener) Lists() []string {
 	out := make([]string, 0, len(l.Deny)+len(l.Allow))
 	out = append(out, l.Deny...)
 	return append(out, l.Allow...)
 }
 
+// Filtered reports whether the proxy evaluates allow/deny lists on l.
+func (l Listener) Filtered() bool { return len(l.Allow)+len(l.Deny) > 0 }
+
 // validateProxy checks the proxy stanza. used collects the lists it
-// references. Errors and warnings carry JSON paths under "proxy".
-func validateProxy(m *Manifest, used map[string]bool, errs *Errors) (warnings []string) {
+// references. Errors and warnings carry JSON paths under "proxy". Backend
+// server DNS names are checked for syntax only: the proxy resolves them.
+func validateProxy(m *Manifest, opts ValidateOptions, used map[string]bool, errs *Errors) (warnings []string) {
 	p := m.Proxy
 	if p == nil {
 		return nil
 	}
 	if len(p.Listeners) == 0 {
-		// HAProxy refuses to start without a listener (haproxy -c exits 2).
+		// A stanza without listeners serves nothing; it is almost certainly
+		// a mistake.
 		errs.add("proxy.listeners", "at least one listener is required", nil)
 	}
 
@@ -115,6 +126,10 @@ func validateProxy(m *Manifest, used map[string]bool, errs *Errors) (warnings []
 				errs.add(sp+".address", err.Error(), nil)
 				continue
 			}
+			if a, aerr := netip.ParseAddr(host); aerr == nil && a.IsUnspecified() {
+				errs.addf(sp+".address", nil, "invalid address %q: the unspecified address is not a server", s.Address)
+				continue
+			}
 			key := strings.ToLower(net.JoinHostPort(host, strconv.Itoa(port)))
 			if j, dup := addrs[key]; dup {
 				warnings = append(warnings, fmt.Sprintf("%s.address: %s is also %s.servers[%d]", sp, s.Address, bp, j))
@@ -139,11 +154,14 @@ func validateProxy(m *Manifest, used map[string]bool, errs *Errors) (warnings []
 		for _, f := range []struct {
 			name string
 			d    *Duration
-		}{{"connect", t.Connect}, {"client", t.Client}, {"server", t.Server}} {
+		}{{"connect", t.Connect}, {"client", t.Client}, {"server", t.Server}, {"proxy_header", t.ProxyHeader}} {
 			if f.d != nil && f.d.Duration < time.Millisecond {
 				errs.add("proxy.timeouts."+f.name, "must be at least 1ms", nil)
 			}
 		}
+	}
+	if d := p.ResolveInterval; d != nil && d.Duration < MinResolveInterval {
+		errs.addf("proxy.resolve_interval", nil, "must be at least %s", MinResolveInterval)
 	}
 
 	names := map[string]int{}
@@ -165,7 +183,7 @@ func validateProxy(m *Manifest, used map[string]bool, errs *Errors) (warnings []
 		switch l.Mode {
 		case "", ProxyModeTCP:
 		case ProxyModeHTTP:
-			errs.add(lp+".mode", `"http" is not supported (only "tcp"): HAProxy forwards the TCP stream unchanged; terminate HTTP and TLS on the backends`, ErrNotImplemented)
+			errs.add(lp+".mode", `"http" is not supported (only "tcp"): the proxy forwards the TCP stream unchanged; terminate HTTP and TLS on the backends`, ErrNotImplemented)
 		case ProxyModeUDP:
 			errs.add(lp+".mode", `"udp" is not supported: `+udpHint, ErrNotImplemented)
 		default:
@@ -223,7 +241,8 @@ func validateProxy(m *Manifest, used map[string]bool, errs *Errors) (warnings []
 				}
 			}
 		}
-		if l.AcceptProxy && len(l.Allow) == 0 && len(l.Deny) == 0 {
+		validateListenerPolicy(l, lp, opts, errs, &warnings)
+		if l.AcceptProxy && !l.Filtered() {
 			warnings = append(warnings, lp+": accept_proxy without allow or deny lists: no client filtering "+
 				"(nftables only sees the load balancer's address on this port)")
 		}
@@ -239,6 +258,51 @@ func validateProxy(m *Manifest, used map[string]bool, errs *Errors) (warnings []
 		}
 	}
 	return warnings
+}
+
+// validateListenerPolicy checks a listener's max_connections and the
+// policy-like settings (on_failure, max_staleness, revocation), which are
+// only valid on listeners whose lists the proxy evaluates.
+func validateListenerPolicy(l Listener, lp string, opts ValidateOptions, errs *Errors, warnings *[]string) {
+	if l.MaxConnections < 0 {
+		errs.add(lp+".max_connections", "must not be negative (0 or unset: unlimited)", nil)
+	}
+	const needLists = "only valid on a listener with allow or deny lists (the proxy evaluates nothing else)"
+	if l.OnFailure != "" && !l.Filtered() {
+		errs.add(lp+".on_failure", needLists, nil)
+	} else {
+		switch l.OnFailure {
+		case "", FailClosed, FailClosedNew:
+		case FailOpen:
+			if opts.AllowFailOpen {
+				*warnings = append(*warnings, lp+".on_failure: fail-open requested; honored only by agents with allow_fail_open: true")
+			} else {
+				errs.add(lp+".on_failure", `"open" requested but the agent does not permit fail-open (local allow_fail_open is false)`, ErrLocalOnly)
+			}
+		default:
+			errs.addf(lp+".on_failure", nil, "invalid value %q: must be %q, %q or %q", l.OnFailure, FailClosed, FailClosedNew, FailOpen)
+		}
+	}
+	if l.MaxStaleness != nil {
+		switch {
+		case !l.Filtered():
+			errs.add(lp+".max_staleness", needLists, nil)
+		case l.MaxStaleness.Duration <= 0:
+			errs.add(lp+".max_staleness", "must be a positive duration", nil)
+		}
+	}
+	if rv := l.Revocation; rv != nil {
+		if !l.Filtered() {
+			errs.add(lp+".revocation", needLists, nil)
+		}
+		if len(rv.Methods) > 0 {
+			errs.add(lp+".revocation.methods", "not allowed on proxy listeners: the proxy closes its own connections "+
+				"(use drop_established and max_kills; the agent's local revocation.methods can forbid it with \"proxy\")", nil)
+		}
+		if rv.MaxKills < 0 {
+			errs.add(lp+".revocation.max_kills", "must not be negative", nil)
+		}
+	}
 }
 
 // bindOverlap reports whether two listener bind addresses on the same port

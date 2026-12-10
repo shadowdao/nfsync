@@ -2,6 +2,8 @@ package main
 
 import (
 	"flag"
+	"io"
+	"strings"
 	"testing"
 	"time"
 )
@@ -63,15 +65,28 @@ func TestProxyFlagsReachConfig(t *testing.T) {
 	fs := flag.NewFlagSet("t", flag.ContinueOnError)
 	_, get := agentFlags(fs)
 	err := fs.Parse([]string{
-		"--mode", "proxy", "--proxy-haproxy-bin", "/usr/sbin/haproxy", "--proxy-config-dir", "/run/nfsync-haproxy",
-		"--proxy-reload-command", `["/bin/kill","-USR2","1"]`, "--proxy-check-timeout", "3s",
+		"--mode", "proxy", "--proxy-handoff-dir", "/run/a", "--proxy-status-dir", "/run/b", "--proxy-check-timeout", "3s",
+		"--proxy-max-connections", "1000", "--proxy-log-connections", "denied", "--proxy-log-rate", "50",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	f := get()
-	if f.Mode != "proxy" || f.ProxyHAProxyBin != "/usr/sbin/haproxy" || f.ProxyConfigDir != "/run/nfsync-haproxy" ||
-		f.ProxyReloadCommand != `["/bin/kill","-USR2","1"]` || f.ProxyCheckTimeout == nil || *f.ProxyCheckTimeout != 3*time.Second {
+	if f.Mode != "proxy" || f.ProxyHandoffDir != "/run/a" || f.ProxyStatusDir != "/run/b" ||
+		f.ProxyCheckTimeout == nil || *f.ProxyCheckTimeout != 3*time.Second || *f.ProxyMaxConnections != 1000 ||
+		f.ProxyLogConnections != "denied" || *f.ProxyLogRate != 50 {
 		t.Fatalf("proxy flags: %+v", f)
+	}
+}
+
+func TestRemovedHAProxyFlags(t *testing.T) {
+	for _, name := range []string{"proxy-haproxy-bin", "proxy-config-dir", "proxy-reload-command"} {
+		fs := flag.NewFlagSet("t", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		agentFlags(fs)
+		err := fs.Parse([]string{"--" + name, "x"})
+		if err == nil || !strings.Contains(err.Error(), "HAProxy is no longer used") {
+			t.Errorf("--%s: %v", name, err)
+		}
 	}
 }

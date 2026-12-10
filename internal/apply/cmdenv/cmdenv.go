@@ -1,6 +1,5 @@
-// Package cmdenv builds the environment for commands the agent runs
-// (`haproxy -c`, the HAProxy reload command, the rollback self-check
-// command). They inherit the agent's environment, minus the credentials the
+// Package cmdenv builds the environment for commands the agent runs (the
+// rollback self-check command). They inherit the agent's environment, minus the credentials the
 // agent itself uses to fetch the manifest: those commands are local tools
 // that have no use for them, and a credential in a child's environment is
 // one more place it can leak from (/proc/<pid>/environ of a long-lived

@@ -135,7 +135,7 @@ type Ports struct {
 // Mode values for AgentConfig.Mode.
 const (
 	ModeFilter = "filter"
-	ModeProxy  = "proxy" // filter plus an HAProxy applier (M6, decision D18)
+	ModeProxy  = "proxy" // filter plus the built-in proxy's handoff (M6, decision D18)
 )
 
 // DefaultInbound values (decision D4).
@@ -151,8 +151,8 @@ type AgentConfig struct {
 	// Environment must equal the manifest's environment field (D5).
 	Environment string `json:"environment"`
 	// Mode selects which appliers are registered: "filter" (nftables only)
-	// or "proxy" (nftables plus HAProxy, driven by the manifest's proxy
-	// stanza; decision D18).
+	// or "proxy" (nftables plus the built-in proxy, driven by the
+	// manifest's proxy stanza; decision D18).
 	Mode string `json:"mode,omitempty"`
 	// Backend selects the firewall backend: "nftables" (default). "iptables" is reserved.
 	Backend string        `json:"backend,omitempty"`
@@ -188,7 +188,8 @@ type AgentConfig struct {
 	// are killed (spec section 8). The manifest's per-policy revocation
 	// settings can only narrow these.
 	Revocation RevocationConfig `json:"revocation,omitempty"`
-	// Proxy configures the HAProxy applier. Used in mode "proxy" only.
+	// Proxy configures the handoff to the built-in proxy. Used in mode
+	// "proxy" only.
 	Proxy ProxyConfig `json:"proxy,omitempty"`
 	// Log configures the agent's log output and drop logging.
 	Log LogConfig `json:"log,omitempty"`
@@ -235,27 +236,36 @@ type DropLogConfig struct {
 	MaxEventsPerSecond *int `json:"max_events_per_second,omitempty"`
 }
 
-// ProxyConfig is the agent-local part of proxy mode (decision D18): where
-// the rendered HAProxy configuration goes and how HAProxy is reloaded. The
-// manifest's proxy stanza says what HAProxy serves; it can never change
-// these settings.
+// ProxyConfig is the agent-local part of proxy mode (decision D18, built-in
+// proxy: docs/design/builtin-proxy.md). The agent compiles the manifest's
+// proxy stanza and the lists its listeners use into config.json in
+// HandoffDir; `nfsync proxy` (a separate, unprivileged process) applies it
+// and acknowledges it in StatusDir. The manifest can never change these
+// settings.
+//
+// HAProxy is no longer used: haproxy_bin, reload_command and config_dir are
+// rejected.
 type ProxyConfig struct {
-	// HAProxyBin is the haproxy executable used to validate rendered
-	// configs (`haproxy -c -f`). Default "haproxy" (looked up in PATH).
-	HAProxyBin string `json:"haproxy_bin,omitempty"`
-	// ConfigDir is the directory nfsync owns for HAProxy files. Each
-	// rendered config is written to <config_dir>/cfg-<hash>/ and
-	// <config_dir>/current is an atomically swapped symlink to it; HAProxy
-	// must be started with -f <config_dir>/current/haproxy.cfg. Default
-	// /etc/haproxy/nfsync.
-	ConfigDir string `json:"config_dir,omitempty"`
-	// ReloadCommand reloads (or starts) HAProxy after a new config is in
-	// place: an argv list run without a shell. Default
-	// ["systemctl", "reload-or-restart", "haproxy"].
-	ReloadCommand []string `json:"reload_command,omitempty"`
-	// CheckTimeout bounds each reload command and the check that every
-	// listener port accepts TCP connections after a reload. Default 10s.
+	// CheckTimeout is how long the agent waits for the proxy to acknowledge
+	// a new config.json (status.json naming its hash). Default 10s.
 	CheckTimeout *Duration `json:"check_timeout,omitempty"`
+	// HandoffDir is the directory the agent writes config.json and
+	// freshness.json to. It must exist, be owned by root and not be
+	// writable by group or others; it is normally setgid with the proxy's
+	// group (mode 2750, root:nfsync-proxy). Default /run/nfsync/proxy.
+	HandoffDir string `json:"handoff_dir,omitempty"`
+	// StatusDir is the directory the proxy writes status.json to (read by
+	// the agent). Default /run/nfsync-proxy.
+	StatusDir string `json:"status_dir,omitempty"`
+	// MaxConnections is the proxy's global connection limit. Default 0:
+	// automatic, derived from the proxy's file descriptor limit.
+	MaxConnections *int `json:"max_connections,omitempty"`
+	// LogConnections selects the proxy's connection events: "all"
+	// (default), "denied" (every verdict other than allow) or "none".
+	LogConnections string `json:"log_connections,omitempty"`
+	// LogRate is the maximum number of connection events per second.
+	// Default 1000.
+	LogRate *int `json:"log_rate,omitempty"`
 }
 
 // RevocationConfig is the agent-local part of revocation (spec section 8).
@@ -270,7 +280,9 @@ type RevocationConfig struct {
 	// When false only "rules" applies.
 	Enabled *bool `json:"enabled,omitempty"`
 	// Methods is the local allow-list of revocation methods: any of
-	// "rules", "conntrack", "sockets". Default all three.
+	// "rules", "conntrack", "sockets", "proxy". Default all four. Leaving
+	// out "proxy" forbids the built-in proxy to close established
+	// connections of clients a listener's lists newly deny.
 	Methods []string `json:"methods,omitempty"`
 	// MaxConntrackPercent skips the kill for a policy whose flows to kill
 	// exceed this percentage of the conntrack table (never limiting fewer
@@ -426,8 +438,8 @@ type Manifest struct {
 	Environment   string    `json:"environment"`
 	Expires       time.Time `json:"expires"`
 	Filter        *Filter   `json:"filter,omitempty"`
-	// Proxy is the proxy stanza (decision D18): what HAProxy serves on
-	// agents in mode "proxy". Agents in mode "filter" ignore it.
+	// Proxy is the proxy stanza (decision D18): what the built-in proxy
+	// serves on agents in mode "proxy". Agents in mode "filter" ignore it.
 	Proxy *Proxy `json:"proxy,omitempty"`
 }
 
@@ -497,18 +509,22 @@ const (
 )
 
 // Proxy is the proxy stanza of the manifest (spec section 14, decision
-// D18): TCP listeners on the proxy host and the backends they forward to.
-// Clients are filtered by nftables (filter policies on the listener ports)
-// unless a listener accepts the PROXY protocol, in which case its allow and
-// deny lists are enforced by HAProxy.
+// D18): TCP listeners on the proxy host and the backends they forward to,
+// served by the built-in proxy (`nfsync proxy`). Clients are filtered by
+// nftables (filter policies on the listener ports) and, on listeners with
+// allow or deny lists, by the proxy itself (typically with accept_proxy,
+// where the kernel only sees the load balancer's address).
 type Proxy struct {
 	Listeners []Listener `json:"listeners"`
 	Backends  []Backend  `json:"backends"`
-	// Timeouts default to connect 5s, client 10m, server 10m.
+	// Timeouts default to connect 5s, client 10m, server 10m, proxy_header 3s.
 	Timeouts *ProxyTimeouts `json:"timeouts,omitempty"`
+	// ResolveInterval is how often the proxy re-resolves backend server
+	// DNS names. Default 30s, minimum 1s.
+	ResolveInterval *Duration `json:"resolve_interval,omitempty"`
 }
 
-// Listener is one HAProxy frontend.
+// Listener is one proxy listener.
 type Listener struct {
 	Name string `json:"name"`
 	// Port is the TCP port to listen on (1-65535).
@@ -521,18 +537,29 @@ type Listener struct {
 	// Backend names the backend that receives the connections.
 	Backend string `json:"backend"`
 	// AcceptProxy requires a PROXY protocol (v1 or v2) header on every
-	// connection, as sent by an upstream load balancer. The kernel then
-	// only sees the load balancer's address, so client filtering must use
-	// Allow/Deny, which HAProxy evaluates against the address in the header.
+	// connection, as sent by an upstream load balancer, within
+	// timeouts.proxy_header. The kernel then only sees the load balancer's
+	// address, so client filtering must use Allow/Deny, which the proxy
+	// evaluates against the address in the header.
 	AcceptProxy bool `json:"accept_proxy,omitempty"`
-	// Allow and Deny name lists of filter.lists. HAProxy rejects clients
+	// Allow and Deny name lists of filter.lists. The proxy rejects clients
 	// in a deny list, then, if any allow list is given, every client not
-	// in one of them.
+	// in one of them. A list change closes established connections of
+	// clients that become denied (see Revocation).
 	Allow []string `json:"allow,omitempty"`
 	Deny  []string `json:"deny,omitempty"`
+	// MaxConnections limits concurrent connections on this listener.
+	// Default 0: unlimited (only the proxy's global limit applies).
+	MaxConnections int `json:"max_connections,omitempty"`
+	// OnFailure, MaxStaleness and Revocation work as on filter policies.
+	// They are only valid on listeners with allow or deny lists, and
+	// revocation.methods is not allowed (the proxy closes its own sockets).
+	OnFailure    string      `json:"on_failure,omitempty"` // "closed" (default), "closed_new" or "open"
+	MaxStaleness *Duration   `json:"max_staleness,omitempty"`
+	Revocation   *Revocation `json:"revocation,omitempty"`
 }
 
-// Backend is one HAProxy backend.
+// Backend is one proxy backend.
 type Backend struct {
 	Name string `json:"name"`
 	// Balance is "roundrobin" (default), "leastconn" or "source".
@@ -550,8 +577,9 @@ type Backend struct {
 type Server struct {
 	Name string `json:"name"`
 	// Address is "host:port"; host is an IP address or a DNS name
-	// (resolved by HAProxy when it loads the config). IPv6 addresses are
-	// written in brackets: "[2001:db8::1]:443".
+	// (resolved by the proxy at load and every resolve_interval; an
+	// unresolvable name marks the server down, it does not reject the
+	// manifest). IPv6 addresses are written in brackets: "[2001:db8::1]:443".
 	Address string `json:"address"`
 }
 
@@ -569,7 +597,8 @@ type HealthCheck struct {
 	Rise int `json:"rise,omitempty"`
 }
 
-// ProxyTimeouts are HAProxy's connect and inactivity timeouts.
+// ProxyTimeouts are the proxy's connect, inactivity and PROXY header
+// timeouts.
 type ProxyTimeouts struct {
 	// Connect bounds connection attempts to a server. Default 5s.
 	Connect *Duration `json:"connect,omitempty"`
@@ -577,4 +606,7 @@ type ProxyTimeouts struct {
 	Client *Duration `json:"client,omitempty"`
 	// Server is the inactivity timeout on the server side. Default 10m.
 	Server *Duration `json:"server,omitempty"`
+	// ProxyHeader is the deadline from accept for the complete PROXY
+	// header on accept_proxy listeners. Default 3s.
+	ProxyHeader *Duration `json:"proxy_header,omitempty"`
 }

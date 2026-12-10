@@ -19,7 +19,8 @@
     "listeners": [
       { "name": "web", "port": 443, "backend": "app" },
       { "name": "via-cdn", "port": 8443, "address": "::", "mode": "tcp", "backend": "app", "accept_proxy": true,
-        "allow": ["partners"], "deny": ["blocklist-abuse"] }
+        "allow": ["partners"], "deny": ["blocklist-abuse"], "max_connections": 10000,
+        "max_staleness": "24h", "on_failure": "closed_new", "revocation": { "drop_established": true, "max_kills": 1000 } }
     ],
     "backends": [
       { "name": "app", "balance": "leastconn", "send_proxy_v2": true,
@@ -30,6 +31,7 @@
           { "name": "app-3", "address": "[2001:db8::10]:443" }
         ] }
     ],
-    "timeouts": { "connect": "5s", "client": "10m", "server": "10m" }
+    "timeouts": { "connect": "5s", "client": "10m", "server": "10m", "proxy_header": "3s" },
+    "resolve_interval": "30s"
   }
 }

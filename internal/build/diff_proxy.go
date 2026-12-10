@@ -13,10 +13,14 @@ const (
 	ProxyKindListener = "listener"
 	ProxyKindBackend  = "backend"
 	ProxyKindTimeouts = "timeouts"
+	// ProxyKindSettings covers the stanza's own scalar fields
+	// (resolve_interval).
+	ProxyKindSettings = "settings"
 )
 
 // ProxyDiff is the change of one proxy listener or backend (matched by
-// name) or of the proxy timeouts. Field values are compact JSON.
+// name), of the proxy timeouts, or of the stanza settings. Field values are
+// compact JSON.
 type ProxyDiff struct {
 	Kind    string        `json:"kind"`
 	Name    string        `json:"name,omitempty"`
@@ -25,7 +29,8 @@ type ProxyDiff struct {
 }
 
 // diffProxy compares the proxy stanzas of old and new (either may be nil),
-// listeners first, then backends, then timeouts; each sorted by name.
+// listeners first, then backends, then timeouts and settings; each sorted
+// by name.
 func diffProxy(old, new *Release) []ProxyDiff {
 	op, np := proxyOf(old), proxyOf(new)
 	var out []ProxyDiff
@@ -41,7 +46,23 @@ func diffProxy(old, new *Release) []ProxyDiff {
 	if ch := objectFields(ot, nt); len(ch) > 0 {
 		out = append(out, ProxyDiff{Kind: ProxyKindTimeouts, Status: StatusChanged, Changes: ch})
 	}
+	if ch := objectFields(settingsOf(op), settingsOf(np)); len(ch) > 0 {
+		out = append(out, ProxyDiff{Kind: ProxyKindSettings, Status: StatusChanged, Changes: ch})
+	}
 	return out
+}
+
+// proxySettings are the proxy stanza's fields that are neither lists of
+// named items nor timeouts.
+type proxySettings struct {
+	ResolveInterval *config.Duration `json:"resolve_interval,omitempty"`
+}
+
+func settingsOf(p *config.Proxy) proxySettings {
+	if p == nil {
+		return proxySettings{}
+	}
+	return proxySettings{ResolveInterval: p.ResolveInterval}
 }
 
 func proxyOf(r *Release) *config.Proxy {

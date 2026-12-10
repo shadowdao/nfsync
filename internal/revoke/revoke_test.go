@@ -167,7 +167,7 @@ func TestEffectiveMethods(t *testing.T) {
 		rv    *config.Revocation
 		want  []string
 	}{
-		{all, nil, all},
+		{all, nil, []string{"rules", "conntrack", "sockets"}},
 		{all, &config.Revocation{Methods: []string{"rules", "conntrack"}}, []string{"rules", "conntrack"}},
 		{[]string{"rules", "conntrack"}, &config.Revocation{Methods: []string{"sockets", "conntrack"}}, []string{"conntrack"}},
 		{[]string{"rules"}, nil, []string{"rules"}},

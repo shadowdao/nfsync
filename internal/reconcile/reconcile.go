@@ -58,9 +58,9 @@ type Deps struct {
 	// Revoker, if set, kills established flows of newly blocked sources
 	// after an apply (spec section 8). Nil: rules only.
 	Revoker Revoker
-	// Proxy, if set and Config.Mode is "proxy", applies the manifest's
-	// proxy stanza to HAProxy (spec 14, D18; see proxy.go). Nil (e.g.
-	// apply-baseline) leaves HAProxy alone.
+	// Proxy, if set and Config.Mode is "proxy", hands the manifest's
+	// proxy stanza over to the built-in proxy (spec 14, D18; see
+	// proxy.go). Nil (e.g. apply-baseline) leaves the proxy's files alone.
 	Proxy ProxyApplier
 }
 
@@ -195,7 +195,7 @@ func (a *Agent) KeepKernelRuleset(ctx context.Context, cause error) (bool, error
 
 // SeedState fetches and fully verifies the current manifest and its lists
 // (signature, hashes, environment, expiry, validation) and saves them as
-// the last-known-good bundle, without touching the kernel or HAProxy
+// the last-known-good bundle, without touching the kernel or the proxy
 // (`nfsync seed-state`, issue #1). Baking the result into a machine image
 // lets a new instance boot into the published policy, and gives its
 // anti-rollback state a starting version, even if the source is down when
@@ -258,10 +258,11 @@ func (a *Agent) LoadLastKnownGood(ctx context.Context) error {
 		if !errors.As(err, &perr) {
 			return fmt.Errorf("last-known-good: %w", err)
 		}
-		// The filter is enforced; HAProxy is retried on the next pass.
+		// The filter is enforced; the proxy is retried on the next pass.
 		a.d.Log.Error("last-known-good: proxy config not applied", events.Attr(events.ProxyFailed), "err", err)
 		a.d.Reporter.SetError(err)
 	}
+	a.writeFreshness()
 	a.generation = b.Generation
 	a.d.Log.Info("applied last-known-good", events.Attr(events.LKGApplied), "version", des.manifest.Version)
 	return nil
@@ -317,6 +318,7 @@ func (a *Agent) reconcilePass(ctx context.Context) error {
 			a.revokeLocked(ctx, before, revoke.TriggerStaleness)
 		}
 	}
+	a.writeFreshness()
 	return err
 }
 
@@ -384,8 +386,9 @@ func (a *Agent) reconcileLocked(ctx context.Context) error {
 	if err := a.enforceLocked(ctx, des, true); err != nil {
 		var perr *proxyError
 		if errors.As(err, &perr) {
-			// HAProxy restored its previous config; undo the nftables
-			// side too, so neither half of the manifest stays (D18).
+			// The proxy did not take the new config: undo the nftables
+			// side and restore the previous handoff, so neither half of
+			// the manifest stays (D18).
 			return a.rollbackLocked(ctx, prev, des, sha, etag, err)
 		}
 		return err
@@ -638,8 +641,9 @@ func (a *Agent) checkLists(des *desired) error {
 
 // enforceLocked renders des with the current policy states (staleness) and
 // applies it if it differs from what the kernel has. In proxy mode it then
-// applies des's proxy stanza (see proxy.go). With strict, a proxy config
-// that does not render or validate is an error before anything is applied;
+// hands des's proxy stanza over to the proxy (see proxy.go). With strict, a
+// proxy config that does not compile or validate is an error before
+// anything is applied;
 // otherwise it is only reported and the filter is applied anyway. A proxy
 // failure after the ruleset was applied is returned as *proxyError, with
 // des already current.
@@ -652,7 +656,7 @@ func (a *Agent) enforceLocked(ctx context.Context, des *desired, strict bool) er
 	if err := a.d.Applier.Validate(ctx, rs); err != nil {
 		return fmt.Errorf("validate ruleset: %w", err)
 	}
-	pc, err := a.prepareProxy(ctx, des, in.Lists, strict)
+	pc, err := a.prepareProxy(des, strict)
 	if err != nil {
 		return err
 	}
@@ -768,15 +772,9 @@ func (a *Agent) renderInput(des *desired) (render.Input, []report.PolicyStatus, 
 	if des.manifest.Filter == nil {
 		return in, statuses, enforcement
 	}
-	// Staleness counts from the last source contact. With none since the
-	// agent started (last-known-good restored, source unreachable or
-	// serving only an expired manifest), it counts from the expiry of the
-	// enforced manifest once that has passed: no contact can have confirmed
-	// it since.
-	ref := a.sourceOK
-	if exp := des.manifest.Expires; ref.IsZero() && !exp.IsZero() && !exp.After(now) {
-		ref = exp
-	}
+	// Staleness counts from the last source contact, or from the expiry
+	// of the enforced manifest (see stalenessRef).
+	ref := a.stalenessRef(des, now)
 	for _, p := range des.manifest.Filter.Policies {
 		st := render.Enforcing
 		label := "enforcing"
