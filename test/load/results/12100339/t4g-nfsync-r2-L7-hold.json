@@ -1,0 +1,1 @@
+{"active":1000,"addr":"10.77.1.214:8444","conns":10000,"errors":null,"failed":0,"lost":0,"mode":"hold","open_seconds":5.130603912,"peak_open":10000,"proxy_header":true,"rtt":{"max_us":347788.32,"n":1234240,"p50_us":866.464,"p90_us":1376.466,"p999_us":78040.297,"p99_us":18408.549},"tag":"t4g-nfsync-r2-L7-hold","start":1796918369.526244263,"end":1796919604.774090186}

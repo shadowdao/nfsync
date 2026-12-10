@@ -1,0 +1,1 @@
+{"active":1000,"addr":"10.77.4.97:8444","conns":10000,"errors":null,"failed":0,"lost":0,"mode":"hold","open_seconds":5.130850243,"peak_open":10000,"proxy_header":true,"rtt":{"max_us":229734.515,"n":1234250,"p50_us":521.46,"p90_us":1010.621,"p999_us":8091.922,"p99_us":2057.513},"tag":"c7g-nfsync-r2-L7-hold","start":1796918255.965393996,"end":1796919491.212076315}

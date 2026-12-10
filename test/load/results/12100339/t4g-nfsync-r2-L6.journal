@@ -1,0 +1,48 @@
+1796918276.964610 ip-10-77-1-214.ec2.internal nfsync[51069]: gc 7 @14.994s 0%: 0.14+3.2+0.005 ms clock, 0.28+0.10/0.43/2.7+0.011 ms cpu, 11->11->3 MB, 13 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918279.796572 ip-10-77-1-214.ec2.internal nfsync[51069]: gc 8 @17.825s 0%: 0.24+3.4+0.094 ms clock, 0.48+0.049/0.61/2.2+0.18 ms cpu, 6->6->3 MB, 8 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918280.887993 ip-10-77-1-214.ec2.internal nfsync[51069]: gc 9 @18.914s 0%: 0.043+6.5+0.007 ms clock, 0.087+0.12/2.8/1.2+0.015 ms cpu, 6->6->5 MB, 8 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918284.830615 ip-10-77-1-214.ec2.internal nfsync[51069]: gc 10 @22.856s 0%: 0.045+7.2+0.049 ms clock, 0.091+0.057/3.9/0.72+0.098 ms cpu, 9->9->5 MB, 11 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918288.841065 ip-10-77-1-214.ec2.internal nfsync[51069]: gc 11 @26.868s 0%: 0.039+5.6+0.027 ms clock, 0.079+0.053/1.8/2.9+0.055 ms cpu, 9->9->5 MB, 11 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918292.860967 ip-10-77-1-214.ec2.internal nfsync[51069]: gc 12 @30.887s 0%: 0.30+6.7+0.030 ms clock, 0.60+0.064/3.6/0.26+0.060 ms cpu, 9->9->5 MB, 11 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918296.876062 ip-10-77-1-214.ec2.internal nfsync[51069]: gc 13 @34.900s 0%: 0.11+7.0+0.006 ms clock, 0.22+0.17/3.7/0+0.013 ms cpu, 9->9->5 MB, 11 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918297.452947 ip-10-77-1-214.ec2.internal systemd[1]: Reloading nfsync-proxy.service - nfsync proxy (TCP forwarding for nfsync proxy mode)...
+1796918297.575761 ip-10-77-1-214.ec2.internal nfsync[51322]: gc 1 @0.018s 0%: 0.11+1.3+0.016 ms clock, 0.22+0.037/0.10/0.98+0.032 ms cpu, 4->4->2 MB, 4 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918297.597910 ip-10-77-1-214.ec2.internal nfsync[51322]: gc 2 @0.026s 1%: 2.1+9.2+0.012 ms clock, 4.3+0/0.76/5.5+0.024 ms cpu, 5->5->3 MB, 6 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918297.627288 ip-10-77-1-214.ec2.internal nfsync[51322]: gc 3 @0.064s 2%: 0.91+4.6+0.006 ms clock, 1.8+0/2.0/2.6+0.012 ms cpu, 7->7->5 MB, 7 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918297.650706 ip-10-77-1-214.ec2.internal nfsync[51322]: gc 4 @0.090s 2%: 0.65+3.1+0.007 ms clock, 1.3+1.0/0.45/1.5+0.014 ms cpu, 10->10->5 MB, 10 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918297.683205 ip-10-77-1-214.ec2.internal nfsync[51322]: gc 5 @0.121s 3%: 0.040+6.5+0.006 ms clock, 0.080+0.055/2.6/1.4+0.013 ms cpu, 11->11->7 MB, 11 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918297.718512 ip-10-77-1-214.ec2.internal nfsync[51322]: gc 6 @0.159s 3%: 0.33+5.5+0.004 ms clock, 0.67+3.0/1.4/0.26+0.009 ms cpu, 15->15->5 MB, 15 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918297.735234 ip-10-77-1-214.ec2.internal nfsync[51322]: {"time":"2026-12-10T15:58:17.734678407Z","level":"INFO","msg":"proxy config applied","event":"proxy_config","result":"applied","hash":"f944d0316c8d","version":140,"listeners":4}
+1796918297.735490 ip-10-77-1-214.ec2.internal nfsync[51069]: {"time":"2026-12-10T15:58:17.735459491Z","level":"INFO","msg":"proxy upgrade done; draining this process","event":"proxy_upgrade","result":"handed_over","new_pid":51322,"drain_timeout":"1h0m0s"}
+1796918297.735601 ip-10-77-1-214.ec2.internal systemd[1]: nfsync-proxy.service: Supervising process 51322 which is not our child. We'll most likely not notice when it exits.
+1796918297.736663 ip-10-77-1-214.ec2.internal nfsync[51322]: gc 7 @0.167s 4%: 0.68+13+0.062 ms clock, 1.3+0.91/2.8/6.4+0.12 ms cpu, 9->12->9 MB, 10 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918297.737459 ip-10-77-1-214.ec2.internal nfsync[51322]: {"time":"2026-12-10T15:58:17.737314797Z","level":"INFO","msg":"proxy upgraded; this process now serves","event":"proxy_upgrade","pid":51322,"version":"dev"}
+1796918297.749202 ip-10-77-1-214.ec2.internal nfsync[51296]: proxy upgraded: pid 51069 -> 51322 (version dev)
+1796918297.751249 ip-10-77-1-214.ec2.internal systemd[1]: Reloaded nfsync-proxy.service - nfsync proxy (TCP forwarding for nfsync proxy mode).
+1796918302.709790 ip-10-77-1-214.ec2.internal nfsync[51322]: gc 8 @5.150s 0%: 0.054+6.1+0.008 ms clock, 0.10+0.13/2.7/0.47+0.016 ms cpu, 16->16->4 MB, 19 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918306.038449 ip-10-77-1-214.ec2.internal nfsync[51322]: gc 9 @8.479s 0%: 0.062+5.9+0.012 ms clock, 0.12+0.10/2.6/1.8+0.025 ms cpu, 8->8->4 MB, 9 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918309.395491 ip-10-77-1-214.ec2.internal nfsync[51322]: gc 10 @11.837s 0%: 0.047+6.0+0.009 ms clock, 0.095+0.084/2.8/1.2+0.018 ms cpu, 8->8->4 MB, 9 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918312.739292 ip-10-77-1-214.ec2.internal nfsync[51322]: gc 11 @15.180s 0%: 0.12+5.8+0.006 ms clock, 0.24+0.10/3.1/0.62+0.012 ms cpu, 8->8->4 MB, 9 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918316.085582 ip-10-77-1-214.ec2.internal nfsync[51322]: gc 12 @18.529s 0%: 0.13+2.8+0.070 ms clock, 0.26+0.11/1.5/1.7+0.14 ms cpu, 8->8->4 MB, 9 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918319.418791 ip-10-77-1-214.ec2.internal nfsync[51322]: gc 13 @21.859s 0%: 0.078+6.0+0.050 ms clock, 0.15+0.089/2.9/0.83+0.10 ms cpu, 8->8->4 MB, 9 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918321.751147 ip-10-77-1-214.ec2.internal systemd[1]: Reloading nfsync-proxy.service - nfsync proxy (TCP forwarding for nfsync proxy mode)...
+1796918321.808825 ip-10-77-1-214.ec2.internal nfsync[51477]: gc 1 @0.007s 7%: 0.43+1.3+0.014 ms clock, 0.86+0.40/0.82/0.99+0.029 ms cpu, 3->3->2 MB, 4 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918321.816587 ip-10-77-1-214.ec2.internal nfsync[51477]: gc 2 @0.013s 9%: 0.42+1.8+0.044 ms clock, 0.85+0/1.3/1.0+0.089 ms cpu, 5->5->3 MB, 6 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918321.832652 ip-10-77-1-214.ec2.internal nfsync[51477]: gc 3 @0.030s 6%: 0.34+1.9+0.038 ms clock, 0.69+0/1.1/1.0+0.077 ms cpu, 7->7->5 MB, 7 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918321.852316 ip-10-77-1-214.ec2.internal nfsync[51477]: gc 4 @0.048s 5%: 0.041+4.3+0.010 ms clock, 0.082+0.18/1.6/1.9+0.020 ms cpu, 10->10->5 MB, 10 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918321.873273 ip-10-77-1-214.ec2.internal nfsync[51477]: gc 5 @0.066s 6%: 0.052+4.5+0.52 ms clock, 0.10+0.76/1.7/0.63+1.0 ms cpu, 11->11->7 MB, 11 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918321.904056 ip-10-77-1-214.ec2.internal nfsync[51477]: gc 6 @0.098s 7%: 0.31+4.6+0.005 ms clock, 0.62+2.5/4.0/1.1+0.010 ms cpu, 15->15->5 MB, 15 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918321.911433 ip-10-77-1-214.ec2.internal nfsync[51477]: gc 7 @0.104s 8%: 0.037+6.2+0.48 ms clock, 0.075+0/1.9/3.6+0.96 ms cpu, 9->10->5 MB, 10 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918321.914780 ip-10-77-1-214.ec2.internal nfsync[51477]: {"time":"2026-12-10T15:58:41.91461803Z","level":"INFO","msg":"proxy config applied","event":"proxy_config","result":"applied","hash":"f944d0316c8d","version":140,"listeners":4}
+1796918321.915731 ip-10-77-1-214.ec2.internal nfsync[51477]: {"time":"2026-12-10T15:58:41.915368042Z","level":"INFO","msg":"proxy upgraded; this process now serves","event":"proxy_upgrade","pid":51477,"version":"dev"}
+1796918321.915590 ip-10-77-1-214.ec2.internal systemd[1]: nfsync-proxy.service: Supervising process 51477 which is not our child. We'll most likely not notice when it exits.
+1796918321.916352 ip-10-77-1-214.ec2.internal nfsync[51322]: {"time":"2026-12-10T15:58:41.915924623Z","level":"INFO","msg":"proxy upgrade done; draining this process","event":"proxy_upgrade","result":"handed_over","new_pid":51477,"drain_timeout":"1h0m0s"}
+1796918321.997998 ip-10-77-1-214.ec2.internal nfsync[51472]: proxy upgraded: pid 51322 -> 51477 (version dev)
+1796918322.000259 ip-10-77-1-214.ec2.internal systemd[1]: Reloaded nfsync-proxy.service - nfsync proxy (TCP forwarding for nfsync proxy mode).
+1796918322.783458 ip-10-77-1-214.ec2.internal nfsync[51477]: gc 8 @0.978s 1%: 0.053+5.6+0.062 ms clock, 0.10+0.12/1.4/1.5+0.12 ms cpu, 10->10->4 MB, 12 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918326.574458 ip-10-77-1-214.ec2.internal nfsync[51477]: gc 9 @4.770s 0%: 0.19+4.0+0.051 ms clock, 0.38+0.084/1.4/2.0+0.10 ms cpu, 8->8->4 MB, 9 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918330.296461 ip-10-77-1-214.ec2.internal nfsync[51477]: gc 10 @8.491s 0%: 0.16+5.4+0.010 ms clock, 0.33+0.098/2.7/1.8+0.021 ms cpu, 8->8->4 MB, 9 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918334.043413 ip-10-77-1-214.ec2.internal nfsync[51477]: gc 11 @12.235s 0%: 0.14+6.8+0.051 ms clock, 0.28+0.090/3.7/0.078+0.10 ms cpu, 8->8->4 MB, 9 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918337.836018 ip-10-77-1-214.ec2.internal nfsync[51477]: gc 12 @16.029s 0%: 0.048+6.3+0.090 ms clock, 0.097+0.088/2.9/0.39+0.18 ms cpu, 8->8->4 MB, 9 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918341.573289 ip-10-77-1-214.ec2.internal nfsync[51477]: gc 13 @19.769s 0%: 0.10+4.4+0.019 ms clock, 0.20+0/1.2/2.3+0.038 ms cpu, 8->8->4 MB, 9 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918345.343298 ip-10-77-1-214.ec2.internal nfsync[51477]: gc 14 @23.538s 0%: 0.068+5.2+0.072 ms clock, 0.13+0.11/2.1/1.0+0.14 ms cpu, 8->8->4 MB, 9 MB goal, 0 MB stacks, 0 MB globals, 2 P

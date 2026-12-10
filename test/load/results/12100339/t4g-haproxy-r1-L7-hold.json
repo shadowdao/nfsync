@@ -1,0 +1,1 @@
+{"active":1000,"addr":"10.77.1.214:8444","conns":10000,"errors":null,"failed":0,"lost":0,"mode":"hold","open_seconds":5.120934237,"peak_open":10000,"proxy_header":true,"rtt":{"max_us":229824.851,"n":1234240,"p50_us":685.283,"p90_us":852.017,"p999_us":13349.748,"p99_us":2377.716},"tag":"t4g-haproxy-r1-L7-hold","start":1796914648.426150257,"end":1796915883.663871765}

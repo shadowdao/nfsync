@@ -1,0 +1,11 @@
+1796908981.523465 ip-10-77-4-97.ec2.internal nfsync[35058]: gc 7 @14.752s 0%: 0.027+3.5+0.003 ms clock, 0.027+0.69/0.90/0+0.003 ms cpu, 13->13->3 MB, 15 MB goal, 0 MB stacks, 0 MB globals, 1 P
+1796908981.759135 ip-10-77-4-97.ec2.internal nfsync[35058]: gc 8 @14.958s 0%: 0.11+32+0.004 ms clock, 0.11+1.3/4.1/0+0.004 ms cpu, 7->7->5 MB, 8 MB goal, 2 MB stacks, 0 MB globals, 1 P
+1796908981.937783 ip-10-77-4-97.ec2.internal nfsync[35058]: gc 9 @15.144s 0%: 0.091+25+0.004 ms clock, 0.091+6.0/6.6/0+0.004 ms cpu, 11->13->10 MB, 14 MB goal, 6 MB stacks, 0 MB globals, 1 P
+1796908982.182496 ip-10-77-4-97.ec2.internal nfsync[35058]: gc 10 @15.353s 0%: 0.11+61+0.004 ms clock, 0.11+24/15/0+0.004 ms cpu, 23->23->19 MB, 28 MB goal, 22 MB stacks, 0 MB globals, 1 P
+1796908982.910882 ip-10-77-4-97.ec2.internal nfsync[35058]: gc 11 @16.063s 0%: 0.11+79+0.004 ms clock, 0.11+39/22/0.71+0.004 ms cpu, 50->50->27 MB, 62 MB goal, 38 MB stacks, 0 MB globals, 1 P
+1796908984.192184 ip-10-77-4-97.ec2.internal nfsync[35058]: gc 12 @17.325s 1%: 0.14+99+0.004 ms clock, 0.14+50/27/0+0.004 ms cpu, 74->74->31 MB, 93 MB goal, 42 MB stacks, 0 MB globals, 1 P
+1796908985.818389 ip-10-77-4-97.ec2.internal nfsync[35058]: gc 13 @18.819s 1%: 0.12+230+0.004 ms clock, 0.12+21/58/0+0.004 ms cpu, 84->87->38 MB, 106 MB goal, 42 MB stacks, 0 MB globals, 1 P
+1796908987.337786 ip-10-77-4-97.ec2.internal nfsync[35058]: gc 14 @20.399s 1%: 0.090+170+0.005 ms clock, 0.090+64/44/0.33+0.005 ms cpu, 94->95->44 MB, 118 MB goal, 60 MB stacks, 0 MB globals, 1 P
+1796908989.978615 ip-10-77-4-97.ec2.internal nfsync[35058]: gc 15 @23.035s 2%: 0.086+175+0.003 ms clock, 0.086+87/50/0.68+0.003 ms cpu, 139->140->53 MB, 148 MB goal, 79 MB stacks, 0 MB globals, 1 P
+1796908993.570453 ip-10-77-4-97.ec2.internal nfsync[35058]: gc 16 @26.623s 2%: 0.090+179+0.004 ms clock, 0.090+91/49/0+0.004 ms cpu, 173->175->52 MB, 185 MB goal, 77 MB stacks, 0 MB globals, 1 P
+1796908997.123254 ip-10-77-4-97.ec2.internal nfsync[35058]: gc 17 @30.245s 2%: 0.12+109+0.004 ms clock, 0.12+0.13/31/0+0.004 ms cpu, 162->163->32 MB, 183 MB goal, 11 MB stacks, 0 MB globals, 1 P

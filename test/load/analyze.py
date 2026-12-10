@@ -17,8 +17,16 @@ d = sys.argv[1]
 def jl(path):
     try:
         with open(path) as f:
-            return [json.loads(l) for l in f if l.strip()]
+            text = f.read()
     except FileNotFoundError:
+        return []
+    try:  # one JSON document per line, or a single pretty-printed one
+        return [json.loads(l) for l in text.splitlines() if l.strip()]
+    except json.JSONDecodeError:
+        pass
+    try:
+        return [json.loads(text)]
+    except json.JSONDecodeError:
         return []
 
 

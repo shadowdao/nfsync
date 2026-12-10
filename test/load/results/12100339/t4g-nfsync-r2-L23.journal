@@ -1,0 +1,15 @@
+1796916580.949768 ip-10-77-1-214.ec2.internal nfsync[40674]: gc 538 @684.774s 0%: 0.093+5.7+0.005 ms clock, 0.18+0/0.72/6.5+0.011 ms cpu, 15->15->7 MB, 16 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796916585.525444 ip-10-77-1-214.ec2.internal nfsync[40674]: gc 539 @689.347s 0%: 0.095+8.1+0.10 ms clock, 0.19+0/2.5/4.7+0.20 ms cpu, 14->14->7 MB, 14 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796916590.075289 ip-10-77-1-214.ec2.internal nfsync[40674]: gc 540 @693.899s 0%: 0.11+6.3+0.006 ms clock, 0.23+0/0.13/5.9+0.013 ms cpu, 14->14->7 MB, 14 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796916594.116145 ip-10-77-1-214.ec2.internal nfsync[40674]: gc 541 @697.939s 0%: 0.12+6.8+0.14 ms clock, 0.25+0/2.9/4.8+0.28 ms cpu, 14->14->7 MB, 14 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796916599.796583 ip-10-77-1-214.ec2.internal nfsync[40674]: gc 542 @703.619s 0%: 0.078+6.7+0.005 ms clock, 0.15+0/0.94/5.8+0.010 ms cpu, 14->14->7 MB, 14 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796916610.014295 ip-10-77-1-214.ec2.internal nfsync[40674]: gc 543 @713.834s 0%: 0.53+9.5+0.32 ms clock, 1.0+0/2.7/3.8+0.64 ms cpu, 14->14->7 MB, 14 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796916627.654189 ip-10-77-1-214.ec2.internal nfsync[40674]: gc 544 @731.478s 0%: 0.17+6.2+0.24 ms clock, 0.34+0/0.14/5.8+0.48 ms cpu, 14->14->7 MB, 14 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796916747.654669 ip-10-77-1-214.ec2.internal nfsync[40674]: GC forced
+1796916747.660204 ip-10-77-1-214.ec2.internal nfsync[40674]: gc 545 @851.485s 0%: 0.064+5.2+0.005 ms clock, 0.12+0/2.6/2.6+0.010 ms cpu, 13->13->7 MB, 14 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796916867.660097 ip-10-77-1-214.ec2.internal nfsync[40674]: GC forced
+1796916867.663982 ip-10-77-1-214.ec2.internal nfsync[40674]: gc 546 @971.491s 0%: 0.049+3.6+0.005 ms clock, 0.099+0/2.0/2.5+0.011 ms cpu, 8->8->7 MB, 14 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796916987.664290 ip-10-77-1-214.ec2.internal nfsync[40674]: GC forced
+1796916987.668755 ip-10-77-1-214.ec2.internal nfsync[40674]: gc 547 @1091.495s 0%: 0.052+4.3+0.006 ms clock, 0.10+0/0.33/4.0+0.013 ms cpu, 8->8->7 MB, 14 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796917107.669193 ip-10-77-1-214.ec2.internal nfsync[40674]: GC forced
+1796917107.673748 ip-10-77-1-214.ec2.internal nfsync[40674]: gc 548 @1211.500s 0%: 0.048+4.3+0.006 ms clock, 0.096+0/1.2/3.1+0.013 ms cpu, 8->8->7 MB, 14 MB goal, 0 MB stacks, 0 MB globals, 2 P

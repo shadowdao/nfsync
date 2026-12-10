@@ -1,0 +1,1 @@
+{"achieved_rate":1000.0023245999938,"addr":"10.77.1.214:8444","conns":100,"errors":null,"failed":0,"mode":"lat","proxy_header":true,"rtt":{"max_us":230296.464,"n":60001,"p50_us":411.68,"p90_us":571.626,"p999_us":219423.557,"p99_us":3768.165},"target_rate":1000,"tag":"t4g-haproxy-r1-L5-lat","start":1796913887.561131186,"end":1796913952.875032122}

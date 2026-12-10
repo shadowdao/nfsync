@@ -1,0 +1,1 @@
+{"achieved_rate":9999.990065042986,"addr":"10.77.4.97:8445","conns":100,"errors":null,"failed":0,"mode":"lat","proxy_header":false,"rtt":{"max_us":2342.35,"n":600002,"p50_us":137.343,"p90_us":176.71,"p999_us":341.885,"p99_us":211.435},"target_rate":10000,"tag":"c7g-nfsync-r2-L3-pv2-10k","start":1796916800.852849914,"end":1796916865.908970840}

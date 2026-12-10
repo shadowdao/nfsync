@@ -1,0 +1,1 @@
+{"achieved_rate":9999.989911811354,"addr":"10.77.1.214:8444","conns":100,"errors":null,"failed":0,"mode":"lat","proxy_header":true,"rtt":{"max_us":17964.781,"n":600008,"p50_us":595.257,"p90_us":813.013,"p999_us":6563.221,"p99_us":1092.843},"target_rate":10000,"tag":"t4g-nfsync-r2-L3-lists-10k","start":1796916846.675400699,"end":1796916911.745756196}

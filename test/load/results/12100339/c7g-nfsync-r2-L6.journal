@@ -1,0 +1,65 @@
+1796918162.772632 ip-10-77-4-97.ec2.internal nfsync[68145]: gc 8 @15.692s 0%: 0.097+2.6+0.004 ms clock, 0.19+0.056/1.3/0+0.009 ms cpu, 8->8->3 MB, 9 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918164.334919 ip-10-77-4-97.ec2.internal nfsync[68145]: gc 9 @17.255s 0%: 0.17+1.9+0.011 ms clock, 0.35+0.034/0.69/0.67+0.023 ms cpu, 6->6->3 MB, 8 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918165.899785 ip-10-77-4-97.ec2.internal nfsync[68145]: gc 10 @18.821s 0%: 0.031+0.90+0.034 ms clock, 0.063+0/0.42/1.0+0.068 ms cpu, 6->6->3 MB, 8 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918167.461348 ip-10-77-4-97.ec2.internal nfsync[68145]: gc 11 @20.381s 0%: 0.12+1.6+0.056 ms clock, 0.24+0.027/0.93/1.0+0.11 ms cpu, 6->6->3 MB, 8 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918169.052239 ip-10-77-4-97.ec2.internal nfsync[68145]: gc 12 @21.971s 0%: 0.074+3.6+0.004 ms clock, 0.14+0.046/1.5/0.21+0.009 ms cpu, 6->6->3 MB, 8 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918170.602599 ip-10-77-4-97.ec2.internal nfsync[68145]: gc 13 @23.523s 0%: 0.095+1.8+0.004 ms clock, 0.19+0.061/1.1/0.28+0.008 ms cpu, 6->7->3 MB, 8 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918172.173151 ip-10-77-4-97.ec2.internal nfsync[68145]: gc 14 @25.092s 0%: 0.071+3.1+0.015 ms clock, 0.14+0.062/1.3/0.57+0.031 ms cpu, 6->6->3 MB, 8 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918173.761896 ip-10-77-4-97.ec2.internal nfsync[68145]: gc 15 @26.682s 0%: 0.079+2.2+0.027 ms clock, 0.15+0.064/0.67/0.73+0.054 ms cpu, 6->6->3 MB, 8 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918175.306238 ip-10-77-4-97.ec2.internal nfsync[68145]: gc 16 @28.226s 0%: 0.040+2.6+0.025 ms clock, 0.080+0.077/1.3/0.46+0.050 ms cpu, 6->6->3 MB, 8 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918176.934248 ip-10-77-4-97.ec2.internal nfsync[68145]: gc 17 @29.855s 0%: 0.16+1.5+0.022 ms clock, 0.32+0.028/0.84/0.72+0.044 ms cpu, 7->7->3 MB, 8 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918178.488662 ip-10-77-4-97.ec2.internal nfsync[68145]: gc 18 @31.409s 0%: 0.12+2.1+0.003 ms clock, 0.25+0.050/1.2/0.38+0.007 ms cpu, 7->7->3 MB, 8 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918180.061180 ip-10-77-4-97.ec2.internal nfsync[68145]: gc 19 @32.981s 0%: 0.026+2.3+0.004 ms clock, 0.053+0.052/0.85/0.82+0.008 ms cpu, 7->7->3 MB, 8 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918181.647685 ip-10-77-4-97.ec2.internal nfsync[68145]: gc 20 @34.509s 0%: 0.35+58+0.045 ms clock, 0.71+0/1.3/0+0.091 ms cpu, 7->7->4 MB, 8 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918182.038919 ip-10-77-4-97.ec2.internal nfsync[68145]: gc 21 @34.956s 0%: 0.15+4.6+0.024 ms clock, 0.30+3.3/0.073/0+0.049 ms cpu, 8->8->8 MB, 8 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918182.348161 ip-10-77-4-97.ec2.internal systemd[1]: Reloading nfsync-proxy.service - nfsync proxy (TCP forwarding for nfsync proxy mode)...
+1796918182.475877 ip-10-77-4-97.ec2.internal nfsync[68391]: gc 1 @0.013s 9%: 1.1+7.5+0.008 ms clock, 2.2+0.27/3.5/0.18+0.016 ms cpu, 3->3->2 MB, 4 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918182.484958 ip-10-77-4-97.ec2.internal nfsync[68391]: gc 2 @0.034s 6%: 0.43+4.8+0.004 ms clock, 0.86+0.15/0.66/0.76+0.009 ms cpu, 5->5->3 MB, 6 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918182.508231 ip-10-77-4-97.ec2.internal nfsync[68391]: gc 3 @0.058s 4%: 0.17+4.9+0.004 ms clock, 0.35+0/0.69/0.56+0.009 ms cpu, 7->7->5 MB, 7 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918182.539379 ip-10-77-4-97.ec2.internal nfsync[68391]: gc 4 @0.087s 3%: 0.23+3.8+0.018 ms clock, 0.47+0/0.55/4.4+0.037 ms cpu, 10->10->5 MB, 10 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918182.557567 ip-10-77-4-97.ec2.internal nfsync[68391]: gc 5 @0.109s 4%: 1.0+2.9+0.004 ms clock, 2.1+1.5/1.0/0.37+0.008 ms cpu, 11->11->7 MB, 11 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918182.598722 ip-10-77-4-97.ec2.internal nfsync[68391]: gc 6 @0.147s 3%: 1.8+4.2+0.004 ms clock, 3.6+1.8/0.34/3.2+0.008 ms cpu, 14->14->4 MB, 14 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918182.608587 ip-10-77-4-97.ec2.internal nfsync[68391]: gc 7 @0.155s 6%: 3.0+6.0+0.004 ms clock, 6.0+2.9/1.2/0+0.009 ms cpu, 10->10->5 MB, 10 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918182.623399 ip-10-77-4-97.ec2.internal nfsync[68391]: {"time":"2026-12-10T15:56:22.623326405Z","level":"INFO","msg":"proxy config applied","event":"proxy_config","result":"applied","hash":"6c7c6020e6ad","version":141,"listeners":4}
+1796918182.624195 ip-10-77-4-97.ec2.internal systemd[1]: nfsync-proxy.service: Supervising process 68391 which is not our child. We'll most likely not notice when it exits.
+1796918182.624965 ip-10-77-4-97.ec2.internal nfsync[68391]: {"time":"2026-12-10T15:56:22.624946528Z","level":"INFO","msg":"proxy upgraded; this process now serves","event":"proxy_upgrade","pid":68391,"version":"dev"}
+1796918182.626600 ip-10-77-4-97.ec2.internal nfsync[68145]: {"time":"2026-12-10T15:56:22.626560745Z","level":"INFO","msg":"proxy upgrade done; draining this process","event":"proxy_upgrade","result":"handed_over","new_pid":68391,"drain_timeout":"1h0m0s"}
+1796918182.630537 ip-10-77-4-97.ec2.internal nfsync[68351]: proxy upgraded: pid 68145 -> 68391 (version dev)
+1796918182.635604 ip-10-77-4-97.ec2.internal systemd[1]: Reloaded nfsync-proxy.service - nfsync proxy (TCP forwarding for nfsync proxy mode).
+1796918182.985898 ip-10-77-4-97.ec2.internal nfsync[68391]: gc 8 @0.540s 2%: 0.11+2.0+0.004 ms clock, 0.22+0.065/1.1/0.70+0.008 ms cpu, 10->10->4 MB, 11 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918185.490642 ip-10-77-4-97.ec2.internal nfsync[68391]: gc 9 @3.044s 0%: 0.10+2.7+0.003 ms clock, 0.20+0/1.1/0.65+0.007 ms cpu, 9->9->4 MB, 9 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918187.974914 ip-10-77-4-97.ec2.internal nfsync[68391]: gc 10 @5.530s 0%: 0.14+1.1+0.003 ms clock, 0.29+0/0.52/1.1+0.007 ms cpu, 9->9->4 MB, 9 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918190.473883 ip-10-77-4-97.ec2.internal nfsync[68391]: gc 11 @8.028s 0%: 0.11+2.2+0.003 ms clock, 0.23+0.068/1.2/0.46+0.007 ms cpu, 9->9->4 MB, 9 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918192.988715 ip-10-77-4-97.ec2.internal nfsync[68391]: gc 12 @10.542s 0%: 0.087+3.1+0.004 ms clock, 0.17+0.10/1.1/1.1+0.008 ms cpu, 9->9->4 MB, 9 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918195.506120 ip-10-77-4-97.ec2.internal nfsync[68391]: gc 13 @13.060s 0%: 0.068+2.2+0.003 ms clock, 0.13+0.073/1.3/0.48+0.007 ms cpu, 9->9->4 MB, 9 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918198.024622 ip-10-77-4-97.ec2.internal nfsync[68391]: gc 14 @15.579s 0%: 0.070+2.0+0.017 ms clock, 0.14+0.077/1.1/1.2+0.035 ms cpu, 9->9->4 MB, 9 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918200.540741 ip-10-77-4-97.ec2.internal nfsync[68391]: gc 15 @18.094s 0%: 0.066+2.5+0.052 ms clock, 0.13+0.063/1.1/0.84+0.10 ms cpu, 9->9->4 MB, 9 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918203.072878 ip-10-77-4-97.ec2.internal nfsync[68391]: gc 16 @20.626s 0%: 0.075+2.8+0.004 ms clock, 0.15+0/1.3/0.89+0.009 ms cpu, 9->9->4 MB, 9 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918205.594030 ip-10-77-4-97.ec2.internal nfsync[68391]: gc 17 @23.145s 0%: 0.054+5.2+0.004 ms clock, 0.10+0.064/1.9/0.27+0.009 ms cpu, 9->9->4 MB, 9 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918206.806171 ip-10-77-4-97.ec2.internal systemd[1]: Reloading nfsync-proxy.service - nfsync proxy (TCP forwarding for nfsync proxy mode)...
+1796918206.848649 ip-10-77-4-97.ec2.internal nfsync[68552]: gc 1 @0.003s 6%: 0.27+0.82+0.006 ms clock, 0.55+0.42/0.13/0.25+0.013 ms cpu, 3->3->2 MB, 4 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918206.853731 ip-10-77-4-97.ec2.internal nfsync[68552]: gc 2 @0.007s 4%: 0.028+2.1+0.003 ms clock, 0.056+0.046/0.28/2.0+0.007 ms cpu, 5->5->3 MB, 6 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918206.868822 ip-10-77-4-97.ec2.internal nfsync[68552]: gc 3 @0.022s 3%: 0.30+2.8+0.052 ms clock, 0.61+0/0.74/0.43+0.10 ms cpu, 7->7->5 MB, 7 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918206.884030 ip-10-77-4-97.ec2.internal nfsync[68552]: gc 4 @0.036s 4%: 0.18+1.8+0.004 ms clock, 0.36+0.15/1.5/1.2+0.008 ms cpu, 10->10->5 MB, 10 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918206.896240 ip-10-77-4-97.ec2.internal nfsync[68552]: gc 5 @0.048s 5%: 0.29+3.2+0.005 ms clock, 0.58+1.0/1.2/0.26+0.010 ms cpu, 11->11->7 MB, 11 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918206.915313 ip-10-77-4-97.ec2.internal nfsync[68552]: gc 6 @0.069s 5%: 0.034+2.6+0.003 ms clock, 0.069+0.44/1.3/1.7+0.007 ms cpu, 15->15->4 MB, 15 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918206.921216 ip-10-77-4-97.ec2.internal nfsync[68552]: gc 7 @0.074s 6%: 0.076+3.8+0.067 ms clock, 0.15+0.11/1.7/0.96+0.13 ms cpu, 9->10->6 MB, 9 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918206.922255 ip-10-77-4-97.ec2.internal nfsync[68552]: {"time":"2026-12-10T15:56:46.922138086Z","level":"INFO","msg":"proxy config applied","event":"proxy_config","result":"applied","hash":"6c7c6020e6ad","version":141,"listeners":4}
+1796918206.923564 ip-10-77-4-97.ec2.internal nfsync[68391]: {"time":"2026-12-10T15:56:46.923234783Z","level":"INFO","msg":"proxy upgrade done; draining this process","event":"proxy_upgrade","result":"handed_over","new_pid":68552,"drain_timeout":"1h0m0s"}
+1796918206.923447 ip-10-77-4-97.ec2.internal systemd[1]: nfsync-proxy.service: Supervising process 68552 which is not our child. We'll most likely not notice when it exits.
+1796918206.923889 ip-10-77-4-97.ec2.internal nfsync[68552]: {"time":"2026-12-10T15:56:46.923227897Z","level":"INFO","msg":"proxy upgraded; this process now serves","event":"proxy_upgrade","pid":68552,"version":"dev"}
+1796918207.041682 ip-10-77-4-97.ec2.internal nfsync[68547]: proxy upgraded: pid 68391 -> 68552 (version dev)
+1796918207.043580 ip-10-77-4-97.ec2.internal systemd[1]: Reloaded nfsync-proxy.service - nfsync proxy (TCP forwarding for nfsync proxy mode).
+1796918208.633374 ip-10-77-4-97.ec2.internal nfsync[68552]: gc 8 @1.788s 0%: 0.11+1.7+0.003 ms clock, 0.23+0.058/0.68/0.95+0.007 ms cpu, 12->12->3 MB, 13 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918210.439174 ip-10-77-4-97.ec2.internal nfsync[68552]: gc 9 @3.593s 0%: 0.045+2.4+0.036 ms clock, 0.091+0.056/0.86/1.1+0.073 ms cpu, 7->7->3 MB, 8 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918212.267961 ip-10-77-4-97.ec2.internal nfsync[68552]: gc 10 @5.422s 0%: 0.092+2.5+0.004 ms clock, 0.18+0/1.4/0.40+0.008 ms cpu, 7->7->3 MB, 8 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918214.069838 ip-10-77-4-97.ec2.internal nfsync[68552]: gc 11 @7.224s 0%: 0.097+2.1+0.004 ms clock, 0.19+0.074/1.0/0.56+0.008 ms cpu, 7->7->4 MB, 8 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918215.871620 ip-10-77-4-97.ec2.internal nfsync[68552]: gc 12 @9.025s 0%: 0.11+3.1+0.039 ms clock, 0.22+0.073/1.4/0.44+0.079 ms cpu, 7->7->4 MB, 8 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918217.680903 ip-10-77-4-97.ec2.internal nfsync[68552]: gc 13 @10.831s 0%: 0.27+5.8+0.037 ms clock, 0.55+0/1.8/2.2+0.075 ms cpu, 7->7->4 MB, 8 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918219.505369 ip-10-77-4-97.ec2.internal nfsync[68552]: gc 14 @12.659s 0%: 0.17+2.4+0.065 ms clock, 0.35+0.030/1.0/0.64+0.13 ms cpu, 7->7->4 MB, 8 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918221.308145 ip-10-77-4-97.ec2.internal nfsync[68552]: gc 15 @14.461s 0%: 0.084+3.6+0.003 ms clock, 0.16+0.052/1.6/0+0.007 ms cpu, 7->7->4 MB, 8 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918223.128997 ip-10-77-4-97.ec2.internal nfsync[68552]: gc 16 @16.284s 0%: 0.076+1.3+0.004 ms clock, 0.15+0.058/0.64/0.79+0.008 ms cpu, 7->7->4 MB, 8 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918224.947473 ip-10-77-4-97.ec2.internal nfsync[68552]: gc 17 @18.101s 0%: 0.084+3.0+0.004 ms clock, 0.16+0.078/1.7/0+0.008 ms cpu, 7->7->4 MB, 8 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918226.794997 ip-10-77-4-97.ec2.internal nfsync[68552]: gc 18 @19.949s 0%: 0.12+2.3+0.003 ms clock, 0.25+0.046/0.74/0.98+0.007 ms cpu, 7->7->4 MB, 8 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918228.607933 ip-10-77-4-97.ec2.internal nfsync[68552]: gc 19 @21.762s 0%: 0.11+2.1+0.047 ms clock, 0.23+0.072/1.0/1.0+0.095 ms cpu, 7->7->4 MB, 8 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796918230.419764 ip-10-77-4-97.ec2.internal nfsync[68552]: gc 20 @23.574s 0%: 0.090+2.0+0.004 ms clock, 0.18+0.052/1.0/0.54+0.009 ms cpu, 7->7->4 MB, 8 MB goal, 0 MB stacks, 0 MB globals, 2 P

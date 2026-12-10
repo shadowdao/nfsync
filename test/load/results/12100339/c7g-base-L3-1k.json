@@ -1,0 +1,1 @@
+{"achieved_rate":1000.030195571923,"addr":"10.77.3.244:9000","conns":100,"errors":null,"failed":0,"mode":"lat","proxy_header":false,"rtt":{"max_us":599.985,"n":60002,"p50_us":61.647,"p90_us":72.233,"p999_us":223.859,"p99_us":131.259},"target_rate":1000,"tag":"c7g-base-L3-1k","start":1796885538.574176800,"end":1796885603.593368096}

@@ -1,0 +1,9 @@
+1796916478.316432 ip-10-77-4-97.ec2.internal nfsync[58158]: gc 738 @621.743s 0%: 0.071+4.7+0.042 ms clock, 0.14+0/0.54/4.0+0.084 ms cpu, 16->16->7 MB, 16 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796916598.316333 ip-10-77-4-97.ec2.internal nfsync[58158]: GC forced
+1796916598.319613 ip-10-77-4-97.ec2.internal nfsync[58158]: gc 739 @741.748s 0%: 0.038+2.5+0.004 ms clock, 0.077+0/1.0/1.8+0.008 ms cpu, 9->9->7 MB, 15 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796916718.328596 ip-10-77-4-97.ec2.internal nfsync[58158]: GC forced
+1796916718.330967 ip-10-77-4-97.ec2.internal nfsync[58158]: gc 740 @861.760s 0%: 0.039+2.2+0.004 ms clock, 0.079+0/0.88/1.9+0.009 ms cpu, 8->8->7 MB, 15 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796916838.330951 ip-10-77-4-97.ec2.internal nfsync[58158]: GC forced
+1796916838.333544 ip-10-77-4-97.ec2.internal nfsync[58158]: gc 741 @981.762s 0%: 0.037+2.4+0.004 ms clock, 0.074+0/1.1/1.7+0.008 ms cpu, 8->8->7 MB, 15 MB goal, 0 MB stacks, 0 MB globals, 2 P
+1796916958.337750 ip-10-77-4-97.ec2.internal nfsync[58158]: GC forced
+1796916958.340293 ip-10-77-4-97.ec2.internal nfsync[58158]: gc 742 @1101.769s 0%: 0.039+2.4+0.016 ms clock, 0.079+0/0.60/2.2+0.033 ms cpu, 8->8->7 MB, 15 MB goal, 0 MB stacks, 0 MB globals, 2 P

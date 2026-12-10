@@ -1,0 +1,1 @@
+{"achieved_rate":1000.0116949585234,"addr":"10.77.10.226:9000","conns":100,"errors":null,"failed":0,"mode":"lat","proxy_header":false,"rtt":{"max_us":741.777,"n":60001,"p50_us":192.354,"p90_us":212.184,"p999_us":312.917,"p99_us":245.32},"target_rate":1000,"tag":"t4g-base-L3-1k","start":1796885538.510473832,"end":1796885603.543468079}

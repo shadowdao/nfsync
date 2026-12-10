@@ -1,0 +1,1 @@
+{"active":1000,"addr":"10.77.4.97:8444","conns":10000,"errors":null,"failed":0,"lost":0,"mode":"hold","open_seconds":5.100594469,"peak_open":10000,"proxy_header":true,"rtt":{"max_us":84200.074,"n":1234200,"p50_us":394.292,"p90_us":608.415,"p999_us":2654.482,"p99_us":1332.447},"tag":"c7g-haproxy-r1-L7-hold","start":1796914611.448841659,"end":1796915846.668482488}

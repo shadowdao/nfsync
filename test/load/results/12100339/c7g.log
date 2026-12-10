@@ -1,0 +1,71 @@
+06:52:16 [c7g] proxy 10.77.4.97 backend 10.77.3.244 nlb nfsync-lt-12100339-c7g-0aadd076fb5bcd55.elb.us-east-1.amazonaws.com
+{"achieved_rate":1000.030195571923,"addr":"10.77.3.244:9000","conns":100,"errors":null,"failed":0,"mode":"lat","proxy_header":false,"rtt":{"max_us":599.985,"n":60002,"p50_us":61.647,"p90_us":72.233,"p999_us":223.859,"p99_us":131.259},"target_rate":1000,"tag":"c7g-base-L3-1k","start":1796885538.574176800,"end":1796885603.593368096}
+
+{"achieved_rate":10000.01696188742,"addr":"10.77.3.244:9000","conns":100,"errors":null,"failed":0,"mode":"lat","proxy_header":false,"rtt":{"max_us":961.579,"n":600005,"p50_us":85.076,"p90_us":120.768,"p999_us":322.568,"p99_us":167.193},"target_rate":10000,"tag":"c7g-base-L3-10k","start":1796885607.641504768,"end":1796885672.697480922}
+
+{"gbps":14.893562741781606,"retransmits":0}
+
+06:55:38 [c7g] haproxy round 1: L1
+engine haproxy up: pids 2834 2836 
+
+
+{"target_rate":2000,"achieved_rate":1999.804821342623,"error_pct":0,"p99_ms":0.6445890000000001}
+{"target_rate":5000,"achieved_rate":4999.995241671195,"error_pct":0,"p99_ms":0.757178}
+{"target_rate":10000,"achieved_rate":9998.862374087044,"error_pct":0,"p99_ms":0.932404}
+{"target_rate":15000,"achieved_rate":14998.253029005911,"error_pct":0,"p99_ms":93.49423399999999}
+{"target_rate":20000,"achieved_rate":19998.700628460076,"error_pct":0,"p99_ms":1.3775050000000002}
+{"target_rate":25000,"achieved_rate":24999.996290000552,"error_pct":0,"p99_ms":1.6702329999999999}
+{"target_rate":30000,"achieved_rate":29998.01289714568,"error_pct":0,"p99_ms":294.290555}
+{"target_rate":35000,"achieved_rate":34881.80301083113,"error_pct":0.3310677984181893,"p99_ms":509.938873}
+
+{"target_rate":2000,"achieved_rate":1999.7771306451964,"error_pct":0,"p99_ms":0.678975}
+{"target_rate":5000,"achieved_rate":4999.937397949108,"error_pct":0,"p99_ms":0.810509}
+{"target_rate":10000,"achieved_rate":9998.657227464499,"error_pct":0,"p99_ms":1.004972}
+{"target_rate":15000,"achieved_rate":14998.98337812662,"error_pct":0,"p99_ms":1.246638}
+{"target_rate":20000,"achieved_rate":19997.45769769777,"error_pct":0,"p99_ms":1.506616}
+{"target_rate":25000,"achieved_rate":24998.396318569503,"error_pct":0,"p99_ms":2.523275}
+{"target_rate":30000,"achieved_rate":29997.986867740696,"error_pct":0.00022223703802475722,"p99_ms":458.076205}
+{"target_rate":35000,"achieved_rate":32261.878126143092,"error_pct":7.821127959756267,"p99_ms":648.807325}
+
+{"target_rate":2000,"achieved_rate":1999.9827064593242,"error_pct":0,"p99_ms":0.653128}
+{"target_rate":5000,"achieved_rate":4999.862433783131,"error_pct":0,"p99_ms":0.767363}
+{"target_rate":10000,"achieved_rate":9999.857698127626,"error_pct":0,"p99_ms":0.9579829999999999}
+{"target_rate":15000,"achieved_rate":14998.002088933545,"error_pct":0,"p99_ms":1.221396}
+{"target_rate":20000,"achieved_rate":19997.40819643985,"error_pct":0,"p99_ms":1.509961}
+{"target_rate":25000,"achieved_rate":24999.935479295855,"error_pct":0,"p99_ms":1.9683730000000002}
+{"target_rate":30000,"achieved_rate":29998.10922998392,"error_pct":0,"p99_ms":393.73570400000006}
+{"target_rate":35000,"achieved_rate":33757.47476457963,"error_pct":3.5495170485389553,"p99_ms":635.9114930000001}
+
+{"target_rate":2000,"achieved_rate":1053.197240201952,"error_pct":47.334733473347335,"p99_ms":1990.861441}
+
+
+07:04:42 [c7g] haproxy: L2, L3
+
+{"gbps":12.36151515367559,"retransmits":234750}
+
+{"achieved_rate":1000.0110643546815,"addr":"10.77.4.97:8443","conns":100,"errors":null,"failed":0,"mode":"lat","proxy_header":false,"rtt":{"max_us":1004.192,"n":60001,"p50_us":116.929,"p90_us":152.276,"p999_us":404.391,"p99_us":203.504},"target_rate":1000,"tag":"c7g-haproxy-r1-L3-plain-1k","start":1796886351.259325525,"end":1796886416.277950655}
+
+{"achieved_rate":10000.001055829925,"addr":"10.77.4.97:8443","conns":100,"errors":null,"failed":0,"mode":"lat","proxy_header":false,"rtt":{"max_us":1610.793,"n":600002,"p50_us":129.627,"p90_us":179.491,"p999_us":382.251,"p99_us":209.88},"target_rate":10000,"tag":"c7g-haproxy-r1-L3-plain-10k","start":1796886423.185803061,"end":1796886488.241160771}
+
+{"achieved_rate":1000.0030133255248,"addr":"10.77.4.97:8444","conns":100,"errors":null,"failed":0,"mode":"lat","proxy_header":true,"rtt":{"max_us":1288.31,"n":60001,"p50_us":115.538,"p90_us":152.38,"p999_us":350.762,"p99_us":197.205},"target_rate":1000,"tag":"c7g-haproxy-r1-L3-lists-1k","start":1796886494.912600062,"end":1796886559.932897872}
+
+{"achieved_rate":9999.999045003275,"addr":"10.77.4.97:8444","conns":100,"errors":null,"failed":0,"mode":"lat","proxy_header":true,"rtt":{"max_us":4888.209,"n":600002,"p50_us":135.557,"p90_us":182.895,"p999_us":367.207,"p99_us":212.777},"target_rate":10000,"tag":"c7g-haproxy-r1-L3-lists-10k","start":1796886566.655513691,"end":1796886631.713010045}
+
+{"achieved_rate":10000.016188805577,"addr":"10.77.4.97:8445","conns":100,"errors":null,"failed":0,"mode":"lat","proxy_header":false,"rtt":{"max_us":3034.085,"n":600002,"p50_us":134.866,"p90_us":159.769,"p999_us":348.833,"p99_us":202.747},"target_rate":10000,"tag":"c7g-haproxy-r1-L3-pv2-10k","start":1796886638.026009764,"end":1796886703.081240243}
+
+{"achieved_rate":999.9816857020863,"addr":"nfsync-lt-12100339-c7g-0aadd076fb5bcd55.elb.us-east-1.amazonaws.com:8443","conns":100,"errors":null,"failed":0,"mode":"lat","proxy_header":false,"rtt":{"max_us":2361.978,"n":60000,"p50_us":539.38,"p90_us":622.134,"p999_us":872.587,"p99_us":707.491},"target_rate":1000,"tag":"c7g-haproxy-r1-L3-nlb-1k","start":1796886708.434280608,"end":1796886773.600693194}
+
+{"achieved_rate":9999.991275776061,"addr":"nfsync-lt-12100339-c7g-0aadd076fb5bcd55.elb.us-east-1.amazonaws.com:8443","conns":100,"errors":null,"failed":0,"mode":"lat","proxy_header":false,"rtt":{"max_us":9415.311,"n":600007,"p50_us":545.774,"p90_us":640.247,"p999_us":850.022,"p99_us":726.521},"target_rate":10000,"tag":"c7g-haproxy-r1-L3-nlb-10k","start":1796886778.445619516,"end":1796886843.653545750}
+
+
+07:14:12 [c7g] haproxy: L4, L5
+engine haproxy up: pids 8850 8852 
+
+
+{"achieved_rate":1000.0100250000846,"addr":"10.77.4.97:8444","conns":100,"errors":null,"failed":0,"mode":"lat","proxy_header":true,"rtt":{"max_us":230124.268,"n":60001,"p50_us":124.407,"p90_us":162.713,"p999_us":2442.854,"p99_us":310.763},"target_rate":1000,"tag":"c7g-haproxy-r1-L4-lat","start":1796886932.316281012,"end":1796886997.580686281}
+
+
+{"achieved_rate":1000.0019784376069,"addr":"10.77.4.97:8444","conns":100,"errors":null,"failed":0,"mode":"lat","proxy_header":true,"rtt":{"max_us":223229.702,"n":60001,"p50_us":127.2,"p90_us":167.37,"p999_us":2836.257,"p99_us":425.499},"target_rate":1000,"tag":"c7g-haproxy-r1-L5-lat","start":1796887338.523180885,"end":1796887403.784514765}
+
+
+aws: [ERROR]: An error occurred (ExpiredTokenException) when calling the SendCommand operation: The security token included in the request is expired

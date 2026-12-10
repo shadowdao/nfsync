@@ -1,0 +1,1 @@
+{"achieved_rate":1000.0018594558001,"addr":"10.77.4.97:8443","conns":100,"errors":null,"failed":0,"mode":"lat","proxy_header":false,"rtt":{"max_us":1167.258,"n":60001,"p50_us":116.238,"p90_us":153.107,"p999_us":364.638,"p99_us":202.903},"target_rate":1000,"tag":"c7g-haproxy-r1-L3-plain-1k","start":1796912876.244133737,"end":1796912941.264783669}

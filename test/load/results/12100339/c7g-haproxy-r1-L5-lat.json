@@ -1,0 +1,1 @@
+{"achieved_rate":1000.0204696366901,"addr":"10.77.4.97:8444","conns":100,"errors":null,"failed":0,"mode":"lat","proxy_header":true,"rtt":{"max_us":229242.056,"n":60002,"p50_us":127.664,"p90_us":167.538,"p999_us":2417.598,"p99_us":403.778},"target_rate":1000,"tag":"c7g-haproxy-r1-L5-lat","start":1796913851.089334620,"end":1796913916.359586329}

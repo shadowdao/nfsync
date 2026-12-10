@@ -1,0 +1,596 @@
+1796913816.866253 ip-10-77-4-97.ec2.internal systemd[1]: Reloading haproxy-lt.service - HAProxy (nfsync load test)...
+1796913816.997635 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Reloading HAProxy
+1796913817.003112 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Initializing new worker (49280)
+1796913817.095411 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Loading success.
+1796913817.095485 ip-10-77-4-97.ec2.internal haproxy[46381]: [WARNING]  (46381) : Proxy plain stopped (cumulated conns: FE: 183, BE: 0).
+1796913817.095485 ip-10-77-4-97.ec2.internal haproxy[46381]: [WARNING]  (46381) : Proxy lists stopped (cumulated conns: FE: 50150, BE: 0).
+1796913817.095485 ip-10-77-4-97.ec2.internal haproxy[46381]: [WARNING]  (46381) : Proxy pv2 stopped (cumulated conns: FE: 50, BE: 0).
+1796913817.095485 ip-10-77-4-97.ec2.internal haproxy[46381]: [WARNING]  (46381) : Proxy iperf stopped (cumulated conns: FE: 0, BE: 0).
+1796913817.095485 ip-10-77-4-97.ec2.internal haproxy[46381]: [WARNING]  (46381) : Proxy echo stopped (cumulated conns: FE: 0, BE: 50333).
+1796913817.095485 ip-10-77-4-97.ec2.internal haproxy[46381]: [WARNING]  (46381) : Proxy echo-pv2 stopped (cumulated conns: FE: 0, BE: 50).
+1796913817.095485 ip-10-77-4-97.ec2.internal haproxy[46381]: [WARNING]  (46381) : Proxy iperf3 stopped (cumulated conns: FE: 0, BE: 0).
+1796913817.095450 ip-10-77-4-97.ec2.internal systemd[1]: Reloaded haproxy-lt.service - HAProxy (nfsync load test).
+1796913827.216026 ip-10-77-4-97.ec2.internal systemd[1]: Reloading haproxy-lt.service - HAProxy (nfsync load test)...
+1796913827.337621 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Reloading HAProxy
+1796913827.343002 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Initializing new worker (49381)
+1796913827.437895 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Loading success.
+1796913827.438101 ip-10-77-4-97.ec2.internal haproxy[49280]: [WARNING]  (49280) : Proxy plain stopped (cumulated conns: FE: 3, BE: 0).
+1796913827.438101 ip-10-77-4-97.ec2.internal haproxy[49280]: [WARNING]  (49280) : Proxy lists stopped (cumulated conns: FE: 0, BE: 0).
+1796913827.438101 ip-10-77-4-97.ec2.internal haproxy[49280]: [WARNING]  (49280) : Proxy pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796913827.438101 ip-10-77-4-97.ec2.internal haproxy[49280]: [WARNING]  (49280) : Proxy iperf stopped (cumulated conns: FE: 0, BE: 0).
+1796913827.438101 ip-10-77-4-97.ec2.internal haproxy[49280]: [WARNING]  (49280) : Proxy echo stopped (cumulated conns: FE: 0, BE: 3).
+1796913827.438101 ip-10-77-4-97.ec2.internal haproxy[49280]: [WARNING]  (49280) : Proxy echo-pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796913827.438101 ip-10-77-4-97.ec2.internal haproxy[49280]: [WARNING]  (49280) : Proxy iperf3 stopped (cumulated conns: FE: 0, BE: 0).
+1796913827.438023 ip-10-77-4-97.ec2.internal systemd[1]: Reloaded haproxy-lt.service - HAProxy (nfsync load test).
+1796913827.459007 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : haproxy version is 3.2.28-4a1fa39
+1796913827.459007 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : path to executable is /usr/sbin/haproxy
+1796913827.459007 ip-10-77-4-97.ec2.internal haproxy[46379]: [WARNING]  (46379) : Former worker (49280) exited with code 0 (Exit)
+1796913837.576379 ip-10-77-4-97.ec2.internal systemd[1]: Reloading haproxy-lt.service - HAProxy (nfsync load test)...
+1796913837.697729 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Reloading HAProxy
+1796913837.703304 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Initializing new worker (49483)
+1796913837.802893 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Loading success.
+1796913837.802969 ip-10-77-4-97.ec2.internal haproxy[49381]: [WARNING]  (49381) : Proxy plain stopped (cumulated conns: FE: 4, BE: 0).
+1796913837.802969 ip-10-77-4-97.ec2.internal haproxy[49381]: [WARNING]  (49381) : Proxy lists stopped (cumulated conns: FE: 0, BE: 0).
+1796913837.802969 ip-10-77-4-97.ec2.internal haproxy[49381]: [WARNING]  (49381) : Proxy pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796913837.802969 ip-10-77-4-97.ec2.internal haproxy[49381]: [WARNING]  (49381) : Proxy iperf stopped (cumulated conns: FE: 0, BE: 0).
+1796913837.802969 ip-10-77-4-97.ec2.internal haproxy[49381]: [WARNING]  (49381) : Proxy echo stopped (cumulated conns: FE: 0, BE: 4).
+1796913837.802969 ip-10-77-4-97.ec2.internal haproxy[49381]: [WARNING]  (49381) : Proxy echo-pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796913837.802969 ip-10-77-4-97.ec2.internal haproxy[49381]: [WARNING]  (49381) : Proxy iperf3 stopped (cumulated conns: FE: 0, BE: 0).
+1796913837.803068 ip-10-77-4-97.ec2.internal systemd[1]: Reloaded haproxy-lt.service - HAProxy (nfsync load test).
+1796913837.821564 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : haproxy version is 3.2.28-4a1fa39
+1796913837.821564 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : path to executable is /usr/sbin/haproxy
+1796913837.821564 ip-10-77-4-97.ec2.internal haproxy[46379]: [WARNING]  (46379) : Former worker (49381) exited with code 0 (Exit)
+1796913847.916064 ip-10-77-4-97.ec2.internal systemd[1]: Reloading haproxy-lt.service - HAProxy (nfsync load test)...
+1796913848.037540 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Reloading HAProxy
+1796913848.041729 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Initializing new worker (49584)
+1796913848.133150 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Loading success.
+1796913848.133074 ip-10-77-4-97.ec2.internal systemd[1]: Reloaded haproxy-lt.service - HAProxy (nfsync load test).
+1796913848.133296 ip-10-77-4-97.ec2.internal haproxy[49483]: [WARNING]  (49483) : Proxy plain stopped (cumulated conns: FE: 3, BE: 0).
+1796913848.133296 ip-10-77-4-97.ec2.internal haproxy[49483]: [WARNING]  (49483) : Proxy lists stopped (cumulated conns: FE: 0, BE: 0).
+1796913848.133296 ip-10-77-4-97.ec2.internal haproxy[49483]: [WARNING]  (49483) : Proxy pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796913848.133296 ip-10-77-4-97.ec2.internal haproxy[49483]: [WARNING]  (49483) : Proxy iperf stopped (cumulated conns: FE: 0, BE: 0).
+1796913848.133296 ip-10-77-4-97.ec2.internal haproxy[49483]: [WARNING]  (49483) : Proxy echo stopped (cumulated conns: FE: 0, BE: 3).
+1796913848.133296 ip-10-77-4-97.ec2.internal haproxy[49483]: [WARNING]  (49483) : Proxy echo-pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796913848.133296 ip-10-77-4-97.ec2.internal haproxy[49483]: [WARNING]  (49483) : Proxy iperf3 stopped (cumulated conns: FE: 0, BE: 0).
+1796913848.152823 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : haproxy version is 3.2.28-4a1fa39
+1796913848.152823 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : path to executable is /usr/sbin/haproxy
+1796913848.152823 ip-10-77-4-97.ec2.internal haproxy[46379]: [WARNING]  (46379) : Former worker (49483) exited with code 0 (Exit)
+1796913858.246545 ip-10-77-4-97.ec2.internal systemd[1]: Reloading haproxy-lt.service - HAProxy (nfsync load test)...
+1796913858.367524 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Reloading HAProxy
+1796913858.373310 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Initializing new worker (49684)
+1796913858.464449 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Loading success.
+1796913858.464527 ip-10-77-4-97.ec2.internal haproxy[49584]: [WARNING]  (49584) : Proxy plain stopped (cumulated conns: FE: 3, BE: 0).
+1796913858.464527 ip-10-77-4-97.ec2.internal haproxy[49584]: [WARNING]  (49584) : Proxy lists stopped (cumulated conns: FE: 100, BE: 0).
+1796913858.464527 ip-10-77-4-97.ec2.internal haproxy[49584]: [WARNING]  (49584) : Proxy pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796913858.464527 ip-10-77-4-97.ec2.internal haproxy[49584]: [WARNING]  (49584) : Proxy iperf stopped (cumulated conns: FE: 0, BE: 0).
+1796913858.464527 ip-10-77-4-97.ec2.internal haproxy[49584]: [WARNING]  (49584) : Proxy echo stopped (cumulated conns: FE: 0, BE: 103).
+1796913858.464527 ip-10-77-4-97.ec2.internal haproxy[49584]: [WARNING]  (49584) : Proxy echo-pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796913858.464527 ip-10-77-4-97.ec2.internal haproxy[49584]: [WARNING]  (49584) : Proxy iperf3 stopped (cumulated conns: FE: 0, BE: 0).
+1796913858.464991 ip-10-77-4-97.ec2.internal systemd[1]: Reloaded haproxy-lt.service - HAProxy (nfsync load test).
+1796913868.586310 ip-10-77-4-97.ec2.internal systemd[1]: Reloading haproxy-lt.service - HAProxy (nfsync load test)...
+1796913868.717736 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Reloading HAProxy
+1796913868.723515 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Initializing new worker (49803)
+1796913868.818139 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Loading success.
+1796913868.818295 ip-10-77-4-97.ec2.internal haproxy[49684]: [WARNING]  (49684) : Proxy plain stopped (cumulated conns: FE: 3, BE: 0).
+1796913868.818737 ip-10-77-4-97.ec2.internal haproxy[49684]: [WARNING]  (49684) : Proxy lists stopped (cumulated conns: FE: 0, BE: 0).
+1796913868.818737 ip-10-77-4-97.ec2.internal haproxy[49684]: [WARNING]  (49684) : Proxy pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796913868.818737 ip-10-77-4-97.ec2.internal haproxy[49684]: [WARNING]  (49684) : Proxy iperf stopped (cumulated conns: FE: 0, BE: 0).
+1796913868.818737 ip-10-77-4-97.ec2.internal haproxy[49684]: [WARNING]  (49684) : Proxy echo stopped (cumulated conns: FE: 0, BE: 3).
+1796913868.818737 ip-10-77-4-97.ec2.internal haproxy[49684]: [WARNING]  (49684) : Proxy echo-pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796913868.818737 ip-10-77-4-97.ec2.internal haproxy[49684]: [WARNING]  (49684) : Proxy iperf3 stopped (cumulated conns: FE: 0, BE: 0).
+1796913868.819442 ip-10-77-4-97.ec2.internal systemd[1]: Reloaded haproxy-lt.service - HAProxy (nfsync load test).
+1796913868.839394 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : haproxy version is 3.2.28-4a1fa39
+1796913868.839394 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : path to executable is /usr/sbin/haproxy
+1796913868.839394 ip-10-77-4-97.ec2.internal haproxy[46379]: [WARNING]  (46379) : Former worker (49684) exited with code 0 (Exit)
+1796913878.945980 ip-10-77-4-97.ec2.internal systemd[1]: Reloading haproxy-lt.service - HAProxy (nfsync load test)...
+1796913879.067531 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Reloading HAProxy
+1796913879.073257 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Initializing new worker (49934)
+1796913879.166936 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Loading success.
+1796913879.167092 ip-10-77-4-97.ec2.internal haproxy[49803]: [WARNING]  (49803) : Proxy plain stopped (cumulated conns: FE: 3, BE: 0).
+1796913879.167563 ip-10-77-4-97.ec2.internal haproxy[49803]: [WARNING]  (49803) : Proxy lists stopped (cumulated conns: FE: 0, BE: 0).
+1796913879.167563 ip-10-77-4-97.ec2.internal haproxy[49803]: [WARNING]  (49803) : Proxy pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796913879.167563 ip-10-77-4-97.ec2.internal haproxy[49803]: [WARNING]  (49803) : Proxy iperf stopped (cumulated conns: FE: 0, BE: 0).
+1796913879.167563 ip-10-77-4-97.ec2.internal haproxy[49803]: [WARNING]  (49803) : Proxy echo stopped (cumulated conns: FE: 0, BE: 3).
+1796913879.167563 ip-10-77-4-97.ec2.internal haproxy[49803]: [WARNING]  (49803) : Proxy echo-pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796913879.167563 ip-10-77-4-97.ec2.internal haproxy[49803]: [WARNING]  (49803) : Proxy iperf3 stopped (cumulated conns: FE: 0, BE: 0).
+1796913879.168255 ip-10-77-4-97.ec2.internal systemd[1]: Reloaded haproxy-lt.service - HAProxy (nfsync load test).
+1796913879.188662 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : haproxy version is 3.2.28-4a1fa39
+1796913879.188662 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : path to executable is /usr/sbin/haproxy
+1796913879.188662 ip-10-77-4-97.ec2.internal haproxy[46379]: [WARNING]  (46379) : Former worker (49803) exited with code 0 (Exit)
+1796913889.287861 ip-10-77-4-97.ec2.internal systemd[1]: Reloading haproxy-lt.service - HAProxy (nfsync load test)...
+1796913889.428923 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Reloading HAProxy
+1796913889.434711 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Initializing new worker (50112)
+1796913889.530650 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Loading success.
+1796913889.530905 ip-10-77-4-97.ec2.internal haproxy[49934]: [WARNING]  (49934) : Proxy plain stopped (cumulated conns: FE: 3, BE: 0).
+1796913889.530905 ip-10-77-4-97.ec2.internal haproxy[49934]: [WARNING]  (49934) : Proxy lists stopped (cumulated conns: FE: 0, BE: 0).
+1796913889.530905 ip-10-77-4-97.ec2.internal haproxy[49934]: [WARNING]  (49934) : Proxy pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796913889.530905 ip-10-77-4-97.ec2.internal haproxy[49934]: [WARNING]  (49934) : Proxy iperf stopped (cumulated conns: FE: 0, BE: 0).
+1796913889.530905 ip-10-77-4-97.ec2.internal haproxy[49934]: [WARNING]  (49934) : Proxy echo stopped (cumulated conns: FE: 0, BE: 3).
+1796913889.530905 ip-10-77-4-97.ec2.internal haproxy[49934]: [WARNING]  (49934) : Proxy echo-pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796913889.530905 ip-10-77-4-97.ec2.internal haproxy[49934]: [WARNING]  (49934) : Proxy iperf3 stopped (cumulated conns: FE: 0, BE: 0).
+1796913889.531934 ip-10-77-4-97.ec2.internal systemd[1]: Reloaded haproxy-lt.service - HAProxy (nfsync load test).
+1796913889.553399 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : haproxy version is 3.2.28-4a1fa39
+1796913889.553399 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : path to executable is /usr/sbin/haproxy
+1796913889.553399 ip-10-77-4-97.ec2.internal haproxy[46379]: [WARNING]  (46379) : Former worker (49934) exited with code 0 (Exit)
+1796913899.656107 ip-10-77-4-97.ec2.internal systemd[1]: Reloading haproxy-lt.service - HAProxy (nfsync load test)...
+1796913899.787796 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Reloading HAProxy
+1796913899.793642 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Initializing new worker (50231)
+1796913899.893552 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Loading success.
+1796913899.893627 ip-10-77-4-97.ec2.internal haproxy[50112]: [WARNING]  (50112) : Proxy plain stopped (cumulated conns: FE: 3, BE: 0).
+1796913899.893627 ip-10-77-4-97.ec2.internal haproxy[50112]: [WARNING]  (50112) : Proxy lists stopped (cumulated conns: FE: 0, BE: 0).
+1796913899.893627 ip-10-77-4-97.ec2.internal haproxy[50112]: [WARNING]  (50112) : Proxy pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796913899.893880 ip-10-77-4-97.ec2.internal haproxy[50112]: [WARNING]  (50112) : Proxy iperf stopped (cumulated conns: FE: 0, BE: 0).
+1796913899.893880 ip-10-77-4-97.ec2.internal haproxy[50112]: [WARNING]  (50112) : Proxy echo stopped (cumulated conns: FE: 0, BE: 3).
+1796913899.893880 ip-10-77-4-97.ec2.internal haproxy[50112]: [WARNING]  (50112) : Proxy echo-pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796913899.893880 ip-10-77-4-97.ec2.internal haproxy[50112]: [WARNING]  (50112) : Proxy iperf3 stopped (cumulated conns: FE: 0, BE: 0).
+1796913899.894109 ip-10-77-4-97.ec2.internal systemd[1]: Reloaded haproxy-lt.service - HAProxy (nfsync load test).
+1796913899.914396 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : haproxy version is 3.2.28-4a1fa39
+1796913899.914695 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : path to executable is /usr/sbin/haproxy
+1796913899.914736 ip-10-77-4-97.ec2.internal haproxy[46379]: [WARNING]  (46379) : Former worker (50112) exited with code 0 (Exit)
+1796913910.006209 ip-10-77-4-97.ec2.internal systemd[1]: Reloading haproxy-lt.service - HAProxy (nfsync load test)...
+1796913910.137831 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Reloading HAProxy
+1796913910.142161 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Initializing new worker (50351)
+1796913910.238888 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Loading success.
+1796913910.239067 ip-10-77-4-97.ec2.internal systemd[1]: Reloaded haproxy-lt.service - HAProxy (nfsync load test).
+1796913910.241213 ip-10-77-4-97.ec2.internal haproxy[50231]: [WARNING]  (50231) : Proxy plain stopped (cumulated conns: FE: 3, BE: 0).
+1796913910.241213 ip-10-77-4-97.ec2.internal haproxy[50231]: [WARNING]  (50231) : Proxy lists stopped (cumulated conns: FE: 0, BE: 0).
+1796913910.241213 ip-10-77-4-97.ec2.internal haproxy[50231]: [WARNING]  (50231) : Proxy pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796913910.241213 ip-10-77-4-97.ec2.internal haproxy[50231]: [WARNING]  (50231) : Proxy iperf stopped (cumulated conns: FE: 0, BE: 0).
+1796913910.241213 ip-10-77-4-97.ec2.internal haproxy[50231]: [WARNING]  (50231) : Proxy echo stopped (cumulated conns: FE: 0, BE: 3).
+1796913910.241213 ip-10-77-4-97.ec2.internal haproxy[50231]: [WARNING]  (50231) : Proxy echo-pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796913910.241213 ip-10-77-4-97.ec2.internal haproxy[50231]: [WARNING]  (50231) : Proxy iperf3 stopped (cumulated conns: FE: 0, BE: 0).
+1796913910.262155 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : haproxy version is 3.2.28-4a1fa39
+1796913910.262155 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : path to executable is /usr/sbin/haproxy
+1796913910.262155 ip-10-77-4-97.ec2.internal haproxy[46379]: [WARNING]  (46379) : Former worker (50231) exited with code 0 (Exit)
+1796913916.377040 ip-10-77-4-97.ec2.internal haproxy[46379]: [WARNING]  (46379) : Former worker (49584) exited with code 0 (Exit)
+1796913920.365963 ip-10-77-4-97.ec2.internal systemd[1]: Reloading haproxy-lt.service - HAProxy (nfsync load test)...
+1796913920.487731 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Reloading HAProxy
+1796913920.491959 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Initializing new worker (50462)
+1796913920.587244 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Loading success.
+1796913920.587476 ip-10-77-4-97.ec2.internal haproxy[50351]: [WARNING]  (50351) : Proxy plain stopped (cumulated conns: FE: 3, BE: 0).
+1796913920.587476 ip-10-77-4-97.ec2.internal haproxy[50351]: [WARNING]  (50351) : Proxy lists stopped (cumulated conns: FE: 0, BE: 0).
+1796913920.587476 ip-10-77-4-97.ec2.internal haproxy[50351]: [WARNING]  (50351) : Proxy pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796913920.587476 ip-10-77-4-97.ec2.internal haproxy[50351]: [WARNING]  (50351) : Proxy iperf stopped (cumulated conns: FE: 0, BE: 0).
+1796913920.587476 ip-10-77-4-97.ec2.internal haproxy[50351]: [WARNING]  (50351) : Proxy echo stopped (cumulated conns: FE: 0, BE: 3).
+1796913920.587476 ip-10-77-4-97.ec2.internal haproxy[50351]: [WARNING]  (50351) : Proxy echo-pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796913920.587476 ip-10-77-4-97.ec2.internal haproxy[50351]: [WARNING]  (50351) : Proxy iperf3 stopped (cumulated conns: FE: 0, BE: 0).
+1796913920.588030 ip-10-77-4-97.ec2.internal systemd[1]: Reloaded haproxy-lt.service - HAProxy (nfsync load test).
+1796913920.606894 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : haproxy version is 3.2.28-4a1fa39
+1796913920.607220 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : path to executable is /usr/sbin/haproxy
+1796913920.607256 ip-10-77-4-97.ec2.internal haproxy[46379]: [WARNING]  (46379) : Former worker (50351) exited with code 0 (Exit)
+1796913930.695977 ip-10-77-4-97.ec2.internal systemd[1]: Reloading haproxy-lt.service - HAProxy (nfsync load test)...
+1796913930.817581 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Reloading HAProxy
+1796913930.821981 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Initializing new worker (50563)
+1796913930.913926 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Loading success.
+1796913930.914136 ip-10-77-4-97.ec2.internal haproxy[50462]: [WARNING]  (50462) : Proxy plain stopped (cumulated conns: FE: 4, BE: 0).
+1796913930.914136 ip-10-77-4-97.ec2.internal haproxy[50462]: [WARNING]  (50462) : Proxy lists stopped (cumulated conns: FE: 0, BE: 0).
+1796913930.914136 ip-10-77-4-97.ec2.internal haproxy[50462]: [WARNING]  (50462) : Proxy pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796913930.914136 ip-10-77-4-97.ec2.internal haproxy[50462]: [WARNING]  (50462) : Proxy iperf stopped (cumulated conns: FE: 0, BE: 0).
+1796913930.914136 ip-10-77-4-97.ec2.internal haproxy[50462]: [WARNING]  (50462) : Proxy echo stopped (cumulated conns: FE: 0, BE: 4).
+1796913930.914136 ip-10-77-4-97.ec2.internal haproxy[50462]: [WARNING]  (50462) : Proxy echo-pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796913930.914136 ip-10-77-4-97.ec2.internal haproxy[50462]: [WARNING]  (50462) : Proxy iperf3 stopped (cumulated conns: FE: 0, BE: 0).
+1796913930.915236 ip-10-77-4-97.ec2.internal systemd[1]: Reloaded haproxy-lt.service - HAProxy (nfsync load test).
+1796913930.934755 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : haproxy version is 3.2.28-4a1fa39
+1796913930.934755 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : path to executable is /usr/sbin/haproxy
+1796913930.934755 ip-10-77-4-97.ec2.internal haproxy[46379]: [WARNING]  (46379) : Former worker (50462) exited with code 0 (Exit)
+1796913941.036073 ip-10-77-4-97.ec2.internal systemd[1]: Reloading haproxy-lt.service - HAProxy (nfsync load test)...
+1796913941.177535 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Reloading HAProxy
+1796913941.181762 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Initializing new worker (50673)
+1796913941.277135 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Loading success.
+1796913941.277262 ip-10-77-4-97.ec2.internal haproxy[50563]: [WARNING]  (50563) : Proxy plain stopped (cumulated conns: FE: 3, BE: 0).
+1796913941.277690 ip-10-77-4-97.ec2.internal haproxy[50563]: [WARNING]  (50563) : Proxy lists stopped (cumulated conns: FE: 0, BE: 0).
+1796913941.277690 ip-10-77-4-97.ec2.internal haproxy[50563]: [WARNING]  (50563) : Proxy pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796913941.277690 ip-10-77-4-97.ec2.internal haproxy[50563]: [WARNING]  (50563) : Proxy iperf stopped (cumulated conns: FE: 0, BE: 0).
+1796913941.277690 ip-10-77-4-97.ec2.internal haproxy[50563]: [WARNING]  (50563) : Proxy echo stopped (cumulated conns: FE: 0, BE: 3).
+1796913941.277690 ip-10-77-4-97.ec2.internal haproxy[50563]: [WARNING]  (50563) : Proxy echo-pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796913941.277690 ip-10-77-4-97.ec2.internal haproxy[50563]: [WARNING]  (50563) : Proxy iperf3 stopped (cumulated conns: FE: 0, BE: 0).
+1796913941.278436 ip-10-77-4-97.ec2.internal systemd[1]: Reloaded haproxy-lt.service - HAProxy (nfsync load test).
+1796913941.297558 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : haproxy version is 3.2.28-4a1fa39
+1796913941.297558 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : path to executable is /usr/sbin/haproxy
+1796913941.297558 ip-10-77-4-97.ec2.internal haproxy[46379]: [WARNING]  (46379) : Former worker (50563) exited with code 0 (Exit)
+1796913951.386171 ip-10-77-4-97.ec2.internal systemd[1]: Reloading haproxy-lt.service - HAProxy (nfsync load test)...
+1796913951.508078 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Reloading HAProxy
+1796913951.512992 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Initializing new worker (50775)
+1796913951.615479 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Loading success.
+1796913951.615807 ip-10-77-4-97.ec2.internal systemd[1]: Reloaded haproxy-lt.service - HAProxy (nfsync load test).
+1796913951.617340 ip-10-77-4-97.ec2.internal haproxy[50673]: [WARNING]  (50673) : Proxy plain stopped (cumulated conns: FE: 3, BE: 0).
+1796913951.617674 ip-10-77-4-97.ec2.internal haproxy[50673]: [WARNING]  (50673) : Proxy lists stopped (cumulated conns: FE: 0, BE: 0).
+1796913951.617849 ip-10-77-4-97.ec2.internal haproxy[50673]: [WARNING]  (50673) : Proxy pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796913951.618050 ip-10-77-4-97.ec2.internal haproxy[50673]: [WARNING]  (50673) : Proxy iperf stopped (cumulated conns: FE: 0, BE: 0).
+1796913951.618110 ip-10-77-4-97.ec2.internal haproxy[50673]: [WARNING]  (50673) : Proxy echo stopped (cumulated conns: FE: 0, BE: 3).
+1796913951.618141 ip-10-77-4-97.ec2.internal haproxy[50673]: [WARNING]  (50673) : Proxy echo-pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796913951.618173 ip-10-77-4-97.ec2.internal haproxy[50673]: [WARNING]  (50673) : Proxy iperf3 stopped (cumulated conns: FE: 0, BE: 0).
+1796913951.636763 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : haproxy version is 3.2.28-4a1fa39
+1796913951.637007 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : path to executable is /usr/sbin/haproxy
+1796913951.637046 ip-10-77-4-97.ec2.internal haproxy[46379]: [WARNING]  (46379) : Former worker (50673) exited with code 0 (Exit)
+1796913961.726260 ip-10-77-4-97.ec2.internal systemd[1]: Reloading haproxy-lt.service - HAProxy (nfsync load test)...
+1796913961.867581 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Reloading HAProxy
+1796913961.871891 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Initializing new worker (50932)
+1796913961.970837 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Loading success.
+1796913961.970914 ip-10-77-4-97.ec2.internal haproxy[50775]: [WARNING]  (50775) : Proxy plain stopped (cumulated conns: FE: 3, BE: 0).
+1796913961.970914 ip-10-77-4-97.ec2.internal haproxy[50775]: [WARNING]  (50775) : Proxy lists stopped (cumulated conns: FE: 0, BE: 0).
+1796913961.970914 ip-10-77-4-97.ec2.internal haproxy[50775]: [WARNING]  (50775) : Proxy pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796913961.970914 ip-10-77-4-97.ec2.internal haproxy[50775]: [WARNING]  (50775) : Proxy iperf stopped (cumulated conns: FE: 0, BE: 0).
+1796913961.970914 ip-10-77-4-97.ec2.internal haproxy[50775]: [WARNING]  (50775) : Proxy echo stopped (cumulated conns: FE: 0, BE: 3).
+1796913961.970914 ip-10-77-4-97.ec2.internal haproxy[50775]: [WARNING]  (50775) : Proxy echo-pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796913961.970914 ip-10-77-4-97.ec2.internal haproxy[50775]: [WARNING]  (50775) : Proxy iperf3 stopped (cumulated conns: FE: 0, BE: 0).
+1796913961.971001 ip-10-77-4-97.ec2.internal systemd[1]: Reloaded haproxy-lt.service - HAProxy (nfsync load test).
+1796913961.990665 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : haproxy version is 3.2.28-4a1fa39
+1796913961.990665 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : path to executable is /usr/sbin/haproxy
+1796913961.990665 ip-10-77-4-97.ec2.internal haproxy[46379]: [WARNING]  (46379) : Former worker (50775) exited with code 0 (Exit)
+1796913972.076169 ip-10-77-4-97.ec2.internal systemd[1]: Reloading haproxy-lt.service - HAProxy (nfsync load test)...
+1796913972.238108 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Reloading HAProxy
+1796913972.242571 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Initializing new worker (51034)
+1796913972.340898 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Loading success.
+1796913972.341091 ip-10-77-4-97.ec2.internal haproxy[50932]: [WARNING]  (50932) : Proxy plain stopped (cumulated conns: FE: 3, BE: 0).
+1796913972.341091 ip-10-77-4-97.ec2.internal haproxy[50932]: [WARNING]  (50932) : Proxy lists stopped (cumulated conns: FE: 0, BE: 0).
+1796913972.341091 ip-10-77-4-97.ec2.internal haproxy[50932]: [WARNING]  (50932) : Proxy pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796913972.341091 ip-10-77-4-97.ec2.internal haproxy[50932]: [WARNING]  (50932) : Proxy iperf stopped (cumulated conns: FE: 0, BE: 0).
+1796913972.341091 ip-10-77-4-97.ec2.internal haproxy[50932]: [WARNING]  (50932) : Proxy echo stopped (cumulated conns: FE: 0, BE: 3).
+1796913972.341091 ip-10-77-4-97.ec2.internal haproxy[50932]: [WARNING]  (50932) : Proxy echo-pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796913972.341091 ip-10-77-4-97.ec2.internal haproxy[50932]: [WARNING]  (50932) : Proxy iperf3 stopped (cumulated conns: FE: 0, BE: 0).
+1796913972.342151 ip-10-77-4-97.ec2.internal systemd[1]: Reloaded haproxy-lt.service - HAProxy (nfsync load test).
+1796913972.362711 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : haproxy version is 3.2.28-4a1fa39
+1796913972.362711 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : path to executable is /usr/sbin/haproxy
+1796913972.362711 ip-10-77-4-97.ec2.internal haproxy[46379]: [WARNING]  (46379) : Former worker (50932) exited with code 0 (Exit)
+1796913982.457069 ip-10-77-4-97.ec2.internal systemd[1]: Reloading haproxy-lt.service - HAProxy (nfsync load test)...
+1796913982.577798 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Reloading HAProxy
+1796913982.582067 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Initializing new worker (51135)
+1796913982.677078 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Loading success.
+1796913982.677174 ip-10-77-4-97.ec2.internal systemd[1]: Reloaded haproxy-lt.service - HAProxy (nfsync load test).
+1796913982.677373 ip-10-77-4-97.ec2.internal haproxy[51034]: [WARNING]  (51034) : Proxy plain stopped (cumulated conns: FE: 3, BE: 0).
+1796913982.677373 ip-10-77-4-97.ec2.internal haproxy[51034]: [WARNING]  (51034) : Proxy lists stopped (cumulated conns: FE: 0, BE: 0).
+1796913982.677373 ip-10-77-4-97.ec2.internal haproxy[51034]: [WARNING]  (51034) : Proxy pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796913982.677373 ip-10-77-4-97.ec2.internal haproxy[51034]: [WARNING]  (51034) : Proxy iperf stopped (cumulated conns: FE: 0, BE: 0).
+1796913982.677373 ip-10-77-4-97.ec2.internal haproxy[51034]: [WARNING]  (51034) : Proxy echo stopped (cumulated conns: FE: 0, BE: 3).
+1796913982.677373 ip-10-77-4-97.ec2.internal haproxy[51034]: [WARNING]  (51034) : Proxy echo-pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796913982.677373 ip-10-77-4-97.ec2.internal haproxy[51034]: [WARNING]  (51034) : Proxy iperf3 stopped (cumulated conns: FE: 0, BE: 0).
+1796913982.696930 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : haproxy version is 3.2.28-4a1fa39
+1796913982.696930 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : path to executable is /usr/sbin/haproxy
+1796913982.696930 ip-10-77-4-97.ec2.internal haproxy[46379]: [WARNING]  (46379) : Former worker (51034) exited with code 0 (Exit)
+1796913992.786095 ip-10-77-4-97.ec2.internal systemd[1]: Reloading haproxy-lt.service - HAProxy (nfsync load test)...
+1796913992.927581 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Reloading HAProxy
+1796913992.933049 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Initializing new worker (51236)
+1796913993.022915 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Loading success.
+1796913993.023044 ip-10-77-4-97.ec2.internal systemd[1]: Reloaded haproxy-lt.service - HAProxy (nfsync load test).
+1796913993.023208 ip-10-77-4-97.ec2.internal haproxy[51135]: [WARNING]  (51135) : Proxy plain stopped (cumulated conns: FE: 3, BE: 0).
+1796913993.023208 ip-10-77-4-97.ec2.internal haproxy[51135]: [WARNING]  (51135) : Proxy lists stopped (cumulated conns: FE: 0, BE: 0).
+1796913993.023208 ip-10-77-4-97.ec2.internal haproxy[51135]: [WARNING]  (51135) : Proxy pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796913993.023208 ip-10-77-4-97.ec2.internal haproxy[51135]: [WARNING]  (51135) : Proxy iperf stopped (cumulated conns: FE: 0, BE: 0).
+1796913993.023208 ip-10-77-4-97.ec2.internal haproxy[51135]: [WARNING]  (51135) : Proxy echo stopped (cumulated conns: FE: 0, BE: 3).
+1796913993.023208 ip-10-77-4-97.ec2.internal haproxy[51135]: [WARNING]  (51135) : Proxy echo-pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796913993.023208 ip-10-77-4-97.ec2.internal haproxy[51135]: [WARNING]  (51135) : Proxy iperf3 stopped (cumulated conns: FE: 0, BE: 0).
+1796913993.043590 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : haproxy version is 3.2.28-4a1fa39
+1796913993.043590 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : path to executable is /usr/sbin/haproxy
+1796913993.043590 ip-10-77-4-97.ec2.internal haproxy[46379]: [WARNING]  (46379) : Former worker (51135) exited with code 0 (Exit)
+1796914003.146183 ip-10-77-4-97.ec2.internal systemd[1]: Reloading haproxy-lt.service - HAProxy (nfsync load test)...
+1796914003.267888 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Reloading HAProxy
+1796914003.267976 ip-10-77-4-97.ec2.internal systemd[1]: Reloaded haproxy-lt.service - HAProxy (nfsync load test).
+1796914003.273646 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Initializing new worker (51347)
+1796914003.368097 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Loading success.
+1796914003.368225 ip-10-77-4-97.ec2.internal haproxy[51236]: [WARNING]  (51236) : Proxy plain stopped (cumulated conns: FE: 3, BE: 0).
+1796914003.368499 ip-10-77-4-97.ec2.internal haproxy[51236]: [WARNING]  (51236) : Proxy lists stopped (cumulated conns: FE: 0, BE: 0).
+1796914003.368554 ip-10-77-4-97.ec2.internal haproxy[51236]: [WARNING]  (51236) : Proxy pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796914003.368592 ip-10-77-4-97.ec2.internal haproxy[51236]: [WARNING]  (51236) : Proxy iperf stopped (cumulated conns: FE: 0, BE: 0).
+1796914003.368632 ip-10-77-4-97.ec2.internal haproxy[51236]: [WARNING]  (51236) : Proxy echo stopped (cumulated conns: FE: 0, BE: 3).
+1796914003.368665 ip-10-77-4-97.ec2.internal haproxy[51236]: [WARNING]  (51236) : Proxy echo-pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796914003.368700 ip-10-77-4-97.ec2.internal haproxy[51236]: [WARNING]  (51236) : Proxy iperf3 stopped (cumulated conns: FE: 0, BE: 0).
+1796914003.387740 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : haproxy version is 3.2.28-4a1fa39
+1796914003.387740 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : path to executable is /usr/sbin/haproxy
+1796914003.387740 ip-10-77-4-97.ec2.internal haproxy[46379]: [WARNING]  (46379) : Former worker (51236) exited with code 0 (Exit)
+1796914013.376112 ip-10-77-4-97.ec2.internal systemd[1]: Reloading haproxy-lt.service - HAProxy (nfsync load test)...
+1796914013.476510 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Reloading HAProxy
+1796914013.476691 ip-10-77-4-97.ec2.internal systemd[1]: Reloaded haproxy-lt.service - HAProxy (nfsync load test).
+1796914013.481802 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Initializing new worker (51448)
+1796914013.581172 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Loading success.
+1796914013.581271 ip-10-77-4-97.ec2.internal haproxy[51347]: [WARNING]  (51347) : Proxy plain stopped (cumulated conns: FE: 3, BE: 0).
+1796914013.581271 ip-10-77-4-97.ec2.internal haproxy[51347]: [WARNING]  (51347) : Proxy lists stopped (cumulated conns: FE: 0, BE: 0).
+1796914013.581271 ip-10-77-4-97.ec2.internal haproxy[51347]: [WARNING]  (51347) : Proxy pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796914013.581271 ip-10-77-4-97.ec2.internal haproxy[51347]: [WARNING]  (51347) : Proxy iperf stopped (cumulated conns: FE: 0, BE: 0).
+1796914013.581271 ip-10-77-4-97.ec2.internal haproxy[51347]: [WARNING]  (51347) : Proxy echo stopped (cumulated conns: FE: 0, BE: 3).
+1796914013.581271 ip-10-77-4-97.ec2.internal haproxy[51347]: [WARNING]  (51347) : Proxy echo-pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796914013.581271 ip-10-77-4-97.ec2.internal haproxy[51347]: [WARNING]  (51347) : Proxy iperf3 stopped (cumulated conns: FE: 0, BE: 0).
+1796914013.601547 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : haproxy version is 3.2.28-4a1fa39
+1796914013.601547 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : path to executable is /usr/sbin/haproxy
+1796914013.601547 ip-10-77-4-97.ec2.internal haproxy[46379]: [WARNING]  (46379) : Former worker (51347) exited with code 0 (Exit)
+1796914023.596112 ip-10-77-4-97.ec2.internal systemd[1]: Reloading haproxy-lt.service - HAProxy (nfsync load test)...
+1796914023.717820 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Reloading HAProxy
+1796914023.723567 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Initializing new worker (51605)
+1796914023.817876 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Loading success.
+1796914023.818075 ip-10-77-4-97.ec2.internal haproxy[51448]: [WARNING]  (51448) : Proxy plain stopped (cumulated conns: FE: 3, BE: 0).
+1796914023.818075 ip-10-77-4-97.ec2.internal haproxy[51448]: [WARNING]  (51448) : Proxy lists stopped (cumulated conns: FE: 0, BE: 0).
+1796914023.818075 ip-10-77-4-97.ec2.internal haproxy[51448]: [WARNING]  (51448) : Proxy pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796914023.818075 ip-10-77-4-97.ec2.internal haproxy[51448]: [WARNING]  (51448) : Proxy iperf stopped (cumulated conns: FE: 0, BE: 0).
+1796914023.818075 ip-10-77-4-97.ec2.internal haproxy[51448]: [WARNING]  (51448) : Proxy echo stopped (cumulated conns: FE: 0, BE: 3).
+1796914023.818075 ip-10-77-4-97.ec2.internal haproxy[51448]: [WARNING]  (51448) : Proxy echo-pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796914023.818075 ip-10-77-4-97.ec2.internal haproxy[51448]: [WARNING]  (51448) : Proxy iperf3 stopped (cumulated conns: FE: 0, BE: 0).
+1796914023.819179 ip-10-77-4-97.ec2.internal systemd[1]: Reloaded haproxy-lt.service - HAProxy (nfsync load test).
+1796914023.837750 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : haproxy version is 3.2.28-4a1fa39
+1796914023.837750 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : path to executable is /usr/sbin/haproxy
+1796914023.837750 ip-10-77-4-97.ec2.internal haproxy[46379]: [WARNING]  (46379) : Former worker (51448) exited with code 0 (Exit)
+1796914033.946047 ip-10-77-4-97.ec2.internal systemd[1]: Reloading haproxy-lt.service - HAProxy (nfsync load test)...
+1796914034.107599 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Reloading HAProxy
+1796914034.113149 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Initializing new worker (51706)
+1796914034.206655 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Loading success.
+1796914034.206854 ip-10-77-4-97.ec2.internal haproxy[51605]: [WARNING]  (51605) : Proxy plain stopped (cumulated conns: FE: 4, BE: 0).
+1796914034.206854 ip-10-77-4-97.ec2.internal haproxy[51605]: [WARNING]  (51605) : Proxy lists stopped (cumulated conns: FE: 0, BE: 0).
+1796914034.206854 ip-10-77-4-97.ec2.internal haproxy[51605]: [WARNING]  (51605) : Proxy pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796914034.206854 ip-10-77-4-97.ec2.internal haproxy[51605]: [WARNING]  (51605) : Proxy iperf stopped (cumulated conns: FE: 0, BE: 0).
+1796914034.206854 ip-10-77-4-97.ec2.internal haproxy[51605]: [WARNING]  (51605) : Proxy echo stopped (cumulated conns: FE: 0, BE: 4).
+1796914034.206854 ip-10-77-4-97.ec2.internal haproxy[51605]: [WARNING]  (51605) : Proxy echo-pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796914034.206854 ip-10-77-4-97.ec2.internal haproxy[51605]: [WARNING]  (51605) : Proxy iperf3 stopped (cumulated conns: FE: 0, BE: 0).
+1796914034.207914 ip-10-77-4-97.ec2.internal systemd[1]: Reloaded haproxy-lt.service - HAProxy (nfsync load test).
+1796914034.226677 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : haproxy version is 3.2.28-4a1fa39
+1796914034.226677 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : path to executable is /usr/sbin/haproxy
+1796914034.226677 ip-10-77-4-97.ec2.internal haproxy[46379]: [WARNING]  (46379) : Former worker (51605) exited with code 0 (Exit)
+1796914044.316473 ip-10-77-4-97.ec2.internal systemd[1]: Reloading haproxy-lt.service - HAProxy (nfsync load test)...
+1796914044.438262 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Reloading HAProxy
+1796914044.444050 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Initializing new worker (51806)
+1796914044.542757 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Loading success.
+1796914044.542855 ip-10-77-4-97.ec2.internal systemd[1]: Reloaded haproxy-lt.service - HAProxy (nfsync load test).
+1796914044.543056 ip-10-77-4-97.ec2.internal haproxy[51706]: [WARNING]  (51706) : Proxy plain stopped (cumulated conns: FE: 3, BE: 0).
+1796914044.543056 ip-10-77-4-97.ec2.internal haproxy[51706]: [WARNING]  (51706) : Proxy lists stopped (cumulated conns: FE: 0, BE: 0).
+1796914044.543056 ip-10-77-4-97.ec2.internal haproxy[51706]: [WARNING]  (51706) : Proxy pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796914044.543056 ip-10-77-4-97.ec2.internal haproxy[51706]: [WARNING]  (51706) : Proxy iperf stopped (cumulated conns: FE: 0, BE: 0).
+1796914044.543056 ip-10-77-4-97.ec2.internal haproxy[51706]: [WARNING]  (51706) : Proxy echo stopped (cumulated conns: FE: 0, BE: 3).
+1796914044.543056 ip-10-77-4-97.ec2.internal haproxy[51706]: [WARNING]  (51706) : Proxy echo-pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796914044.543056 ip-10-77-4-97.ec2.internal haproxy[51706]: [WARNING]  (51706) : Proxy iperf3 stopped (cumulated conns: FE: 0, BE: 0).
+1796914044.562832 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : haproxy version is 3.2.28-4a1fa39
+1796914044.562832 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : path to executable is /usr/sbin/haproxy
+1796914044.562832 ip-10-77-4-97.ec2.internal haproxy[46379]: [WARNING]  (46379) : Former worker (51706) exited with code 0 (Exit)
+1796914054.656163 ip-10-77-4-97.ec2.internal systemd[1]: Reloading haproxy-lt.service - HAProxy (nfsync load test)...
+1796914054.787764 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Reloading HAProxy
+1796914054.793184 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Initializing new worker (51908)
+1796914054.885072 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Loading success.
+1796914054.885283 ip-10-77-4-97.ec2.internal haproxy[51806]: [WARNING]  (51806) : Proxy plain stopped (cumulated conns: FE: 3, BE: 0).
+1796914054.885283 ip-10-77-4-97.ec2.internal haproxy[51806]: [WARNING]  (51806) : Proxy lists stopped (cumulated conns: FE: 0, BE: 0).
+1796914054.885283 ip-10-77-4-97.ec2.internal haproxy[51806]: [WARNING]  (51806) : Proxy pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796914054.885283 ip-10-77-4-97.ec2.internal haproxy[51806]: [WARNING]  (51806) : Proxy iperf stopped (cumulated conns: FE: 0, BE: 0).
+1796914054.885283 ip-10-77-4-97.ec2.internal haproxy[51806]: [WARNING]  (51806) : Proxy echo stopped (cumulated conns: FE: 0, BE: 3).
+1796914054.885283 ip-10-77-4-97.ec2.internal haproxy[51806]: [WARNING]  (51806) : Proxy echo-pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796914054.885283 ip-10-77-4-97.ec2.internal haproxy[51806]: [WARNING]  (51806) : Proxy iperf3 stopped (cumulated conns: FE: 0, BE: 0).
+1796914054.885202 ip-10-77-4-97.ec2.internal systemd[1]: Reloaded haproxy-lt.service - HAProxy (nfsync load test).
+1796914054.905524 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : haproxy version is 3.2.28-4a1fa39
+1796914054.905524 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : path to executable is /usr/sbin/haproxy
+1796914054.905524 ip-10-77-4-97.ec2.internal haproxy[46379]: [WARNING]  (46379) : Former worker (51806) exited with code 0 (Exit)
+1796914065.016089 ip-10-77-4-97.ec2.internal systemd[1]: Reloading haproxy-lt.service - HAProxy (nfsync load test)...
+1796914065.147542 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Reloading HAProxy
+1796914065.151751 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Initializing new worker (52018)
+1796914065.246900 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Loading success.
+1796914065.247069 ip-10-77-4-97.ec2.internal haproxy[51908]: [WARNING]  (51908) : Proxy plain stopped (cumulated conns: FE: 3, BE: 0).
+1796914065.247547 ip-10-77-4-97.ec2.internal haproxy[51908]: [WARNING]  (51908) : Proxy lists stopped (cumulated conns: FE: 0, BE: 0).
+1796914065.247547 ip-10-77-4-97.ec2.internal haproxy[51908]: [WARNING]  (51908) : Proxy pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796914065.247547 ip-10-77-4-97.ec2.internal haproxy[51908]: [WARNING]  (51908) : Proxy iperf stopped (cumulated conns: FE: 0, BE: 0).
+1796914065.247547 ip-10-77-4-97.ec2.internal haproxy[51908]: [WARNING]  (51908) : Proxy echo stopped (cumulated conns: FE: 0, BE: 3).
+1796914065.247547 ip-10-77-4-97.ec2.internal haproxy[51908]: [WARNING]  (51908) : Proxy echo-pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796914065.247547 ip-10-77-4-97.ec2.internal haproxy[51908]: [WARNING]  (51908) : Proxy iperf3 stopped (cumulated conns: FE: 0, BE: 0).
+1796914065.248210 ip-10-77-4-97.ec2.internal systemd[1]: Reloaded haproxy-lt.service - HAProxy (nfsync load test).
+1796914065.267751 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : haproxy version is 3.2.28-4a1fa39
+1796914065.267751 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : path to executable is /usr/sbin/haproxy
+1796914065.267751 ip-10-77-4-97.ec2.internal haproxy[46379]: [WARNING]  (46379) : Former worker (51908) exited with code 0 (Exit)
+1796914075.346139 ip-10-77-4-97.ec2.internal systemd[1]: Reloading haproxy-lt.service - HAProxy (nfsync load test)...
+1796914075.477750 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Reloading HAProxy
+1796914075.481977 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Initializing new worker (52119)
+1796914075.577173 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Loading success.
+1796914075.577415 ip-10-77-4-97.ec2.internal haproxy[52018]: [WARNING]  (52018) : Proxy plain stopped (cumulated conns: FE: 3, BE: 0).
+1796914075.577415 ip-10-77-4-97.ec2.internal haproxy[52018]: [WARNING]  (52018) : Proxy lists stopped (cumulated conns: FE: 0, BE: 0).
+1796914075.577415 ip-10-77-4-97.ec2.internal haproxy[52018]: [WARNING]  (52018) : Proxy pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796914075.577415 ip-10-77-4-97.ec2.internal haproxy[52018]: [WARNING]  (52018) : Proxy iperf stopped (cumulated conns: FE: 0, BE: 0).
+1796914075.577415 ip-10-77-4-97.ec2.internal haproxy[52018]: [WARNING]  (52018) : Proxy echo stopped (cumulated conns: FE: 0, BE: 3).
+1796914075.577415 ip-10-77-4-97.ec2.internal haproxy[52018]: [WARNING]  (52018) : Proxy echo-pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796914075.577415 ip-10-77-4-97.ec2.internal haproxy[52018]: [WARNING]  (52018) : Proxy iperf3 stopped (cumulated conns: FE: 0, BE: 0).
+1796914075.577982 ip-10-77-4-97.ec2.internal systemd[1]: Reloaded haproxy-lt.service - HAProxy (nfsync load test).
+1796914075.597388 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : haproxy version is 3.2.28-4a1fa39
+1796914075.597388 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : path to executable is /usr/sbin/haproxy
+1796914075.597388 ip-10-77-4-97.ec2.internal haproxy[46379]: [WARNING]  (46379) : Former worker (52018) exited with code 0 (Exit)
+1796914085.696113 ip-10-77-4-97.ec2.internal systemd[1]: Reloading haproxy-lt.service - HAProxy (nfsync load test)...
+1796914085.837543 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Reloading HAProxy
+1796914085.841802 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Initializing new worker (52220)
+1796914085.932210 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Loading success.
+1796914085.932133 ip-10-77-4-97.ec2.internal systemd[1]: Reloaded haproxy-lt.service - HAProxy (nfsync load test).
+1796914085.932351 ip-10-77-4-97.ec2.internal haproxy[52119]: [WARNING]  (52119) : Proxy plain stopped (cumulated conns: FE: 3, BE: 0).
+1796914085.932351 ip-10-77-4-97.ec2.internal haproxy[52119]: [WARNING]  (52119) : Proxy lists stopped (cumulated conns: FE: 0, BE: 0).
+1796914085.932351 ip-10-77-4-97.ec2.internal haproxy[52119]: [WARNING]  (52119) : Proxy pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796914085.932351 ip-10-77-4-97.ec2.internal haproxy[52119]: [WARNING]  (52119) : Proxy iperf stopped (cumulated conns: FE: 0, BE: 0).
+1796914085.932351 ip-10-77-4-97.ec2.internal haproxy[52119]: [WARNING]  (52119) : Proxy echo stopped (cumulated conns: FE: 0, BE: 3).
+1796914085.932351 ip-10-77-4-97.ec2.internal haproxy[52119]: [WARNING]  (52119) : Proxy echo-pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796914085.932351 ip-10-77-4-97.ec2.internal haproxy[52119]: [WARNING]  (52119) : Proxy iperf3 stopped (cumulated conns: FE: 0, BE: 0).
+1796914085.951221 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : haproxy version is 3.2.28-4a1fa39
+1796914085.951221 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : path to executable is /usr/sbin/haproxy
+1796914085.951221 ip-10-77-4-97.ec2.internal haproxy[46379]: [WARNING]  (46379) : Former worker (52119) exited with code 0 (Exit)
+1796914096.057641 ip-10-77-4-97.ec2.internal systemd[1]: Reloading haproxy-lt.service - HAProxy (nfsync load test)...
+1796914096.187838 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Reloading HAProxy
+1796914096.193357 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Initializing new worker (52378)
+1796914096.284644 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Loading success.
+1796914096.284856 ip-10-77-4-97.ec2.internal haproxy[52220]: [WARNING]  (52220) : Proxy plain stopped (cumulated conns: FE: 3, BE: 0).
+1796914096.284856 ip-10-77-4-97.ec2.internal haproxy[52220]: [WARNING]  (52220) : Proxy lists stopped (cumulated conns: FE: 0, BE: 0).
+1796914096.284856 ip-10-77-4-97.ec2.internal haproxy[52220]: [WARNING]  (52220) : Proxy pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796914096.284856 ip-10-77-4-97.ec2.internal haproxy[52220]: [WARNING]  (52220) : Proxy iperf stopped (cumulated conns: FE: 0, BE: 0).
+1796914096.284856 ip-10-77-4-97.ec2.internal haproxy[52220]: [WARNING]  (52220) : Proxy echo stopped (cumulated conns: FE: 0, BE: 3).
+1796914096.284856 ip-10-77-4-97.ec2.internal haproxy[52220]: [WARNING]  (52220) : Proxy echo-pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796914096.284856 ip-10-77-4-97.ec2.internal haproxy[52220]: [WARNING]  (52220) : Proxy iperf3 stopped (cumulated conns: FE: 0, BE: 0).
+1796914096.285734 ip-10-77-4-97.ec2.internal systemd[1]: Reloaded haproxy-lt.service - HAProxy (nfsync load test).
+1796914096.306153 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : haproxy version is 3.2.28-4a1fa39
+1796914096.306153 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : path to executable is /usr/sbin/haproxy
+1796914096.306153 ip-10-77-4-97.ec2.internal haproxy[46379]: [WARNING]  (46379) : Former worker (52220) exited with code 0 (Exit)
+1796914106.406160 ip-10-77-4-97.ec2.internal systemd[1]: Reloading haproxy-lt.service - HAProxy (nfsync load test)...
+1796914106.537602 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Reloading HAProxy
+1796914106.543026 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Initializing new worker (52482)
+1796914106.645894 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Loading success.
+1796914106.645992 ip-10-77-4-97.ec2.internal haproxy[52378]: [WARNING]  (52378) : Proxy plain stopped (cumulated conns: FE: 3, BE: 0).
+1796914106.645992 ip-10-77-4-97.ec2.internal haproxy[52378]: [WARNING]  (52378) : Proxy lists stopped (cumulated conns: FE: 0, BE: 0).
+1796914106.645992 ip-10-77-4-97.ec2.internal haproxy[52378]: [WARNING]  (52378) : Proxy pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796914106.645992 ip-10-77-4-97.ec2.internal haproxy[52378]: [WARNING]  (52378) : Proxy iperf stopped (cumulated conns: FE: 0, BE: 0).
+1796914106.645992 ip-10-77-4-97.ec2.internal haproxy[52378]: [WARNING]  (52378) : Proxy echo stopped (cumulated conns: FE: 0, BE: 3).
+1796914106.645992 ip-10-77-4-97.ec2.internal haproxy[52378]: [WARNING]  (52378) : Proxy echo-pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796914106.645992 ip-10-77-4-97.ec2.internal haproxy[52378]: [WARNING]  (52378) : Proxy iperf3 stopped (cumulated conns: FE: 0, BE: 0).
+1796914106.646234 ip-10-77-4-97.ec2.internal systemd[1]: Reloaded haproxy-lt.service - HAProxy (nfsync load test).
+1796914106.667096 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : haproxy version is 3.2.28-4a1fa39
+1796914106.667096 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : path to executable is /usr/sbin/haproxy
+1796914106.667096 ip-10-77-4-97.ec2.internal haproxy[46379]: [WARNING]  (46379) : Former worker (52378) exited with code 0 (Exit)
+1796914116.770066 ip-10-77-4-97.ec2.internal systemd[1]: Reloading haproxy-lt.service - HAProxy (nfsync load test)...
+1796914117.018368 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Reloading HAProxy
+1796914117.023626 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Initializing new worker (52603)
+1796914117.120321 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Loading success.
+1796914117.120397 ip-10-77-4-97.ec2.internal haproxy[52482]: [WARNING]  (52482) : Proxy plain stopped (cumulated conns: FE: 3, BE: 0).
+1796914117.120397 ip-10-77-4-97.ec2.internal haproxy[52482]: [WARNING]  (52482) : Proxy lists stopped (cumulated conns: FE: 0, BE: 0).
+1796914117.120397 ip-10-77-4-97.ec2.internal haproxy[52482]: [WARNING]  (52482) : Proxy pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796914117.120397 ip-10-77-4-97.ec2.internal haproxy[52482]: [WARNING]  (52482) : Proxy iperf stopped (cumulated conns: FE: 0, BE: 0).
+1796914117.120397 ip-10-77-4-97.ec2.internal haproxy[52482]: [WARNING]  (52482) : Proxy echo stopped (cumulated conns: FE: 0, BE: 3).
+1796914117.120397 ip-10-77-4-97.ec2.internal haproxy[52482]: [WARNING]  (52482) : Proxy echo-pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796914117.120397 ip-10-77-4-97.ec2.internal haproxy[52482]: [WARNING]  (52482) : Proxy iperf3 stopped (cumulated conns: FE: 0, BE: 0).
+1796914117.120829 ip-10-77-4-97.ec2.internal systemd[1]: Reloaded haproxy-lt.service - HAProxy (nfsync load test).
+1796914117.140665 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : haproxy version is 3.2.28-4a1fa39
+1796914117.140919 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : path to executable is /usr/sbin/haproxy
+1796914117.140955 ip-10-77-4-97.ec2.internal haproxy[46379]: [WARNING]  (46379) : Former worker (52482) exited with code 0 (Exit)
+1796914127.230055 ip-10-77-4-97.ec2.internal systemd[1]: Reloading haproxy-lt.service - HAProxy (nfsync load test)...
+1796914127.348098 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Reloading HAProxy
+1796914127.348260 ip-10-77-4-97.ec2.internal systemd[1]: Reloaded haproxy-lt.service - HAProxy (nfsync load test).
+1796914127.354374 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Initializing new worker (52729)
+1796914127.446454 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Loading success.
+1796914127.446892 ip-10-77-4-97.ec2.internal haproxy[52603]: [WARNING]  (52603) : Proxy plain stopped (cumulated conns: FE: 3, BE: 0).
+1796914127.447362 ip-10-77-4-97.ec2.internal haproxy[52603]: [WARNING]  (52603) : Proxy lists stopped (cumulated conns: FE: 0, BE: 0).
+1796914127.447558 ip-10-77-4-97.ec2.internal haproxy[52603]: [WARNING]  (52603) : Proxy pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796914127.447686 ip-10-77-4-97.ec2.internal haproxy[52603]: [WARNING]  (52603) : Proxy iperf stopped (cumulated conns: FE: 0, BE: 0).
+1796914127.447741 ip-10-77-4-97.ec2.internal haproxy[52603]: [WARNING]  (52603) : Proxy echo stopped (cumulated conns: FE: 0, BE: 3).
+1796914127.447847 ip-10-77-4-97.ec2.internal haproxy[52603]: [WARNING]  (52603) : Proxy echo-pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796914127.447920 ip-10-77-4-97.ec2.internal haproxy[52603]: [WARNING]  (52603) : Proxy iperf3 stopped (cumulated conns: FE: 0, BE: 0).
+1796914127.467057 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : haproxy version is 3.2.28-4a1fa39
+1796914127.467057 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : path to executable is /usr/sbin/haproxy
+1796914127.467057 ip-10-77-4-97.ec2.internal haproxy[46379]: [WARNING]  (46379) : Former worker (52603) exited with code 0 (Exit)
+1796914137.506195 ip-10-77-4-97.ec2.internal systemd[1]: Reloading haproxy-lt.service - HAProxy (nfsync load test)...
+1796914137.637950 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Reloading HAProxy
+1796914137.643709 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Initializing new worker (52827)
+1796914137.739443 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Loading success.
+1796914137.739539 ip-10-77-4-97.ec2.internal systemd[1]: Reloaded haproxy-lt.service - HAProxy (nfsync load test).
+1796914137.739798 ip-10-77-4-97.ec2.internal haproxy[52729]: [WARNING]  (52729) : Proxy plain stopped (cumulated conns: FE: 4, BE: 0).
+1796914137.739798 ip-10-77-4-97.ec2.internal haproxy[52729]: [WARNING]  (52729) : Proxy lists stopped (cumulated conns: FE: 0, BE: 0).
+1796914137.739798 ip-10-77-4-97.ec2.internal haproxy[52729]: [WARNING]  (52729) : Proxy pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796914137.739798 ip-10-77-4-97.ec2.internal haproxy[52729]: [WARNING]  (52729) : Proxy iperf stopped (cumulated conns: FE: 0, BE: 0).
+1796914137.739798 ip-10-77-4-97.ec2.internal haproxy[52729]: [WARNING]  (52729) : Proxy echo stopped (cumulated conns: FE: 0, BE: 4).
+1796914137.739798 ip-10-77-4-97.ec2.internal haproxy[52729]: [WARNING]  (52729) : Proxy echo-pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796914137.739798 ip-10-77-4-97.ec2.internal haproxy[52729]: [WARNING]  (52729) : Proxy iperf3 stopped (cumulated conns: FE: 0, BE: 0).
+1796914137.760112 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : haproxy version is 3.2.28-4a1fa39
+1796914137.760112 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : path to executable is /usr/sbin/haproxy
+1796914137.760112 ip-10-77-4-97.ec2.internal haproxy[46379]: [WARNING]  (46379) : Former worker (52729) exited with code 0 (Exit)
+1796914147.866177 ip-10-77-4-97.ec2.internal systemd[1]: Reloading haproxy-lt.service - HAProxy (nfsync load test)...
+1796914147.987511 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Reloading HAProxy
+1796914147.992956 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Initializing new worker (52929)
+1796914148.086544 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Loading success.
+1796914148.086748 ip-10-77-4-97.ec2.internal haproxy[52827]: [WARNING]  (52827) : Proxy plain stopped (cumulated conns: FE: 3, BE: 0).
+1796914148.086748 ip-10-77-4-97.ec2.internal haproxy[52827]: [WARNING]  (52827) : Proxy lists stopped (cumulated conns: FE: 0, BE: 0).
+1796914148.086748 ip-10-77-4-97.ec2.internal haproxy[52827]: [WARNING]  (52827) : Proxy pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796914148.086748 ip-10-77-4-97.ec2.internal haproxy[52827]: [WARNING]  (52827) : Proxy iperf stopped (cumulated conns: FE: 0, BE: 0).
+1796914148.086748 ip-10-77-4-97.ec2.internal haproxy[52827]: [WARNING]  (52827) : Proxy echo stopped (cumulated conns: FE: 0, BE: 3).
+1796914148.086748 ip-10-77-4-97.ec2.internal haproxy[52827]: [WARNING]  (52827) : Proxy echo-pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796914148.086748 ip-10-77-4-97.ec2.internal haproxy[52827]: [WARNING]  (52827) : Proxy iperf3 stopped (cumulated conns: FE: 0, BE: 0).
+1796914148.086672 ip-10-77-4-97.ec2.internal systemd[1]: Reloaded haproxy-lt.service - HAProxy (nfsync load test).
+1796914148.106001 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : haproxy version is 3.2.28-4a1fa39
+1796914148.106001 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : path to executable is /usr/sbin/haproxy
+1796914148.106001 ip-10-77-4-97.ec2.internal haproxy[46379]: [WARNING]  (46379) : Former worker (52827) exited with code 0 (Exit)
+1796914158.221502 ip-10-77-4-97.ec2.internal systemd[1]: Reloading haproxy-lt.service - HAProxy (nfsync load test)...
+1796914158.347928 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Reloading HAProxy
+1796914158.353716 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Initializing new worker (53090)
+1796914158.451805 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Loading success.
+1796914158.452043 ip-10-77-4-97.ec2.internal haproxy[52929]: [WARNING]  (52929) : Proxy plain stopped (cumulated conns: FE: 3, BE: 0).
+1796914158.452043 ip-10-77-4-97.ec2.internal haproxy[52929]: [WARNING]  (52929) : Proxy lists stopped (cumulated conns: FE: 0, BE: 0).
+1796914158.452043 ip-10-77-4-97.ec2.internal haproxy[52929]: [WARNING]  (52929) : Proxy pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796914158.452043 ip-10-77-4-97.ec2.internal haproxy[52929]: [WARNING]  (52929) : Proxy iperf stopped (cumulated conns: FE: 0, BE: 0).
+1796914158.452043 ip-10-77-4-97.ec2.internal haproxy[52929]: [WARNING]  (52929) : Proxy echo stopped (cumulated conns: FE: 0, BE: 3).
+1796914158.452043 ip-10-77-4-97.ec2.internal haproxy[52929]: [WARNING]  (52929) : Proxy echo-pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796914158.452043 ip-10-77-4-97.ec2.internal haproxy[52929]: [WARNING]  (52929) : Proxy iperf3 stopped (cumulated conns: FE: 0, BE: 0).
+1796914158.453116 ip-10-77-4-97.ec2.internal systemd[1]: Reloaded haproxy-lt.service - HAProxy (nfsync load test).
+1796914158.473644 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : haproxy version is 3.2.28-4a1fa39
+1796914158.473644 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : path to executable is /usr/sbin/haproxy
+1796914158.473644 ip-10-77-4-97.ec2.internal haproxy[46379]: [WARNING]  (46379) : Former worker (52929) exited with code 0 (Exit)
+1796914168.566154 ip-10-77-4-97.ec2.internal systemd[1]: Reloading haproxy-lt.service - HAProxy (nfsync load test)...
+1796914168.697804 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Reloading HAProxy
+1796914168.703510 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Initializing new worker (53191)
+1796914168.797905 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Loading success.
+1796914168.798134 ip-10-77-4-97.ec2.internal haproxy[53090]: [WARNING]  (53090) : Proxy plain stopped (cumulated conns: FE: 3, BE: 0).
+1796914168.798134 ip-10-77-4-97.ec2.internal haproxy[53090]: [WARNING]  (53090) : Proxy lists stopped (cumulated conns: FE: 0, BE: 0).
+1796914168.798134 ip-10-77-4-97.ec2.internal haproxy[53090]: [WARNING]  (53090) : Proxy pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796914168.798134 ip-10-77-4-97.ec2.internal haproxy[53090]: [WARNING]  (53090) : Proxy iperf stopped (cumulated conns: FE: 0, BE: 0).
+1796914168.798134 ip-10-77-4-97.ec2.internal haproxy[53090]: [WARNING]  (53090) : Proxy echo stopped (cumulated conns: FE: 0, BE: 3).
+1796914168.798134 ip-10-77-4-97.ec2.internal haproxy[53090]: [WARNING]  (53090) : Proxy echo-pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796914168.798134 ip-10-77-4-97.ec2.internal haproxy[53090]: [WARNING]  (53090) : Proxy iperf3 stopped (cumulated conns: FE: 0, BE: 0).
+1796914168.799212 ip-10-77-4-97.ec2.internal systemd[1]: Reloaded haproxy-lt.service - HAProxy (nfsync load test).
+1796914168.818132 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : haproxy version is 3.2.28-4a1fa39
+1796914168.818132 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : path to executable is /usr/sbin/haproxy
+1796914168.818132 ip-10-77-4-97.ec2.internal haproxy[46379]: [WARNING]  (46379) : Former worker (53090) exited with code 0 (Exit)
+1796914178.916081 ip-10-77-4-97.ec2.internal systemd[1]: Reloading haproxy-lt.service - HAProxy (nfsync load test)...
+1796914179.010593 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Reloading HAProxy
+1796914179.014956 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Initializing new worker (53301)
+1796914179.107528 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Loading success.
+1796914179.107599 ip-10-77-4-97.ec2.internal haproxy[53191]: [WARNING]  (53191) : Proxy plain stopped (cumulated conns: FE: 3, BE: 0).
+1796914179.107599 ip-10-77-4-97.ec2.internal haproxy[53191]: [WARNING]  (53191) : Proxy lists stopped (cumulated conns: FE: 0, BE: 0).
+1796914179.107599 ip-10-77-4-97.ec2.internal haproxy[53191]: [WARNING]  (53191) : Proxy pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796914179.107599 ip-10-77-4-97.ec2.internal haproxy[53191]: [WARNING]  (53191) : Proxy iperf stopped (cumulated conns: FE: 0, BE: 0).
+1796914179.107599 ip-10-77-4-97.ec2.internal haproxy[53191]: [WARNING]  (53191) : Proxy echo stopped (cumulated conns: FE: 0, BE: 3).
+1796914179.107599 ip-10-77-4-97.ec2.internal haproxy[53191]: [WARNING]  (53191) : Proxy echo-pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796914179.107599 ip-10-77-4-97.ec2.internal haproxy[53191]: [WARNING]  (53191) : Proxy iperf3 stopped (cumulated conns: FE: 0, BE: 0).
+1796914179.107925 ip-10-77-4-97.ec2.internal systemd[1]: Reloaded haproxy-lt.service - HAProxy (nfsync load test).
+1796914179.127139 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : haproxy version is 3.2.28-4a1fa39
+1796914179.127409 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : path to executable is /usr/sbin/haproxy
+1796914179.127409 ip-10-77-4-97.ec2.internal haproxy[46379]: [WARNING]  (46379) : Former worker (53191) exited with code 0 (Exit)
+1796914189.206134 ip-10-77-4-97.ec2.internal systemd[1]: Reloading haproxy-lt.service - HAProxy (nfsync load test)...
+1796914189.327764 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Reloading HAProxy
+1796914189.332107 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Initializing new worker (53401)
+1796914189.427854 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Loading success.
+1796914189.427930 ip-10-77-4-97.ec2.internal haproxy[53301]: [WARNING]  (53301) : Proxy plain stopped (cumulated conns: FE: 3, BE: 0).
+1796914189.427930 ip-10-77-4-97.ec2.internal haproxy[53301]: [WARNING]  (53301) : Proxy lists stopped (cumulated conns: FE: 0, BE: 0).
+1796914189.427930 ip-10-77-4-97.ec2.internal haproxy[53301]: [WARNING]  (53301) : Proxy pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796914189.427930 ip-10-77-4-97.ec2.internal haproxy[53301]: [WARNING]  (53301) : Proxy iperf stopped (cumulated conns: FE: 0, BE: 0).
+1796914189.427930 ip-10-77-4-97.ec2.internal haproxy[53301]: [WARNING]  (53301) : Proxy echo stopped (cumulated conns: FE: 0, BE: 3).
+1796914189.427930 ip-10-77-4-97.ec2.internal haproxy[53301]: [WARNING]  (53301) : Proxy echo-pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796914189.427930 ip-10-77-4-97.ec2.internal haproxy[53301]: [WARNING]  (53301) : Proxy iperf3 stopped (cumulated conns: FE: 0, BE: 0).
+1796914189.428198 ip-10-77-4-97.ec2.internal systemd[1]: Reloaded haproxy-lt.service - HAProxy (nfsync load test).
+1796914189.449438 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : haproxy version is 3.2.28-4a1fa39
+1796914189.449438 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : path to executable is /usr/sbin/haproxy
+1796914189.449438 ip-10-77-4-97.ec2.internal haproxy[46379]: [WARNING]  (46379) : Former worker (53301) exited with code 0 (Exit)
+1796914199.526119 ip-10-77-4-97.ec2.internal systemd[1]: Reloading haproxy-lt.service - HAProxy (nfsync load test)...
+1796914199.647699 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Reloading HAProxy
+1796914199.652341 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Initializing new worker (53502)
+1796914199.748399 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Loading success.
+1796914199.748625 ip-10-77-4-97.ec2.internal haproxy[53401]: [WARNING]  (53401) : Proxy plain stopped (cumulated conns: FE: 3, BE: 0).
+1796914199.748625 ip-10-77-4-97.ec2.internal haproxy[53401]: [WARNING]  (53401) : Proxy lists stopped (cumulated conns: FE: 0, BE: 0).
+1796914199.748625 ip-10-77-4-97.ec2.internal haproxy[53401]: [WARNING]  (53401) : Proxy pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796914199.748625 ip-10-77-4-97.ec2.internal haproxy[53401]: [WARNING]  (53401) : Proxy iperf stopped (cumulated conns: FE: 0, BE: 0).
+1796914199.748625 ip-10-77-4-97.ec2.internal haproxy[53401]: [WARNING]  (53401) : Proxy echo stopped (cumulated conns: FE: 0, BE: 3).
+1796914199.748625 ip-10-77-4-97.ec2.internal haproxy[53401]: [WARNING]  (53401) : Proxy echo-pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796914199.748625 ip-10-77-4-97.ec2.internal haproxy[53401]: [WARNING]  (53401) : Proxy iperf3 stopped (cumulated conns: FE: 0, BE: 0).
+1796914199.749707 ip-10-77-4-97.ec2.internal systemd[1]: Reloaded haproxy-lt.service - HAProxy (nfsync load test).
+1796914199.769165 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : haproxy version is 3.2.28-4a1fa39
+1796914199.769165 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : path to executable is /usr/sbin/haproxy
+1796914199.769165 ip-10-77-4-97.ec2.internal haproxy[46379]: [WARNING]  (46379) : Former worker (53401) exited with code 0 (Exit)
+1796914209.859569 ip-10-77-4-97.ec2.internal systemd[1]: Reloading haproxy-lt.service - HAProxy (nfsync load test)...
+1796914209.977479 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Reloading HAProxy
+1796914209.983156 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Initializing new worker (53604)
+1796914210.076130 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Loading success.
+1796914210.076270 ip-10-77-4-97.ec2.internal haproxy[53502]: [WARNING]  (53502) : Proxy plain stopped (cumulated conns: FE: 3, BE: 0).
+1796914210.076521 ip-10-77-4-97.ec2.internal haproxy[53502]: [WARNING]  (53502) : Proxy lists stopped (cumulated conns: FE: 0, BE: 0).
+1796914210.076579 ip-10-77-4-97.ec2.internal haproxy[53502]: [WARNING]  (53502) : Proxy pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796914210.076620 ip-10-77-4-97.ec2.internal haproxy[53502]: [WARNING]  (53502) : Proxy iperf stopped (cumulated conns: FE: 0, BE: 0).
+1796914210.076660 ip-10-77-4-97.ec2.internal haproxy[53502]: [WARNING]  (53502) : Proxy echo stopped (cumulated conns: FE: 0, BE: 3).
+1796914210.076694 ip-10-77-4-97.ec2.internal haproxy[53502]: [WARNING]  (53502) : Proxy echo-pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796914210.076724 ip-10-77-4-97.ec2.internal haproxy[53502]: [WARNING]  (53502) : Proxy iperf3 stopped (cumulated conns: FE: 0, BE: 0).
+1796914210.077438 ip-10-77-4-97.ec2.internal systemd[1]: Reloaded haproxy-lt.service - HAProxy (nfsync load test).
+1796914210.096296 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : haproxy version is 3.2.28-4a1fa39
+1796914210.096552 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : path to executable is /usr/sbin/haproxy
+1796914210.096586 ip-10-77-4-97.ec2.internal haproxy[46379]: [WARNING]  (46379) : Former worker (53502) exited with code 0 (Exit)
+1796914220.187762 ip-10-77-4-97.ec2.internal systemd[1]: Reloading haproxy-lt.service - HAProxy (nfsync load test)...
+1796914220.307898 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Reloading HAProxy
+1796914220.308067 ip-10-77-4-97.ec2.internal systemd[1]: Reloaded haproxy-lt.service - HAProxy (nfsync load test).
+1796914220.314195 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Initializing new worker (53765)
+1796914220.405835 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : Loading success.
+1796914220.405911 ip-10-77-4-97.ec2.internal haproxy[53604]: [WARNING]  (53604) : Proxy plain stopped (cumulated conns: FE: 3, BE: 0).
+1796914220.405911 ip-10-77-4-97.ec2.internal haproxy[53604]: [WARNING]  (53604) : Proxy lists stopped (cumulated conns: FE: 0, BE: 0).
+1796914220.405911 ip-10-77-4-97.ec2.internal haproxy[53604]: [WARNING]  (53604) : Proxy pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796914220.405911 ip-10-77-4-97.ec2.internal haproxy[53604]: [WARNING]  (53604) : Proxy iperf stopped (cumulated conns: FE: 0, BE: 0).
+1796914220.405911 ip-10-77-4-97.ec2.internal haproxy[53604]: [WARNING]  (53604) : Proxy echo stopped (cumulated conns: FE: 0, BE: 3).
+1796914220.405911 ip-10-77-4-97.ec2.internal haproxy[53604]: [WARNING]  (53604) : Proxy echo-pv2 stopped (cumulated conns: FE: 0, BE: 0).
+1796914220.405911 ip-10-77-4-97.ec2.internal haproxy[53604]: [WARNING]  (53604) : Proxy iperf3 stopped (cumulated conns: FE: 0, BE: 0).
+1796914220.424760 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : haproxy version is 3.2.28-4a1fa39
+1796914220.425004 ip-10-77-4-97.ec2.internal haproxy[46379]: [NOTICE]   (46379) : path to executable is /usr/sbin/haproxy
+1796914220.425039 ip-10-77-4-97.ec2.internal haproxy[46379]: [WARNING]  (46379) : Former worker (53604) exited with code 0 (Exit)
+1796914492.085030 ip-10-77-4-97.ec2.internal haproxy[46379]: [WARNING]  (46379) : Former worker (46381) exited with code 0 (Exit)

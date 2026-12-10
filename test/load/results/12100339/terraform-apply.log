@@ -1,0 +1,80 @@
+[0m[1mdata.aws_availability_zones.az: Reading...[0m[0m
+[0m[1mdata.aws_ssm_parameter.al2023: Reading...[0m[0m
+[0m[1maws_vpc.this: Refreshing state... [id=vpc-01596056a2a321370][0m
+[0m[1maws_placement_group.this["c7g"]: Refreshing state... [id=nfsync-lt-12100339-c7g][0m
+[0m[1maws_iam_role.this: Refreshing state... [id=nfsync-lt-35bc4f0311089988a6c4fd4daf][0m
+[0m[1maws_s3_bucket.this: Refreshing state... [id=nfsync-lt-12100339-c5a11004dbda34842b9bfa605b][0m
+[0m[1mdata.aws_ssm_parameter.al2023: Read complete after 0s [id=/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64][0m
+[0m[1mdata.aws_availability_zones.az: Read complete after 0s [id=us-east-1][0m
+[0m[1maws_iam_role_policy_attachment.ssm: Refreshing state... [id=nfsync-lt-35bc4f0311089988a6c4fd4daf/arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore][0m
+[0m[1maws_iam_instance_profile.this: Refreshing state... [id=nfsync-lt-e8d197979eb0338af4774a274b][0m
+[0m[1maws_internet_gateway.this: Refreshing state... [id=igw-0dbf59652e2d37efd][0m
+[0m[1maws_security_group.this: Refreshing state... [id=sg-09bf596f91dd56b85][0m
+[0m[1maws_subnet.this[1]: Refreshing state... [id=subnet-0ab5455864a733e1b][0m
+[0m[1maws_subnet.this[0]: Refreshing state... [id=subnet-02381df278a0e8b0e][0m
+[0m[1maws_lb_target_group.this["t4g"]: Refreshing state... [id=arn:aws:elasticloadbalancing:us-east-1:340315884407:targetgroup/nfsync-lt-12100339-t4g/74ba7b21985ce978][0m
+[0m[1maws_lb_target_group.this["c7g"]: Refreshing state... [id=arn:aws:elasticloadbalancing:us-east-1:340315884407:targetgroup/nfsync-lt-12100339-c7g/155fa46b9452fe69][0m
+[0m[1maws_route_table.this: Refreshing state... [id=rtb-033aab996b050058e][0m
+[0m[1maws_s3_bucket_public_access_block.this: Refreshing state... [id=nfsync-lt-12100339-c5a11004dbda34842b9bfa605b][0m
+[0m[1maws_iam_role_policy.bucket: Refreshing state... [id=nfsync-lt-35bc4f0311089988a6c4fd4daf:terraform-7a86de91515a2563be36fff906][0m
+[0m[1maws_route_table_association.this[0]: Refreshing state... [id=rtbassoc-09fbd2635a38a3e16][0m
+[0m[1maws_route_table_association.this[1]: Refreshing state... [id=rtbassoc-0d3fba29a1dedd96d][0m
+[0m[1maws_lb.this["c7g"]: Refreshing state... [id=arn:aws:elasticloadbalancing:us-east-1:340315884407:loadbalancer/net/nfsync-lt-12100339-c7g/4452b7ed7d9e78e2][0m
+[0m[1maws_lb.this["t4g"]: Refreshing state... [id=arn:aws:elasticloadbalancing:us-east-1:340315884407:loadbalancer/net/nfsync-lt-12100339-t4g/d8ada44016a548c0][0m
+[0m[1maws_instance.this["c7g-proxy"]: Refreshing state... [id=i-008e6967ac0457fd8][0m
+[0m[1maws_instance.this["t4g-loadgen"]: Refreshing state... [id=i-06cbdb6009849d9e4][0m
+[0m[1maws_instance.this["t4g-proxy"]: Refreshing state... [id=i-010ae69957d0350e1][0m
+[0m[1maws_instance.this["c7g-loadgen"]: Refreshing state... [id=i-0918aa66773e308e5][0m
+[0m[1maws_instance.this["t4g-backend"]: Refreshing state... [id=i-0da79eaacbda0be3c][0m
+[0m[1maws_instance.this["c7g-backend"]: Refreshing state... [id=i-05dc06c88c63b61d3][0m
+[0m[1maws_lb_listener.this["c7g"]: Refreshing state... [id=arn:aws:elasticloadbalancing:us-east-1:340315884407:listener/net/nfsync-lt-12100339-c7g/4452b7ed7d9e78e2/702e8ebf565b529e][0m
+[0m[1maws_lb_listener.this["t4g"]: Refreshing state... [id=arn:aws:elasticloadbalancing:us-east-1:340315884407:listener/net/nfsync-lt-12100339-t4g/d8ada44016a548c0/d43341877d1dbf40][0m
+[0m[1maws_lb_target_group_attachment.this["t4g"]: Refreshing state... [id=arn:aws:elasticloadbalancing:us-east-1:340315884407:targetgroup/nfsync-lt-12100339-t4g/74ba7b21985ce978,i-010ae69957d0350e1][0m
+[0m[1maws_lb_target_group_attachment.this["c7g"]: Refreshing state... [id=arn:aws:elasticloadbalancing:us-east-1:340315884407:targetgroup/nfsync-lt-12100339-c7g/155fa46b9452fe69,i-008e6967ac0457fd8][0m
+
+[0m[1m[32mNo changes.[0m[1m Your infrastructure matches the configuration.[0m
+
+[0mTerraform has compared your real infrastructure against your configuration
+and found no differences, so no changes are needed.
+[0m[1m[32m
+Apply complete! Resources: 0 added, 0 changed, 0 destroyed.[0m
+[0m[1m[32m
+Outputs:
+
+[0mbucket = "nfsync-lt-12100339-c5a11004dbda34842b9bfa605b"
+hosts = {
+  "c7g-backend" = {
+    "id" = "i-05dc06c88c63b61d3"
+    "ip" = "10.77.3.244"
+    "type" = "c7g.2xlarge"
+  }
+  "c7g-loadgen" = {
+    "id" = "i-0918aa66773e308e5"
+    "ip" = "10.77.7.71"
+    "type" = "c7g.4xlarge"
+  }
+  "c7g-proxy" = {
+    "id" = "i-008e6967ac0457fd8"
+    "ip" = "10.77.4.97"
+    "type" = "c7g.large"
+  }
+  "t4g-backend" = {
+    "id" = "i-0da79eaacbda0be3c"
+    "ip" = "10.77.10.226"
+    "type" = "c7g.xlarge"
+  }
+  "t4g-loadgen" = {
+    "id" = "i-06cbdb6009849d9e4"
+    "ip" = "10.77.7.57"
+    "type" = "c7g.2xlarge"
+  }
+  "t4g-proxy" = {
+    "id" = "i-010ae69957d0350e1"
+    "ip" = "10.77.1.214"
+    "type" = "t4g.small"
+  }
+}
+nlb = {
+  "c7g" = "nfsync-lt-12100339-c7g-4452b7ed7d9e78e2.elb.us-east-1.amazonaws.com"
+  "t4g" = "nfsync-lt-12100339-t4g-d8ada44016a548c0.elb.us-east-1.amazonaws.com"
+}

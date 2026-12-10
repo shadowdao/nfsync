@@ -1,0 +1,30 @@
+1796914818.885908 ip-10-77-4-97.ec2.internal haproxy[56911]: [WARNING]  (56911) : Server iperf3/s1 is DOWN, reason: Layer4 timeout, check duration: 1999ms. 0 active and 0 backup servers left. 0 sessions active, 0 requeued, 0 remaining in queue.
+1796914818.885908 ip-10-77-4-97.ec2.internal haproxy[56911]: [ALERT]    (56911) : backend 'iperf3' has no server available!
+1796914823.928836 ip-10-77-4-97.ec2.internal haproxy[56911]: [WARNING]  (56911) : Server iperf3/s1 is UP, reason: Layer4 check passed, check duration: 0ms. 1 active and 0 backup servers online. 0 sessions requeued, 0 total in queue.
+1796914859.926827 ip-10-77-4-97.ec2.internal haproxy[56911]: [WARNING]  (56911) : Server iperf3/s1 is DOWN, reason: Layer4 timeout, check duration: 1999ms. 0 active and 0 backup servers left. 0 sessions active, 0 requeued, 0 remaining in queue.
+1796914859.926827 ip-10-77-4-97.ec2.internal haproxy[56911]: [ALERT]    (56911) : backend 'iperf3' has no server available!
+1796914863.926958 ip-10-77-4-97.ec2.internal haproxy[56911]: [WARNING]  (56911) : Server iperf3/s1 is UP, reason: Layer4 check passed, check duration: 0ms. 1 active and 0 backup servers online. 0 sessions requeued, 0 total in queue.
+1796915023.608723 ip-10-77-4-97.ec2.internal haproxy[56911]: [WARNING]  (56911) : Server echo-pv2/s1 is DOWN, reason: Layer4 timeout, check duration: 1999ms. 0 active and 0 backup servers left. 0 sessions active, 0 requeued, 0 remaining in queue.
+1796915023.608723 ip-10-77-4-97.ec2.internal haproxy[56911]: [ALERT]    (56911) : backend 'echo-pv2' has no server available!
+1796915027.609029 ip-10-77-4-97.ec2.internal haproxy[56911]: [WARNING]  (56911) : Server echo-pv2/s1 is UP, reason: Layer4 check passed, check duration: 0ms. 1 active and 0 backup servers online. 0 sessions requeued, 0 total in queue.
+1796915048.647977 ip-10-77-4-97.ec2.internal haproxy[56911]: [WARNING]  (56911) : Server echo-pv2/s1 is DOWN, reason: Layer4 timeout, check duration: 2000ms. 0 active and 0 backup servers left. 0 sessions active, 0 requeued, 0 remaining in queue.
+1796915048.647977 ip-10-77-4-97.ec2.internal haproxy[56911]: [ALERT]    (56911) : backend 'echo-pv2' has no server available!
+1796915083.128171 ip-10-77-4-97.ec2.internal haproxy[56911]: [WARNING]  (56911) : Server iperf3/s1 is DOWN, reason: Layer4 timeout, check duration: 1999ms. 0 active and 0 backup servers left. 0 sessions active, 0 requeued, 0 remaining in queue.
+1796915083.128171 ip-10-77-4-97.ec2.internal haproxy[56911]: [ALERT]    (56911) : backend 'iperf3' has no server available!
+1796915088.649927 ip-10-77-4-97.ec2.internal haproxy[56911]: [WARNING]  (56911) : Server echo-pv2/s1 is UP, reason: Layer4 check passed, check duration: 0ms. 1 active and 0 backup servers online. 0 sessions requeued, 0 total in queue.
+1796915093.206983 ip-10-77-4-97.ec2.internal haproxy[56911]: [WARNING]  (56911) : Server iperf3/s1 is UP, reason: Layer4 check passed, check duration: 1040ms. 1 active and 0 backup servers online. 0 sessions requeued, 0 total in queue.
+1796915111.208064 ip-10-77-4-97.ec2.internal haproxy[56911]: [WARNING]  (56911) : Server iperf3/s1 is DOWN, reason: Layer4 timeout, check duration: 1999ms. 0 active and 0 backup servers left. 0 sessions active, 0 requeued, 0 remaining in queue.
+1796915111.208064 ip-10-77-4-97.ec2.internal haproxy[56911]: [ALERT]    (56911) : backend 'iperf3' has no server available!
+1796915115.207486 ip-10-77-4-97.ec2.internal haproxy[56911]: [WARNING]  (56911) : Server iperf3/s1 is UP, reason: Layer4 check passed, check duration: 0ms. 1 active and 0 backup servers online. 0 sessions requeued, 0 total in queue.
+1796915341.770154 ip-10-77-4-97.ec2.internal haproxy[56911]: [WARNING]  (56911) : Server echo-pv2/s1 is DOWN, reason: Layer4 timeout, check duration: 1999ms. 0 active and 0 backup servers left. 0 sessions active, 0 requeued, 0 remaining in queue.
+1796915341.770154 ip-10-77-4-97.ec2.internal haproxy[56911]: [ALERT]    (56911) : backend 'echo-pv2' has no server available!
+1796915345.769830 ip-10-77-4-97.ec2.internal haproxy[56911]: [WARNING]  (56911) : Server echo-pv2/s1 is UP, reason: Layer4 check passed, check duration: 0ms. 1 active and 0 backup servers online. 0 sessions requeued, 0 total in queue.
+1796915558.645883 ip-10-77-4-97.ec2.internal haproxy[56911]: [WARNING]  (56911) : Server iperf3/s1 is DOWN, reason: Layer4 timeout, check duration: 1999ms. 0 active and 0 backup servers left. 0 sessions active, 0 requeued, 0 remaining in queue.
+1796915558.645883 ip-10-77-4-97.ec2.internal haproxy[56911]: [ALERT]    (56911) : backend 'iperf3' has no server available!
+1796915562.647013 ip-10-77-4-97.ec2.internal haproxy[56911]: [WARNING]  (56911) : Server iperf3/s1 is UP, reason: Layer4 check passed, check duration: 0ms. 1 active and 0 backup servers online. 0 sessions requeued, 0 total in queue.
+1796915624.728534 ip-10-77-4-97.ec2.internal haproxy[56911]: [WARNING]  (56911) : Server iperf3/s1 is DOWN, reason: Layer4 timeout, check duration: 2000ms. 0 active and 0 backup servers left. 0 sessions active, 0 requeued, 0 remaining in queue.
+1796915624.728534 ip-10-77-4-97.ec2.internal haproxy[56911]: [ALERT]    (56911) : backend 'iperf3' has no server available!
+1796915649.765973 ip-10-77-4-97.ec2.internal haproxy[56911]: [WARNING]  (56911) : Server iperf3/s1 is UP, reason: Layer4 check passed, check duration: 0ms. 1 active and 0 backup servers online. 0 sessions requeued, 0 total in queue.
+1796915785.848770 ip-10-77-4-97.ec2.internal haproxy[56911]: [WARNING]  (56911) : Server echo-pv2/s1 is DOWN, reason: Layer4 timeout, check duration: 2000ms. 0 active and 0 backup servers left. 0 sessions active, 0 requeued, 0 remaining in queue.
+1796915785.848770 ip-10-77-4-97.ec2.internal haproxy[56911]: [ALERT]    (56911) : backend 'echo-pv2' has no server available!
+1796915802.886291 ip-10-77-4-97.ec2.internal haproxy[56911]: [WARNING]  (56911) : Server echo-pv2/s1 is UP, reason: Layer4 check passed, check duration: 1037ms. 1 active and 0 backup servers online. 0 sessions requeued, 0 total in queue.
