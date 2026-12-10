@@ -126,3 +126,30 @@ func TestServerResetReachesIdleClient(t *testing.T) {
 	}
 	waitFor(t, func() bool { return strings.Contains(h.logs.String(), `"close":"server_rst"`) })
 }
+
+// Data followed at once by a FIN: a read returns the data and stops at the
+// FIN, so the copy must read again instead of waiting for a wakeup that the
+// FIN already used. Repeated, because the FIN does not always arrive in the
+// same batch as the data.
+func TestDataThenFinTogether(t *testing.T) {
+	h := newHarness(t)
+	e := newEcho(t, false)
+	port := freePort(t)
+	if err := h.apply(baseConfig(e.addr(), false, listener("web", port)), ApplyOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 200 {
+		c := dial(t, port, nil)
+		msg := strings.Repeat("y", 1+i*97%5000)
+		if _, err := io.WriteString(c, msg); err != nil {
+			t.Fatal(err)
+		}
+		c.CloseWrite()
+		c.SetReadDeadline(time.Now().Add(3 * time.Second))
+		got, err := io.ReadAll(c)
+		c.Close()
+		if err != nil || string(got) != msg {
+			t.Fatalf("conn %d: read %d of %d bytes, err %v", i, len(got), len(msg), err)
+		}
+	}
+}

@@ -235,7 +235,7 @@ func (p *Proxy) Apply(ctx context.Context, raw []byte, cfg *handoff.Config, ao A
 			failed = append(failed, fmt.Sprintf("%s (%s): %v", l.Name, k, err))
 			continue
 		}
-		raiseBacklog(ln)
+		prepareListener(ln)
 		s := &socket{key: k, ln: ln, done: make(chan struct{})}
 		fresh = append(fresh, s)
 		results = append(results, ListenerResult{Name: l.Name, Bound: true})
@@ -553,8 +553,10 @@ func DefaultMaxConnections() int {
 	return int(max(n, 64))
 }
 
-// raiseBacklog sets ln's accept backlog to the most the kernel allows.
-// Go sizes it from /proc/sys/net/core/somaxconn and falls back to 128 when
+// prepareListener sets ln's accept backlog to the most the kernel allows
+// and puts the client keepalive on it.
+//
+// Backlog: Go sizes it from /proc/sys/net/core/somaxconn and falls back to 128 when
 // that file cannot be read, which is the case under nfsync-proxy.service
 // (ProcSubset=pid hides /proc/sys). At 128 a burst of new connections
 // overflows the accept queue: the load test (section 8.4) saw SYN cookies,
@@ -562,7 +564,11 @@ func DefaultMaxConnections() int {
 // listen(2) on a listening socket only changes its backlog, and the kernel
 // caps the value at the real net.core.somaxconn. Sockets inherited in an
 // upgrade get the same treatment (it is idempotent).
-func raiseBacklog(ln net.Listener) {
+//
+// Keepalive: Linux copies SO_KEEPALIVE and the TCP_KEEP* values from the
+// listener to every accepted socket, which saves four setsockopt calls per
+// connection (socket.keepAlive checks that Go did not override them).
+func prepareListener(ln net.Listener) {
 	sc, ok := ln.(syscall.Conn)
 	if !ok {
 		return
@@ -573,5 +579,50 @@ func raiseBacklog(ln net.Listener) {
 	}
 	_ = rc.Control(func(fd uintptr) {
 		_ = syscall.Listen(int(fd), 1<<16-1)
+		setKeepAlive(int(fd))
+	})
+}
+
+// Client keepalive (design note section 4.1): idle 60 s, then 4 probes
+// 15 s apart.
+const (
+	kaIdle     = 60
+	kaInterval = 15
+	kaCount    = 4
+)
+
+func setKeepAlive(fd int) {
+	_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_KEEPALIVE, 1)
+	_ = syscall.SetsockoptInt(fd, syscall.IPPROTO_TCP, syscall.TCP_KEEPIDLE, kaIdle)
+	_ = syscall.SetsockoptInt(fd, syscall.IPPROTO_TCP, syscall.TCP_KEEPINTVL, kaInterval)
+	_ = syscall.SetsockoptInt(fd, syscall.IPPROTO_TCP, syscall.TCP_KEEPCNT, kaCount)
+}
+
+// keepAlive gives an accepted connection the client keepalive. Accepted
+// sockets inherit it from the listener unless Go's accept overwrote it,
+// which it does for listeners created without KeepAlive: -1 (for example
+// those net.FileListener makes from sockets inherited in an upgrade). The
+// first connection on each socket tells which case applies.
+func (s *socket) keepAlive(c *net.TCPConn) {
+	if s.ka.Load() == kaInherited {
+		return
+	}
+	rc, err := c.SyscallConn()
+	if err != nil {
+		return
+	}
+	_ = rc.Control(func(fd uintptr) {
+		if s.ka.Load() == kaUnknown {
+			on, _ := syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_KEEPALIVE)
+			idle, _ := syscall.GetsockoptInt(int(fd), syscall.IPPROTO_TCP, syscall.TCP_KEEPIDLE)
+			intvl, _ := syscall.GetsockoptInt(int(fd), syscall.IPPROTO_TCP, syscall.TCP_KEEPINTVL)
+			cnt, _ := syscall.GetsockoptInt(int(fd), syscall.IPPROTO_TCP, syscall.TCP_KEEPCNT)
+			if on == 1 && idle == kaIdle && intvl == kaInterval && cnt == kaCount {
+				s.ka.Store(kaInherited)
+				return
+			}
+			s.ka.Store(kaPerConn)
+		}
+		setKeepAlive(int(fd))
 	})
 }

@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/shadowdao/nfsync/internal/events"
-	"github.com/shadowdao/nfsync/internal/proxy/backend"
 	"github.com/shadowdao/nfsync/internal/proxy/handoff"
 	"github.com/shadowdao/nfsync/internal/proxy/proxyproto"
 )
@@ -193,7 +192,7 @@ func addrPort(a net.Addr) netip.AddrPort {
 }
 
 // handle serves one accepted connection of listener name.
-func (p *Proxy) handle(nc net.Conn, name string) {
+func (p *Proxy) handle(nc net.Conn, name string, s *socket) {
 	start := time.Now()
 	defer func() {
 		if r := recover(); r != nil {
@@ -214,9 +213,8 @@ func (p *Proxy) handle(nc net.Conn, name string) {
 		_ = cc.Close()
 		return
 	}
-	// Go enables TCP_NODELAY on every TCP connection; listeners the proxy
-	// opens leave keepalive to this call (KeepAlive: -1).
-	_ = cc.SetKeepAliveConfig(backend.ClientKeepAlive)
+	// Go enables TCP_NODELAY on every TCP connection.
+	s.keepAlive(cc)
 	peer := addrPort(cc.RemoteAddr())
 	dst := addrPort(cc.LocalAddr())
 	ev := &connEvent{listener: name, peer: peer, client: peer, header: "none", start: start}
@@ -255,9 +253,9 @@ func (p *Proxy) handle(nc net.Conn, name string) {
 		hdr, _ = proxyproto.AppendV2(nil, ev.client, dst)
 	}
 	t := snap.cfg.Proxy.Timeouts
-	ctx, cancel := context.WithTimeout(context.Background(), 3*t.Connect.D()+time.Second)
-	sconn, up, release, err := p.o.Connector.Connect(ctx, be.Name, client, hdr)
-	cancel()
+	// No context of its own: every attempt has its connect timeout, which
+	// bounds Connect (a timer context per connection was measurable).
+	sconn, up, release, err := p.o.Connector.Connect(context.Background(), be.Name, client, hdr)
 	if err != nil {
 		ev.verdict, ev.reason = VerdictConnectFailed, err.Error()
 		if errors.Is(err, ErrNoServer) {
@@ -335,14 +333,17 @@ func (p *Proxy) pipe(c *conn, t handoff.Timeouts) (in, out int64, reason string)
 			c.failFrom(side, how)
 		}
 	}
-	// The server→client direction gets a goroutine; client→server runs in
-	// this one (one goroutine fewer per connection).
+	// Client→server gets a goroutine; server→client runs in this one (one
+	// goroutine fewer per connection). Clients usually finish first (the
+	// server answers, then the client closes or resets), so the goroutine
+	// has normally exited by the time this one waits for it, and the wait
+	// costs no wakeup.
 	done := make(chan struct{})
 	go func() {
-		end("server", copyDir(c, c.sc, c.cc, t.Server.D(), &nOut))
+		end("client", copyDir(c, c.cc, c.sc, t.Client.D(), &nIn))
 		close(done)
 	}()
-	end("client", copyDir(c, c.cc, c.sc, t.Client.D(), &nIn))
+	end("server", copyDir(c, c.sc, c.cc, t.Server.D(), &nOut))
 	<-done
 	_ = c.cc.Close()
 	_ = c.sc.Close()

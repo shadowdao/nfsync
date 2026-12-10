@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -14,7 +15,17 @@ type socket struct {
 	ln   net.Listener
 	once sync.Once
 	done chan struct{}
+	// ka records whether accepted sockets keep the keepalive settings
+	// prepareListener put on the listener: kaUnknown until the first
+	// connection has been checked (see keepAlive).
+	ka atomic.Int32
 }
+
+const (
+	kaUnknown int32 = iota
+	kaInherited
+	kaPerConn
+)
 
 func (s *socket) close() {
 	s.once.Do(func() {
@@ -28,7 +39,11 @@ type limiter struct {
 	mu  sync.Mutex
 	max int // <= 0: unlimited
 	n   int
-	ch  chan struct{} // closed on every release
+	ch  chan struct{} // closed to wake waiters
+	// waiters is set when someone waits on ch: release replaces ch only
+	// then (an allocation per release showed in the profile at 10k+
+	// connections/s).
+	waiters bool
 }
 
 func newLimiter(max int) *limiter { return &limiter{max: max, ch: make(chan struct{})} }
@@ -36,8 +51,7 @@ func newLimiter(max int) *limiter { return &limiter{max: max, ch: make(chan stru
 func (l *limiter) setMax(max int) {
 	l.mu.Lock()
 	l.max = max
-	close(l.ch)
-	l.ch = make(chan struct{})
+	l.wake()
 	l.mu.Unlock()
 }
 
@@ -52,6 +66,7 @@ func (l *limiter) acquire(done <-chan struct{}) (ok, waited bool) {
 			return true, waited
 		}
 		ch := l.ch
+		l.waiters = true
 		l.mu.Unlock()
 		waited = true
 		select {
@@ -65,9 +80,17 @@ func (l *limiter) acquire(done <-chan struct{}) (ok, waited bool) {
 func (l *limiter) release() {
 	l.mu.Lock()
 	l.n--
-	close(l.ch)
-	l.ch = make(chan struct{})
+	l.wake()
 	l.mu.Unlock()
+}
+
+// wake wakes every waiter, which then re-checks the limit. l.mu is held.
+func (l *limiter) wake() {
+	if l.waiters {
+		close(l.ch)
+		l.ch = make(chan struct{})
+		l.waiters = false
+	}
 }
 
 // listenerLimiter returns the per-listener limiter for name, sized max.
@@ -144,10 +167,29 @@ func (p *Proxy) acceptLoop(s *socket) {
 		backoff = 0
 		p.wg.Add(1)
 		go func() {
+			growStack(len(name))
 			defer p.wg.Done()
 			defer ll.release()
 			defer p.global.release()
-			p.handle(c, name)
+			p.handle(c, name, s)
 		}()
 	}
+}
+
+// growStack makes the runtime grow a new handler goroutine's stack once,
+// to the size the dial path needs, while the stack is still shallow: the
+// runtime sizes a grown stack to fit the frame that overflowed it. Growing
+// step by step inside the dial copies and adjusts the deep frames each time
+// (newstack was about 8% of the proxy's CPU at 10k connections/s, section
+// 8.4). The garbage collector shrinks the stack again once the connection
+// idles. i is any value: a runtime index keeps the frame from being
+// optimised away.
+//
+//go:noinline
+func growStack(i int) byte {
+	// 6 KiB measured as good as 14 KiB, 30 KiB worse (section 8.4).
+	const growStackBytes = 6 << 10
+	var b [growStackBytes]byte
+	b[uint(i)%growStackBytes] = 1
+	return b[uint(i+1)%growStackBytes]
 }

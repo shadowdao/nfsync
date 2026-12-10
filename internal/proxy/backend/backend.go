@@ -147,8 +147,10 @@ type ServerStatus struct {
 
 // Manager owns the backends of the current config.
 type Manager struct {
-	log     *slog.Logger
-	dial    func(ctx context.Context, network, addr string) (net.Conn, error)
+	log  *slog.Logger
+	dial func(ctx context.Context, network, addr string) (net.Conn, error)
+	// connect dials a server for a client connection, bounded by timeout.
+	connect func(ctx context.Context, ap netip.AddrPort, timeout time.Duration) (net.Conn, error)
 	resolve func(ctx context.Context, host string) ([]netip.Addr, error)
 	now     func() time.Time
 	metrics Metrics
@@ -253,10 +255,27 @@ func NewManager(o Options) *Manager {
 		m.log = slog.New(slog.DiscardHandler)
 	}
 	if m.dial == nil {
-		// Keepalive as on the client side (design note section 4.1),
-		// instead of Go's 15 s default.
-		d := net.Dialer{KeepAliveConfig: ClientKeepAlive}
+		d := net.Dialer{KeepAlive: -1}
 		m.dial = d.DialContext
+		// The hot path skips address parsing and the dialer's context:
+		// at 10k+ connections/s both showed in the profile (section 8.4).
+		// No TCP keepalive towards servers, as in HAProxy without srvtcpka
+		// (what 0.2.0 rendered): the server timeout ends dead connections,
+		// and four setsockopt calls per connection are saved.
+		m.connect = func(ctx context.Context, ap netip.AddrPort, timeout time.Duration) (net.Conn, error) {
+			d := net.Dialer{Timeout: timeout, KeepAlive: -1}
+			c, err := d.DialTCP(ctx, "tcp", netip.AddrPort{}, ap)
+			if err != nil {
+				return nil, err // not a nil *TCPConn in an interface
+			}
+			return c, nil
+		}
+	} else {
+		m.connect = func(ctx context.Context, ap netip.AddrPort, timeout time.Duration) (net.Conn, error) {
+			ctx, cancel := context.WithTimeout(ctx, timeout)
+			defer cancel()
+			return m.dial(ctx, "tcp", ap.String())
+		}
 	}
 	if m.resolve == nil {
 		m.resolve = func(ctx context.Context, host string) ([]netip.Addr, error) {
@@ -714,16 +733,13 @@ func (m *Manager) Connect(ctx context.Context, backendName string, client netip.
 }
 
 func (m *Manager) attempt(ctx context.Context, ap netip.AddrPort, header []byte, timeout time.Duration) (net.Conn, string, error) {
-	actx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	conn, err := m.dial(actx, "tcp", ap.String())
+	deadline := time.Now().Add(timeout)
+	conn, err := m.connect(ctx, ap, timeout)
 	if err != nil {
 		return nil, classify(err), err
 	}
 	if len(header) > 0 {
-		if dl, ok := actx.Deadline(); ok {
-			_ = conn.SetWriteDeadline(dl)
-		}
+		_ = conn.SetWriteDeadline(deadline)
 		if _, err := conn.Write(header); err != nil {
 			conn.Close()
 			return nil, ReasonHeaderWrite, fmt.Errorf("write PROXY header: %w", err)
@@ -892,7 +908,3 @@ func (m *Manager) Close() {
 	m.mu.Unlock()
 	m.wg.Wait()
 }
-
-// ClientKeepAlive is the TCP keepalive of proxied connections, on both
-// sides: idle 60 s, then 4 probes 15 s apart (design note section 4.1).
-var ClientKeepAlive = net.KeepAliveConfig{Enable: true, Idle: 60 * time.Second, Interval: 15 * time.Second, Count: 4}
