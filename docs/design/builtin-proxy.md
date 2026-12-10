@@ -717,13 +717,18 @@ becomes `listeners[].proxy_filtering`, `config_path` becomes `handoff_path`, and
 
 - One accept goroutine per listener socket. It acquires a limit slot (section 2.8), accepts, and
   starts a handler goroutine.
-- Handler goroutine: set `TCP_NODELAY` and keepalive (idle 60 s, interval 15 s, count 4, set
-  explicitly instead of relying on Go's 15 s default); read the PROXY header if required;
+- Handler goroutine: `TCP_NODELAY` (Go sets it on every TCP connection) and keepalive (idle
+  60 s, interval 15 s, count 4, instead of Go's 15 s default). Keepalive is set once on the
+  listening socket and Linux copies it to accepted sockets; the first connection on each socket
+  checks that Go's accept did not overwrite it, which it does on listeners `net.FileListener`
+  makes after an upgrade, and those get it per connection. Server sockets get no keepalive, as
+  in HAProxy without `srvtcpka` (what 0.2.0 rendered). Then read the PROXY header if required;
   evaluate lists against the **current snapshot**, which is loaded once with an atomic pointer
   load; on deny, close. Then pick a server, dial (with retries), write the outgoing PROXY header
   and any leftover v1 payload, register the connection in the listener's connection table (for
-  revocation and drain), and become the client→server copier. A second goroutine runs
-  server→client.
+  revocation and drain), and become the server→client copier. A second goroutine runs
+  client→server. Clients usually finish first, so that goroutine has normally exited when the
+  handler waits for it, and the join costs no wakeup.
 - So: **two goroutines per established connection**, one per pre-backend connection, one per
   listener, one per health-checked address, one resolver per DNS-named server, one handoff
   watcher, plus the HTTP endpoint.
@@ -785,23 +790,33 @@ There are two copy engines, behind an internal setting used by the load tests:
   splicing in HAProxy is opt-in (`option splice-*`), and the rendered config does not enable it.
   `docs/aws-nlb-proxy.md:782` says HAProxy "splices data"; that sentence will be corrected.
 
-The load test (section 8.4) picks the default. The expectation is that `buffered` wins on memory
-and fds at 50k mostly idle connections, and `splice` wins on CPU for a few bulk flows. If both
-pass, the default is the one with lower memory at 50k connections, because memory is the limit
-that fails hard. Shipping both as user-facing options is not planned (open question 3).
+**Result (load test, section 8.4): `buffered` is the default.** At 50k mostly idle connections
+`splice` held 6 fds per connection and, through the bounded rounds of section 4.4, woke every
+idle direction every 5 s, which used most of a 2-vCPU proxy's CPU at rest (about 0.12 cores
+against 0.03 for `buffered`). `splice` stays as an internal setting for the load tests
+(`NFSYNC_PROXY_COPY_ENGINE=splice`); shipping both as user-facing options is not planned (open
+question 3).
+
+The `buffered` copy runs inside one `RawConn.Read` per deadline period. Each `Read` starts by
+resetting the runtime poller's readiness flag (`prepareRead`), so its first check is a
+non-blocking `MSG_PEEK` of one byte on the socket. Inside the `Read`, the callback returns
+`false` (wait) after a read returned `EAGAIN`: the poller is edge-triggered, and every arrival
+after that read sets the flag again. Reads continue until `EAGAIN` even after a short read,
+because a read stops at a FIN and returns only the data before it.
 
 ### 4.4 Deadlines, idle detection and half-close
 
-- Each direction sets a read deadline of now + its idle timeout (`client` for client→server,
-  `server` for server→client) before each copy round.
-- Rounds are bounded (1 MiB `LimitedReader` for `splice`, natural for `buffered`), so an active
-  direction returns regularly. It then stores `lastActivity` (an atomic per connection) and
-  extends its deadline.
-- On a deadline error with bytes moved in that round: activity, so continue. Without bytes: check
-  `lastActivity`. If the other direction was active within this direction's timeout, extend. If
-  not, "poke" the other direction by setting its read deadline to now, so that a slow trickle in
-  the middle of a round reports its progress. Then re-check once. Only a connection idle in both
-  directions for the full timeout is closed (`close: idle_timeout`).
+- **`buffered`** (default): every chunk copied stores `lastActivity` (an atomic per
+  connection). Each direction's read deadline is `lastActivity` + its idle timeout (`client` for
+  client→server, `server` for server→client), set once and re-armed only when it fires. When it
+  fires, the connection is closed (`close: idle_timeout`) only if neither direction moved a byte
+  for the full timeout; otherwise the deadline is re-armed from the newer `lastActivity`. There
+  are no rounds and no poke. A write that cannot proceed for the timeout (the destination's send
+  buffer stays full) also ends the connection; its deadline is refreshed at most every quarter
+  timeout.
+- **`splice`** (load tests only): rounds are bounded by a 1 MiB `LimitedReader` and a 5 s
+  maximum wait, so an active direction returns regularly, stores `lastActivity` and extends its
+  deadline; an idle one re-checks `lastActivity` at the end of each round.
 - **Half-close.** EOF on client→server calls `CloseWrite()` on the server socket (FIN) and lets
   server→client run to its own EOF, and vice versa. The connection closes when both directions
   are done. The remaining direction keeps its idle timeout, so a peer that half-closes and then
@@ -831,10 +846,13 @@ At 50k concurrent mostly idle connections, that is about 0.5-1.2 GiB with `splic
 idle. A 4 GiB `c7g.large` should hold 50k idle connections with either engine. A 2 GiB
 `t4g.small` probably cannot with `splice`. Section 8.4 decides.
 
+Measured (section 8.4 shakeout, `c7g.large`, `buffered`): about 770 MB RSS with 50k connections
+held, 2 fds per connection, about 0.03 cores at rest.
+
 Expected limits, in the order they are usually hit: network baseline bandwidth, EC2 conntrack
 allowance, kernel conntrack (`docs/aws-nlb-proxy.md:832-856`, unchanged), then proxy memory.
-Connection setup rate is bounded by goroutine start + accept + dial + (optional) PROXY header
-write. It is measured, not predicted.
+Connection setup rate is CPU-bound: see section 8.4 for the measured rate and the gap to
+HAProxy.
 
 ## 5. Lifecycle
 
@@ -1161,6 +1179,61 @@ only in memory, or bring the decision back to the project owner. Results (raw da
 instance details) are committed under `test/load/` and summarised in the release notes and
 `docs/aws-nlb-proxy.md` "Sizing", replacing the HAProxy-based estimates.
 
+#### 8.4.1 Results so far (interim, 2026-12-10)
+
+The rig is in `test/load/` (Terraform, `run.sh`, `analyze.py`). Stacks: proxy `c7g.large`
+(load generator `c7g.4xlarge`, backend `c7g.2xlarge`) and proxy `t4g.small`. HAProxy 3.2.28 runs
+the config nfsync 0.2.0 rendered. The full matrix (L1-L7 on both stacks) has not completed yet:
+the first full run stopped after an hour when the operator's AWS session expired. `run.sh remote`
+now runs each stack from its own load generator.
+
+Defects found and fixed in `nfsync proxy`:
+
+1. **Listen backlog 128.** Go sizes the backlog from `/proc/sys/net/core/somaxconn`, which
+   `ProcSubset=pid` hides; at 128 a burst overflowed the accept queue (SYN cookies, connect
+   timeouts) at about 2000 connections/s. The proxy now re-listens with the largest backlog
+   (`test/systemd` checks it under the real unit).
+2. **`splice` at rest** (section 4.3): 6 fds per connection and a wakeup every 5 s per idle
+   direction. `buffered` is now the default.
+3. **Per-connection overhead**, cut by: keepalive inherited from the listener, no server-side
+   keepalive, `Dialer.DialTCP` with a `netip.AddrPort` (no address parsing, no timer contexts),
+   one `RawConn.Read` per deadline period in the copy, no channel allocation per limiter
+   release, one stack growth per handler. CPU per connection at 15k connections/s on
+   `c7g.large`: 91 µs before, 80 µs after; HAProxy 54 µs.
+
+**L1, `c7g.large`, plain listener** (15 s steps, < 0.1 % errors): HAProxy 30k connections/s
+(35k fails); `nfsync proxy` 17.5k before the optimisations, 20k after (22.5k fails). That is
+**67 % of HAProxy: L1 fails the 80 % criterion.** Measured locally with both engines on two
+CPUs, the same picture: 26.6 µs → 22.3 µs of CPU per connection, HAProxy 16.4 µs.
+
+The remaining cost is the Go runtime's per-connection work: two goroutines, scheduler wakeups,
+poller registration, deadlines, and the syscalls `net` adds (`getsockname`, `getpeername`,
+`SO_ERROR`). HAProxy's event loop does none of it. On EC2 these weigh more than on bare metal
+(thread wakeups are expensive in a VM): the gap is 26 µs per connection there, 6 µs locally.
+
+**Event-loop prototype.** `test/load/evloop/main.go` is a Go forwarder on its own `epoll` loop
+(one locked thread per CPU, `SO_REUSEPORT`, nonblocking connect, read/write copy, half-close)
+with none of the proxy's features. Locally it uses 13.5 µs per connection (HAProxy 16.5 µs, `nfsync
+proxy` 23.5 µs). So Go can match HAProxy's connection rate, but only by replacing the goroutine
+model of section 4.1 with an event loop (open question 13).
+
+Other findings:
+
+- **Ephemeral ports per server address.** Linux `connect()` prefers even source ports. Once the
+  even half of `ip_local_port_range` towards one server address and port is in use (about 32k
+  with the rig's `1024 65535`, about 14k with the default `32768 60999`), every connect scans
+  for a free port. Both engines then run out of CPU. HAProxy degraded without failures, while
+  `nfsync proxy`, which has no limit on concurrent dials, collapsed. The rig spreads the echo
+  backend over four ports. Bounding concurrent dials is open.
+- **Keepalive in the rig.** With 50k connections held, about 1-6 % of the idle ones were closed
+  after their keepalive probes went unanswered: captures showed the load generator's replies
+  leaving it and never reaching the proxy, while probes in the other direction were answered.
+  HAProxy with the same keepalive (`clitcpka` 60 s/15 s/4) lost 610 of 50k the same way.
+  HAProxy without keepalive, as 0.2.0 rendered it, lost none. So L4/L5 loss counts compare
+  different keepalive settings, and the drops themselves are not yet explained.
+- **L3 (HAProxy, first round):** p99 RTT about 200-213 µs direct (backend alone: see the
+  baselines), 707-727 µs through the NLB, at 1k and 10k requests/s.
+
 ## 9. Migration and removal plan
 
 ### 9.1 Release sequence
@@ -1250,4 +1323,10 @@ and environment variables (rejected);
     containers sharing an `emptyDir` for the handoff) in scope for 0.3.0?
 12. **Load-test ownership and budget.** Who runs section 8.4 (AWS account, instance hours), and
     is "same run day" alternation enough to control for noisy neighbours, or should dedicated
+13. **Connection rate (L1 fails).** `nfsync proxy` reaches 67 % of HAProxy's new-connection rate
+    on `c7g.large` (section 8.4.1); the criterion is 80 %. Options: (a) accept it and state the
+    measured rates in the sizing guide; (b) build an event-loop engine (accept, connect with
+    retries, copy, deadlines and the upgrade handoff on `epoll`), which the prototype suggests
+    can reach HAProxy's rate, at the cost of replacing section 4.1's model; (c) keep HAProxy as
+    a supported alternative for connection-heavy hosts.
     hosts be used?

@@ -759,8 +759,9 @@ access, and debug through the proxy's `/status` on 9181.
 
 ## Sizing
 
-The proxy copies data between two sockets (with `splice(2)`, so the bytes stay in the kernel) and
-does very little per byte. On the instance sizes below, CPU is rarely the first limit. These are:
+The proxy copies data between two sockets through a small userspace buffer and does very little
+per byte. On the instance sizes below, CPU is rarely the first limit for long-lived connections;
+it is for very high rates of new connections (item 4). The limits are:
 
 1. **Network bandwidth.** Every byte crosses the proxy host twice (client side and service side).
    Small instances have a low **baseline** bandwidth and burst above it on network credits for a
@@ -768,11 +769,24 @@ does very little per byte. On the instance sizes below, CPU is rarely the first 
 2. **Tracked connections.** Each proxied connection is two kernel conntrack entries (client → proxy,
    proxy → service), plus entries in TIME_WAIT for a while after close. EC2 also tracks every
    NLB connection at the hypervisor, with a per-instance-type maximum.
-3. **Memory per connection.** Goroutine stacks, socket and pipe buffers in the kernel; no
-   userspace buffers while a connection is idle. The design estimate is roughly 15-50 KB per idle
-   connection, more while data moves; measure it in the load test below. The AMI's
+3. **Memory per connection.** Goroutine stacks and socket buffers in the kernel; no userspace
+   buffers while a connection is idle. Measured on `c7g.large`: about 770 MB of proxy RSS with
+   50,000 connections held (about 15 KB each), 2 file descriptors per connection. The AMI's
    `nfsync-configure` caps the proxy's Go heap at 75% of the instance's memory (`GOMEMLIMIT`, drop-in
    `nfsync-proxy.service.d/30-memory.conf`).
+4. **New connections per second.** Each new connection costs the proxy about 80 µs of CPU on
+   `c7g.large`, so a 2-vCPU host sustains about 20,000 new connections per second (measured with
+   64-byte request/response connections; HAProxy 3.2 managed about 30,000 on the same host).
+   Hosts that mostly carry long-lived connections are far from this; for short connections at
+   high rates, scale out, or see the load test in
+   [the design note](design/builtin-proxy.md#841-results-so-far-interim-2026-12-10).
+5. **Source ports per server address.** Every proxied connection to one server address and port
+   uses one local port from `net.ipv4.ip_local_port_range` (default `32768 60999`, about 28,000
+   ports). Linux prefers even ports for `connect()`; once about half the range towards one server
+   is in use, every new connection searches for a free port and CPU use climbs sharply. Above
+   roughly 10,000 concurrent connections (or connections in TIME_WAIT) to a single server
+   address, widen the range (for example `1024 65535`) or spread the backend over more server
+   addresses or ports.
 
 Instance types to start from (us-east-1 on-demand Linux, example prices checked 2026-12-08;
 bandwidth from the

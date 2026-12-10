@@ -260,6 +260,13 @@ resource "aws_lb_target_group" "this" {
   protocol    = "TCP"
   target_type = "instance"
   vpc_id      = aws_vpc.this.id
+  # With client IP preservation, L1 through the NLB failed for both engines
+  # (about half of the dials timed out at 2000/s, while the same ramp went
+  # direct to 30k): one load generator address reuses its source ports
+  # within the NLB's flow lifetime. Without it the NLB connects from its own
+  # addresses and ports, as in a real deployment with many clients.
+  # (Explanation not yet confirmed by a rerun.)
+  preserve_client_ip = false
   health_check {
     protocol            = "TCP"
     interval            = 10

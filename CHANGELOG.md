@@ -54,6 +54,12 @@ unprivileged service, and the agent hands it the manifest's proxy stanza and lis
   by `proxy.log_rate`): `proxy_conn`, `proxy_revoke`, `proxy_limit`, `proxy_stale`,
   `proxy_server_state`, `proxy_config`, `proxy_drain`, `proxy_upgrade`, `proxy_suppressed`.
 - `nfsync-proxy.service` keeps `CAP_NET_BIND_SERVICE` so listeners can use ports below 1024.
+- TCP keepalive on client connections (idle 60s, then 4 probes 15s apart); none towards
+  servers, as with the HAProxy config 0.2.0 rendered. Listening sockets use the largest accept
+  backlog the kernel allows (`net.core.somaxconn`).
+- Load test against HAProxy 3.2 (`test/load/`, design note section 8.4): idle connections cost
+  about 15 KB and 2 file descriptors each; new connections about 80 µs of CPU each on
+  `c7g.large` (sizing in [docs/aws-nlb-proxy.md](docs/aws-nlb-proxy.md#sizing)).
 
 ### Removed
 
