@@ -5,14 +5,19 @@ import (
 	"net"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
 // socket is one listening socket, shared by every config generation that
 // has a listener on its address and port.
 type socket struct {
-	key  string
-	ln   net.Listener
+	key string
+	ln  net.Listener // goroutine engine
+	// fd is the socket's descriptor when event loops (ev) accept from it,
+	// else -1; ln is then closed (see takeFD).
+	fd   int
+	ev   *evEngine
 	once sync.Once
 	done chan struct{}
 	// ka records whether accepted sockets keep the keepalive settings
@@ -30,6 +35,11 @@ const (
 func (s *socket) close() {
 	s.once.Do(func() {
 		close(s.done)
+		if s.fd >= 0 {
+			s.ev.removeListener(s)
+			_ = syscall.Close(s.fd)
+			return
+		}
 		_ = s.ln.Close()
 	})
 }
@@ -44,6 +54,9 @@ type limiter struct {
 	// then (an allocation per release showed in the profile at 10k+
 	// connections/s).
 	waiters bool
+	// notes are one-shot callbacks of event loops waiting for a slot
+	// (notify).
+	notes []func()
 }
 
 func newLimiter(max int) *limiter { return &limiter{max: max, ch: make(chan struct{})} }
@@ -51,8 +64,39 @@ func newLimiter(max int) *limiter { return &limiter{max: max, ch: make(chan stru
 func (l *limiter) setMax(max int) {
 	l.mu.Lock()
 	l.max = max
-	l.wake()
+	notes := l.wake()
 	l.mu.Unlock()
+	run(notes)
+}
+
+// tryAcquire takes a slot if one is free.
+func (l *limiter) tryAcquire() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.max <= 0 || l.n < l.max {
+		l.n++
+		return true
+	}
+	return false
+}
+
+// notify calls f once when a slot may have become free (at once if one is
+// free now). f runs on the releasing goroutine and must not block.
+func (l *limiter) notify(f func()) {
+	l.mu.Lock()
+	if l.max <= 0 || l.n < l.max {
+		l.mu.Unlock()
+		f()
+		return
+	}
+	l.notes = append(l.notes, f)
+	l.mu.Unlock()
+}
+
+func run(fs []func()) {
+	for _, f := range fs {
+		f()
+	}
 }
 
 // acquire takes a slot, waiting while the limit is reached. It returns
@@ -80,22 +124,31 @@ func (l *limiter) acquire(done <-chan struct{}) (ok, waited bool) {
 func (l *limiter) release() {
 	l.mu.Lock()
 	l.n--
-	l.wake()
+	notes := l.wake()
 	l.mu.Unlock()
+	run(notes)
 }
 
-// wake wakes every waiter, which then re-checks the limit. l.mu is held.
-func (l *limiter) wake() {
+// wake wakes every waiter, which then re-checks the limit, and returns the
+// notify callbacks to call once l.mu is released. l.mu is held.
+func (l *limiter) wake() []func() {
 	if l.waiters {
 		close(l.ch)
 		l.ch = make(chan struct{})
 		l.waiters = false
 	}
+	notes := l.notes
+	l.notes = nil
+	return notes
 }
 
 // listenerLimiter returns the per-listener limiter for name, sized max.
 func (p *Proxy) listenerLimiter(name string, max int) *limiter {
-	v, _ := p.limiters.LoadOrStore(name, newLimiter(max))
+	v, ok := p.limiters.Load(name)
+	if !ok {
+		// LoadOrStore alone would build a limiter per connection.
+		v, _ = p.limiters.LoadOrStore(name, newLimiter(max))
+	}
 	l := v.(*limiter)
 	l.mu.Lock()
 	changed := l.max != max

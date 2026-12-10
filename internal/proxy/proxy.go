@@ -119,6 +119,7 @@ type Proxy struct {
 	global   *limiter
 	logs     *eventLimiter
 	nextID   atomic.Uint64
+	ev       *evEngine      // nil: goroutine engine
 	wg       sync.WaitGroup // accept loops and connections
 	closing  atomic.Bool
 }
@@ -149,6 +150,9 @@ func New(o Options) *Proxy {
 	}
 	p := &Proxy{o: o, log: o.Log, m: m, sockets: map[string]*socket{}, states: map[string]string{}}
 	p.conns.init()
+	if proxyEngine == engineEvloop {
+		p.ev = &evEngine{p: p}
+	}
 	p.global = newLimiter(o.MaxConnections)
 	p.logs = newEventLimiter(o.Now)
 	return p
@@ -219,6 +223,12 @@ func (p *Proxy) Apply(ctx context.Context, raw []byte, cfg *handoff.Config, ao A
 		return nil, err
 	}
 
+	if p.ev != nil {
+		if err := p.ev.start(); err != nil {
+			p.log.Error("proxy event loops unavailable; using the goroutine engine", "err", err)
+			p.ev = nil
+		}
+	}
 	// Bind new sockets first.
 	var fresh []*socket
 	var results []ListenerResult
@@ -236,13 +246,18 @@ func (p *Proxy) Apply(ctx context.Context, raw []byte, cfg *handoff.Config, ao A
 			continue
 		}
 		prepareListener(ln)
-		s := &socket{key: k, ln: ln, done: make(chan struct{})}
+		s := &socket{key: k, ln: ln, fd: -1, done: make(chan struct{})}
+		if p.ev != nil {
+			if fd, ok := takeFD(ln); ok {
+				s.fd, s.ev, s.ln = fd, p.ev, nil
+			}
+		}
 		fresh = append(fresh, s)
 		results = append(results, ListenerResult{Name: l.Name, Bound: true})
 	}
 	if len(failed) > 0 {
 		for _, s := range fresh {
-			_ = s.ln.Close()
+			s.close() // not yet in any loop
 		}
 		return results, fmt.Errorf("listeners not bound: %s", joinErrs(failed))
 	}
@@ -252,6 +267,10 @@ func (p *Proxy) Apply(ctx context.Context, raw []byte, cfg *handoff.Config, ao A
 	p.snap.Store(next)
 	for _, s := range fresh {
 		p.sockets[s.key] = s
+		if s.fd >= 0 {
+			_ = s.ev.addListener(s) // started above
+			continue
+		}
 		p.wg.Add(1)
 		go p.acceptLoop(s)
 	}
@@ -498,11 +517,13 @@ func (p *Proxy) Shutdown(ctx context.Context) {
 	go func() { p.wg.Wait(); close(done) }()
 	select {
 	case <-done:
-		return
 	case <-ctx.Done():
+		p.conns.each(func(c *conn) { c.abort(closeDrain) })
+		<-done
 	}
-	p.conns.each(func(c *conn) { c.abort(closeDrain) })
-	<-done
+	if p.ev != nil {
+		p.ev.stop()
+	}
 }
 
 // ListenerFiles returns a duplicate of every listening socket, keyed by
@@ -514,11 +535,15 @@ func (p *Proxy) ListenerFiles() (map[string]*os.File, error) {
 	defer p.applyMu.Unlock()
 	out := map[string]*os.File{}
 	for k, s := range p.sockets {
-		fl, ok := s.ln.(interface{ File() (*os.File, error) })
-		if !ok {
+		var f *os.File
+		var err error
+		if s.fd >= 0 {
+			f, err = dupFile(s.fd, k)
+		} else if fl, ok := s.ln.(interface{ File() (*os.File, error) }); ok {
+			f, err = fl.File()
+		} else {
 			continue
 		}
-		f, err := fl.File()
 		if err != nil {
 			for _, f := range out {
 				f.Close()
@@ -580,6 +605,8 @@ func prepareListener(ln net.Listener) {
 	_ = rc.Control(func(fd uintptr) {
 		_ = syscall.Listen(int(fd), 1<<16-1)
 		setKeepAlive(int(fd))
+		// Inherited by accepted sockets too (Go sets it on those it accepts).
+		_ = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_TCP, syscall.TCP_NODELAY, 1)
 	})
 }
 
@@ -625,4 +652,13 @@ func (s *socket) keepAlive(c *net.TCPConn) {
 		}
 		setKeepAlive(int(fd))
 	})
+}
+
+// dupFile returns a duplicate of fd as a file named name.
+func dupFile(fd int, name string) (*os.File, error) {
+	nfd, _, e := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd), syscall.F_DUPFD_CLOEXEC, 0)
+	if e != 0 {
+		return nil, os.NewSyscallError("fcntl", e)
+	}
+	return os.NewFile(nfd, name), nil
 }

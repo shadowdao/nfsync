@@ -27,6 +27,8 @@ vet:
 
 test:
 	$(GO) test ./...
+	# The proxy's goroutine engine (NFSYNC_PROXY_ENGINE=goroutine) too.
+	NFSYNC_PROXY_ENGINE=goroutine $(GO) test ./internal/proxy/...
 
 # The race detector needs cgo; only the test binary uses it, the shipped binary stays static.
 race:

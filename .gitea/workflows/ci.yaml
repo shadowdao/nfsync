@@ -30,6 +30,8 @@ jobs:
         run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
       - name: unit tests
         run: go test -race=false ./...
+      - name: unit tests, proxy goroutine engine
+        run: NFSYNC_PROXY_ENGINE=goroutine go test ./internal/proxy/...
       - name: schema is up to date
         run: |
           make build

@@ -45,7 +45,8 @@ type conn struct {
 	id       uint64
 	listener string
 	client   netip.Addr
-	cc, sc   *net.TCPConn
+	cc, sc   *net.TCPConn // goroutine engine
+	ev       *loopConn    // event-loop engine
 
 	lastActivity atomic.Int64 // unix nanos, either direction
 	mu           sync.Mutex
@@ -58,18 +59,29 @@ func (c *conn) touch() { c.lastActivity.Store(time.Now().UnixNano()) }
 // resets the client side so that a client behind a load balancer notices
 // at once.
 func (c *conn) abort(reason string) {
-	c.mu.Lock()
-	if c.reason != "" {
-		c.mu.Unlock()
+	if !c.setReason(reason) {
 		return
 	}
-	c.reason = reason
-	c.mu.Unlock()
+	if ec := c.ev; ec != nil {
+		ec.l.post(ec.kill)
+		return
+	}
 	if reason == closeRevoked {
 		_ = c.cc.SetLinger(0)
 	}
 	_ = c.cc.Close()
 	_ = c.sc.Close()
+}
+
+// setReason records reason unless one is set; it reports whether it did.
+func (c *conn) setReason(reason string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.reason != "" {
+		return false
+	}
+	c.reason = reason
+	return true
 }
 
 func (c *conn) abortReason() string {

@@ -159,6 +159,7 @@ type Manager struct {
 	noLoops bool
 
 	table           atomic.Pointer[table]
+	dialInjected    bool         // Options.Dial set: Dialing unusable
 	connectTimeout  atomic.Int64 // time.Duration
 	resolveInterval atomic.Int64 // time.Duration
 
@@ -271,6 +272,7 @@ func NewManager(o Options) *Manager {
 			return c, nil
 		}
 	} else {
+		m.dialInjected = true
 		m.connect = func(ctx context.Context, ap netip.AddrPort, timeout time.Duration) (net.Conn, error) {
 			ctx, cancel := context.WithTimeout(ctx, timeout)
 			defer cancel()
