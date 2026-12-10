@@ -135,7 +135,8 @@ func cmdProxy(args []string) error {
 			log.Warn("proxy: backend state from the previous process unusable; starting fresh", "err", err)
 		}
 	}
-	var lc net.ListenConfig
+	// KeepAlive -1: the proxy sets its own keepalive on each connection.
+	lc := net.ListenConfig{KeepAlive: -1}
 	p := proxy.New(proxy.Options{
 		Log: log, Connector: proxy.NewConnector(m), DrainTimeout: f.drainTimeout,
 		Listen: func(ctx context.Context, network, addr string) (net.Listener, error) {

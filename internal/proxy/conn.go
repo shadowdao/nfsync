@@ -12,10 +12,10 @@ import (
 	"runtime/debug"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/shadowdao/nfsync/internal/events"
+	"github.com/shadowdao/nfsync/internal/proxy/backend"
 	"github.com/shadowdao/nfsync/internal/proxy/handoff"
 	"github.com/shadowdao/nfsync/internal/proxy/proxyproto"
 )
@@ -214,8 +214,9 @@ func (p *Proxy) handle(nc net.Conn, name string) {
 		_ = cc.Close()
 		return
 	}
-	_ = cc.SetNoDelay(true)
-	_ = cc.SetKeepAliveConfig(net.KeepAliveConfig{Enable: true, Idle: 60 * time.Second, Interval: 15 * time.Second, Count: 4})
+	// Go enables TCP_NODELAY on every TCP connection; listeners the proxy
+	// opens leave keepalive to this call (KeepAlive: -1).
+	_ = cc.SetKeepAliveConfig(backend.ClientKeepAlive)
 	peer := addrPort(cc.RemoteAddr())
 	dst := addrPort(cc.LocalAddr())
 	ev := &connEvent{listener: name, peer: peer, client: peer, header: "none", start: start}
@@ -276,7 +277,6 @@ func (p *Proxy) handle(nc net.Conn, name string) {
 		p.logConn(ev, snap.cfg)
 		return
 	}
-	_ = sc.SetNoDelay(true)
 	c := &conn{id: p.nextID.Add(1), listener: name, client: client, cc: cc, sc: sc}
 	c.touch()
 	p.conns.add(c)
@@ -325,29 +325,30 @@ func readHeader(c *net.TCPConn, deadline time.Time) (proxyproto.Header, error) {
 // pipe copies both directions until both are done or one fails, and
 // returns the bytes client→server, server→client and the close reason.
 func (p *Proxy) pipe(c *conn, t handoff.Timeouts) (in, out int64, reason string) {
-	type result struct {
-		side, how string // side: "client" or "server"; how: "fin", "rst", "idle", "error"
-	}
 	var nIn, nOut atomic.Int64
-	results := make(chan result, 2)
-	go func() {
-		results <- result{"server", copyDir(c, c.sc, c.cc, t.Server.D(), &nOut)}
-	}()
-	go func() {
-		results <- result{"client", copyDir(c, c.cc, c.sc, t.Client.D(), &nIn)}
-	}()
-	first := <-results
-	if first.how != "fin" {
-		c.failFrom(first.side, first.how)
-		<-results
-	} else if second := <-results; second.how != "fin" {
-		c.failFrom(second.side, second.how)
+	var firstSide atomic.Pointer[string]
+	// end records the first direction to finish and, on a failure, ends
+	// the connection at once, so the other direction stops waiting.
+	end := func(side, how string) {
+		firstSide.CompareAndSwap(nil, &side)
+		if how != "fin" {
+			c.failFrom(side, how)
+		}
 	}
+	// The server→client direction gets a goroutine; client→server runs in
+	// this one (one goroutine fewer per connection).
+	done := make(chan struct{})
+	go func() {
+		end("server", copyDir(c, c.sc, c.cc, t.Server.D(), &nOut))
+		close(done)
+	}()
+	end("client", copyDir(c, c.cc, c.sc, t.Client.D(), &nIn))
+	<-done
 	_ = c.cc.Close()
 	_ = c.sc.Close()
 	reason = c.abortReason()
 	if reason == "" {
-		reason = first.side + "_fin"
+		reason = *firstSide.Load() + "_fin"
 	}
 	return nIn.Load(), nOut.Load(), reason
 }
@@ -368,55 +369,5 @@ func (c *conn) failFrom(side, how string) {
 		c.abort(closeIdle)
 	default:
 		c.abort(closeError)
-	}
-}
-
-// copyDir copies src→dst in bounded rounds (section 4.4). It returns
-// "fin" after EOF (having half-closed dst), "rst" on a reset by src's
-// peer, "idle" when the connection was idle in both directions for idle,
-// or "error".
-func copyDir(c *conn, src, dst *net.TCPConn, idle time.Duration, n *atomic.Int64) string {
-	round := min(idle, roundMaxWait)
-	for {
-		start := time.Now()
-		_ = src.SetReadDeadline(start.Add(round))
-		// The write deadline is one round longer than the read deadline,
-		// so the two cannot be confused when round == idle.
-		_ = dst.SetWriteDeadline(start.Add(idle + round))
-		// io.Copy into a *net.TCPConn from a LimitedReader over a
-		// *net.TCPConn uses splice(2); any other wrapper would disable it.
-		k, err := io.Copy(dst, &io.LimitedReader{R: src, N: copyRound})
-		if k > 0 {
-			n.Add(k)
-			c.touch()
-		}
-		switch {
-		case err == nil && k == copyRound:
-			continue
-		case err == nil:
-			_ = dst.CloseWrite()
-			return "fin"
-		case errors.Is(err, os.ErrDeadlineExceeded):
-			if k > 0 {
-				continue
-			}
-			if time.Since(start) >= idle+round {
-				return "idle" // dst accepted no data for longer than the timeout
-			}
-			// No bytes this round. The other direction reports at least
-			// every round, so allow one extra round before deciding.
-			last := time.Unix(0, c.lastActivity.Load())
-			if time.Since(last) >= idle+round {
-				return "idle"
-			}
-		case c.abortReason() != "":
-			return "error"
-		case errors.Is(err, syscall.ECONNRESET):
-			return "rst"
-		case errors.Is(err, syscall.EPIPE):
-			return "error"
-		default:
-			return "error"
-		}
 	}
 }

@@ -253,7 +253,9 @@ func NewManager(o Options) *Manager {
 		m.log = slog.New(slog.DiscardHandler)
 	}
 	if m.dial == nil {
-		var d net.Dialer
+		// Keepalive as on the client side (design note section 4.1),
+		// instead of Go's 15 s default.
+		d := net.Dialer{KeepAliveConfig: ClientKeepAlive}
 		m.dial = d.DialContext
 	}
 	if m.resolve == nil {
@@ -890,3 +892,7 @@ func (m *Manager) Close() {
 	m.mu.Unlock()
 	m.wg.Wait()
 }
+
+// ClientKeepAlive is the TCP keepalive of proxied connections, on both
+// sides: idle 60 s, then 4 probes 15 s apart (design note section 4.1).
+var ClientKeepAlive = net.KeepAliveConfig{Enable: true, Idle: 60 * time.Second, Interval: 15 * time.Second, Count: 4}

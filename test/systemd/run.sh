@@ -69,7 +69,7 @@ if ! docker image inspect "$image" >/dev/null 2>&1; then
 	step "building $image from $base_image"
 	docker build -q -t "$image" - >/dev/null <<EOF
 FROM $base_image
-RUN dnf install -y systemd nftables util-linux procps-ng findutils && dnf clean all && \
+RUN dnf install -y systemd nftables util-linux procps-ng findutils iproute && dnf clean all && \
     systemctl mask systemd-logind.service getty.target console-getty.service systemd-firstboot.service
 STOPSIGNAL SIGRTMIN+3
 CMD ["/usr/sbin/init"]
@@ -155,7 +155,11 @@ pid=$(mainpid)
 capeff=$(x "grep CapEff /proc/$pid/status | awk '{print \$2}'")
 [[ $capeff == 0000000000000400 ]] || fail "proxy capabilities: CapEff=$capeff (want only cap_net_bind_service)"
 [[ $(x 'ithelper client -addr 127.0.0.1:8443') == "ok b1" ]] || fail "forwarding: $(x 'ithelper client -addr 127.0.0.1:8443')"
-step "   proxy pid $pid, user nfsync-proxy, CapEff $capeff; forwarding ok"
+# Go sizes the accept backlog from /proc/sys/net/core/somaxconn, which the
+# unit's ProcSubset=pid hides; the proxy raises it itself (else 128).
+backlog=$(x "ss -Hltn 'sport = :8443'" | awk '{print $3}')
+((backlog > 128)) || fail "listen backlog $backlog (Go's fallback without /proc/sys)"
+step "   proxy pid $pid, user nfsync-proxy, CapEff $capeff, backlog $backlog; forwarding ok"
 
 step "2. systemctl reload: new main process, no failed or lost connection"
 x 'ithelper loop -addr 127.0.0.1:8443 -duration 6s -interval 20ms >/tmp/loop.out 2>&1 &

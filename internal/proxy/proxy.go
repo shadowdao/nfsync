@@ -132,7 +132,9 @@ func New(o Options) *Proxy {
 		o.Now = time.Now
 	}
 	if o.Listen == nil {
-		var lc net.ListenConfig
+		// KeepAlive -1: handle sets the proxy's own keepalive; Go's default
+		// would cost four more setsockopt calls per connection.
+		lc := net.ListenConfig{KeepAlive: -1}
 		o.Listen = lc.Listen
 	}
 	if o.DrainTimeout <= 0 {
@@ -233,6 +235,7 @@ func (p *Proxy) Apply(ctx context.Context, raw []byte, cfg *handoff.Config, ao A
 			failed = append(failed, fmt.Sprintf("%s (%s): %v", l.Name, k, err))
 			continue
 		}
+		raiseBacklog(ln)
 		s := &socket{key: k, ln: ln, done: make(chan struct{})}
 		fresh = append(fresh, s)
 		results = append(results, ListenerResult{Name: l.Name, Bound: true})
@@ -548,4 +551,27 @@ func DefaultMaxConnections() int {
 	}
 	n := (int64(min(rl.Cur, 1<<30)) - 512) / 2
 	return int(max(n, 64))
+}
+
+// raiseBacklog sets ln's accept backlog to the most the kernel allows.
+// Go sizes it from /proc/sys/net/core/somaxconn and falls back to 128 when
+// that file cannot be read, which is the case under nfsync-proxy.service
+// (ProcSubset=pid hides /proc/sys). At 128 a burst of new connections
+// overflows the accept queue: the load test (section 8.4) saw SYN cookies,
+// connect timeouts and half-open connections at about 2000 connections/s.
+// listen(2) on a listening socket only changes its backlog, and the kernel
+// caps the value at the real net.core.somaxconn. Sockets inherited in an
+// upgrade get the same treatment (it is idempotent).
+func raiseBacklog(ln net.Listener) {
+	sc, ok := ln.(syscall.Conn)
+	if !ok {
+		return
+	}
+	rc, err := sc.SyscallConn()
+	if err != nil {
+		return
+	}
+	_ = rc.Control(func(fd uintptr) {
+		_ = syscall.Listen(int(fd), 1<<16-1)
+	})
 }
