@@ -7,6 +7,7 @@ import (
 	"github.com/shadowdao/nfsync/internal/config"
 	"github.com/shadowdao/nfsync/internal/proxy/handoff"
 	"github.com/shadowdao/nfsync/internal/proxy/ipset"
+	"github.com/shadowdao/nfsync/internal/proxy/tlshello"
 )
 
 // Listener states (design note section 6), as in the agent's policy_state.
@@ -25,6 +26,12 @@ const (
 	VerdictNoServer      = "no_server"
 	VerdictConnectFailed = "connect_failed"
 	VerdictFailClosed    = "fail_closed"
+	// VerdictLimited: a per-client limit (reason per_client_connections
+	// or per_client_rate).
+	VerdictLimited = "limited"
+	// VerdictNoRoute: no route matched and the listener has no default
+	// backend.
+	VerdictNoRoute = "no_route"
 )
 
 // namedSet is one list of a listener.
@@ -41,6 +48,8 @@ type policy struct {
 	allow []namedSet
 	// allowFailOpen is the handoff's local.allow_fail_open.
 	allowFailOpen bool
+	// router routes by TLS server name (listeners with routes), else nil.
+	router *tlshello.Router
 }
 
 // state returns the listener's staleness state at now, given the time

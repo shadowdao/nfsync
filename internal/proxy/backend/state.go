@@ -30,9 +30,11 @@ type savedServer struct {
 	LastChange time.Time `json:"last_change"`
 	LastError  string    `json:"last_error,omitempty"`
 	DNSError   string    `json:"dns_error,omitempty"`
+	// Draining (SetDrain). Added in 0.3.0 within format 1: older processes ignore it.
+	Draining bool `json:"draining,omitempty"`
 }
 
-// State returns the health and DNS state of every current server as JSON, for the new process
+// State returns the health, DNS and drain state of every current server as JSON, for the new process
 // of a binary upgrade.
 func (m *Manager) State() ([]byte, error) {
 	doc := stateDoc{Format: StateFormat, Servers: []savedServer{}}
@@ -51,6 +53,7 @@ func (m *Manager) State() ([]byte, error) {
 				LastChange:  s.lastChange,
 				LastError:   s.lastErr,
 				DNSError:    s.dnsErr,
+				Draining:    s.draining.Load(),
 			}
 			if a := s.addr.Load(); a != nil {
 				st.Resolved = a.String()
@@ -63,8 +66,8 @@ func (m *Manager) State() ([]byte, error) {
 }
 
 // Restore loads a State document from the previous process. Call it before the first Update:
-// servers that Update creates with a matching identity start from the saved health and DNS
-// state instead of fresh. A name-based server is still resolved by Update; if the address
+// servers that Update creates with a matching identity start from the saved health, DNS and
+// drain state instead of fresh (without slow start). A name-based server is still resolved by Update; if the address
 // differs from the saved one, its health state restarts.
 func (m *Manager) Restore(b []byte) error {
 	var doc stateDoc
@@ -106,4 +109,5 @@ func (s *server) restore(st savedServer) {
 		s.lastChange = st.LastChange
 	}
 	s.lastErr, s.dnsErr = st.LastError, st.DNSError
+	s.draining.Store(st.Draining)
 }

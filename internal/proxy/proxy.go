@@ -17,14 +17,17 @@ import (
 	"net/netip"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/shadowdao/nfsync/internal/events"
+	"github.com/shadowdao/nfsync/internal/proxy/clientlimit"
 	"github.com/shadowdao/nfsync/internal/proxy/handoff"
 	"github.com/shadowdao/nfsync/internal/proxy/ipset"
+	"github.com/shadowdao/nfsync/internal/proxy/tlshello"
 )
 
 // Upstream is the server a connection was forwarded to.
@@ -52,6 +55,9 @@ type Options struct {
 	Now func() time.Time
 	// Listen opens a listening socket (default: net.ListenConfig).
 	Listen func(ctx context.Context, network, addr string) (net.Listener, error)
+	// ListenPacket opens a UDP listener's socket (default:
+	// net.ListenConfig).
+	ListenPacket func(ctx context.Context, network, addr string) (net.PacketConn, error)
 	// DrainTimeout bounds how long connections of a removed listener, or
 	// of the whole proxy on Shutdown, may continue. Default 120s.
 	DrainTimeout time.Duration
@@ -119,9 +125,14 @@ type Proxy struct {
 	global   *limiter
 	logs     *eventLimiter
 	nextID   atomic.Uint64
-	ev       *evEngine      // nil: goroutine engine
-	wg       sync.WaitGroup // accept loops and connections
-	closing  atomic.Bool
+	// ev runs the event loops: TCP listeners' when tcpEv (the default
+	// engine), UDP listeners' always.
+	ev        *evEngine
+	tcpEv     bool
+	clients   sync.Map // listener name -> *clientlimit.Table
+	sweepOnce sync.Once
+	wg        sync.WaitGroup // accept loops and connections
+	closing   atomic.Bool
 }
 
 // New returns a Proxy with no config: it serves nothing until Apply.
@@ -138,6 +149,10 @@ func New(o Options) *Proxy {
 		lc := net.ListenConfig{KeepAlive: -1}
 		o.Listen = lc.Listen
 	}
+	if o.ListenPacket == nil {
+		var lc net.ListenConfig
+		o.ListenPacket = lc.ListenPacket
+	}
 	if o.DrainTimeout <= 0 {
 		o.DrainTimeout = 120 * time.Second
 	}
@@ -150,9 +165,8 @@ func New(o Options) *Proxy {
 	}
 	p := &Proxy{o: o, log: o.Log, m: m, sockets: map[string]*socket{}, states: map[string]string{}}
 	p.conns.init()
-	if proxyEngine == engineEvloop {
-		p.ev = &evEngine{p: p}
-	}
+	p.ev = &evEngine{p: p}
+	p.tcpEv = proxyEngine == engineEvloop
 	p.global = newLimiter(o.MaxConnections)
 	p.logs = newEventLimiter(o.Now)
 	return p
@@ -181,8 +195,98 @@ func (p *Proxy) Config() *handoff.Config {
 	return nil
 }
 
+// clientTable returns the per-client limit table of a listener, or nil
+// without per_client limits. Counts carry over config changes.
+func (p *Proxy) clientTable(name string, pc *handoff.PerClient) *clientlimit.Table {
+	if pc == nil {
+		return nil
+	}
+	lim := clientlimit.Limits{MaxConns: pc.MaxConnections, MaxRate: pc.MaxRate, Period: pc.RatePeriod.D()}
+	v, ok := p.clients.Load(name)
+	if !ok {
+		v, ok = p.clients.LoadOrStore(name, clientlimit.New(lim, maxTrackedClients))
+		if !ok {
+			p.sweepOnce.Do(func() { go p.sweepClients() })
+		}
+	}
+	t := v.(*clientlimit.Table)
+	if t.Limits() != lim {
+		t.SetLimits(lim)
+	}
+	return t
+}
+
+// maxTrackedClients bounds each listener's per-client table (about 100
+// bytes per client); beyond it new clients are not limited.
+const maxTrackedClients = 1 << 20
+
+// sweepClients forgets idle clients of the per-client tables.
+func (p *Proxy) sweepClients() {
+	t := time.NewTicker(5 * time.Second)
+	defer t.Stop()
+	for range t.C {
+		if p.closing.Load() {
+			return
+		}
+		now := time.Now().UnixNano()
+		p.clients.Range(func(_, v any) bool {
+			v.(*clientlimit.Table).Sweep(now)
+			return true
+		})
+	}
+}
+
+// bindKey identifies a listener's socket: "10.0.0.1:443", "[::]:5432", and
+// for UDP "udp/10.0.0.1:53". Upgrades hand sockets over by this key.
 func bindKey(l handoff.Listener) string {
-	return net.JoinHostPort(l.Address, fmt.Sprint(l.Port))
+	k := net.JoinHostPort(l.Address, fmt.Sprint(l.Port))
+	if l.Mode == handoff.ModeUDP {
+		return "udp/" + k
+	}
+	return k
+}
+
+func hasUDP(cfg *handoff.Config) bool {
+	for _, l := range cfg.Proxy.Listeners {
+		if l.Mode == handoff.ModeUDP {
+			return true
+		}
+	}
+	return false
+}
+
+// bindTCP opens a TCP listener's socket.
+func (p *Proxy) bindTCP(ctx context.Context, l handoff.Listener, k string) (*socket, error) {
+	ln, err := p.o.Listen(ctx, network(l.Address), k)
+	if err != nil {
+		return nil, err
+	}
+	prepareListener(ln)
+	s := &socket{key: k, ln: ln, fd: -1, done: make(chan struct{})}
+	if p.tcpEv {
+		if fd, ok := takeFD(ln); ok {
+			s.fd, s.ev, s.ln = fd, p.ev, nil
+		}
+	}
+	return s, nil
+}
+
+// bindUDP opens a UDP listener's socket, which the event loops serve
+// whatever the TCP engine.
+func (p *Proxy) bindUDP(ctx context.Context, l handoff.Listener, k string, loopsErr error) (*socket, error) {
+	if loopsErr != nil {
+		return nil, fmt.Errorf("UDP needs the event loops: %w", loopsErr)
+	}
+	pc, err := p.o.ListenPacket(ctx, "udp"+strings.TrimPrefix(network(l.Address), "tcp"), net.JoinHostPort(l.Address, fmt.Sprint(l.Port)))
+	if err != nil {
+		return nil, err
+	}
+	fd, ok := takeFD(pc)
+	if !ok {
+		pc.Close()
+		return nil, errors.New("UDP socket has no descriptor")
+	}
+	return &socket{key: k, fd: fd, ev: p.ev, udp: true, done: make(chan struct{})}, nil
 }
 
 func network(addr string) string {
@@ -223,10 +327,11 @@ func (p *Proxy) Apply(ctx context.Context, raw []byte, cfg *handoff.Config, ao A
 		return nil, err
 	}
 
-	if p.ev != nil {
-		if err := p.ev.start(); err != nil {
-			p.log.Error("proxy event loops unavailable; using the goroutine engine", "err", err)
-			p.ev = nil
+	var loopsErr error
+	if p.tcpEv || hasUDP(cfg) {
+		if loopsErr = p.ev.start(); loopsErr != nil && p.tcpEv {
+			p.log.Error("proxy event loops unavailable; using the goroutine engine", "err", loopsErr)
+			p.tcpEv = false
 		}
 	}
 	// Bind new sockets first.
@@ -239,18 +344,17 @@ func (p *Proxy) Apply(ctx context.Context, raw []byte, cfg *handoff.Config, ao A
 			results = append(results, ListenerResult{Name: l.Name, Bound: true})
 			continue
 		}
-		ln, err := p.o.Listen(ctx, network(l.Address), k)
+		var s *socket
+		var err error
+		if l.Mode == handoff.ModeUDP {
+			s, err = p.bindUDP(ctx, l, k, loopsErr)
+		} else {
+			s, err = p.bindTCP(ctx, l, k)
+		}
 		if err != nil {
 			results = append(results, ListenerResult{Name: l.Name, Err: err})
 			failed = append(failed, fmt.Sprintf("%s (%s): %v", l.Name, k, err))
 			continue
-		}
-		prepareListener(ln)
-		s := &socket{key: k, ln: ln, fd: -1, done: make(chan struct{})}
-		if p.ev != nil {
-			if fd, ok := takeFD(ln); ok {
-				s.fd, s.ev, s.ln = fd, p.ev, nil
-			}
 		}
 		fresh = append(fresh, s)
 		results = append(results, ListenerResult{Name: l.Name, Bound: true})
@@ -267,6 +371,10 @@ func (p *Proxy) Apply(ctx context.Context, raw []byte, cfg *handoff.Config, ao A
 	p.snap.Store(next)
 	for _, s := range fresh {
 		p.sockets[s.key] = s
+		if s.udp {
+			_ = s.ev.addUDP(s) // started above
+			continue
+		}
 		if s.fd >= 0 {
 			_ = s.ev.addListener(s) // started above
 			continue
@@ -369,6 +477,17 @@ func (p *Proxy) build(cfg *handoff.Config, hash string, old *snapshot) (*snapsho
 		}
 		for _, n := range l.Allow {
 			pol.allow = append(pol.allow, namedSet{n, sets[n]})
+		}
+		if len(l.Routes) > 0 {
+			routes := make([]tlshello.Route, len(l.Routes))
+			for i, r := range l.Routes {
+				routes[i] = tlshello.Route{SNI: r.SNI, Backend: r.Backend}
+			}
+			r, err := tlshello.NewRouter(routes, l.Backend)
+			if err != nil {
+				return nil, fmt.Errorf("listener %s: %w", l.Name, err)
+			}
+			pol.router = r
 		}
 		s.policies[l.Name] = pol
 		s.byBind[bindKey(l)] = l.Name

@@ -122,6 +122,8 @@ type Metrics struct {
 	revoked       map[string]uint64
 	revSkipped    map[string]uint64
 	limits        map[key2]uint64 // listener, scope
+	queueTimeouts map[string]uint64
+	queued        map[string]int // backend: current waiters (a gauge; 0 is not stored)
 	panics        uint64
 }
 
@@ -139,6 +141,8 @@ func NewMetrics() *Metrics {
 		revoked:       map[string]uint64{},
 		revSkipped:    map[string]uint64{},
 		limits:        map[key2]uint64{},
+		queueTimeouts: map[string]uint64{},
+		queued:        map[string]int{},
 	}
 }
 
@@ -240,6 +244,25 @@ func (m *Metrics) ConnectLatency(backendName string, d time.Duration) {
 func (m *Metrics) DNSError(backendName, server string) {
 	m.mu.Lock()
 	m.dnsErrors[key2{backendName, server}]++
+	m.mu.Unlock()
+}
+
+// Queued records the number of connections waiting in a backend's queue (backend.Metrics).
+func (m *Metrics) Queued(backendName string, n int) {
+	m.mu.Lock()
+	if n > 0 {
+		m.queued[backendName] = n
+	} else {
+		delete(m.queued, backendName)
+	}
+	m.mu.Unlock()
+}
+
+// QueueTimeout counts a connection that left a backend's queue at timeouts.queue
+// (backend.Metrics).
+func (m *Metrics) QueueTimeout(backendName string) {
+	m.mu.Lock()
+	m.queueTimeouts[backendName]++
 	m.mu.Unlock()
 }
 
@@ -370,8 +393,23 @@ func (m *Metrics) families(g Gauges) []family {
 			c2(m.limits, "listener", "scope")),
 		ctr("nfsync_proxy_dns_errors_total", "Failed DNS resolutions of backend server addresses.",
 			c2(m.dnsErrors, "backend", "server")),
+		ctr("nfsync_proxy_backend_queue_timeouts_total", "Connections closed after waiting timeouts.queue in a backend's queue for a server below max_connections.",
+			c1(m.queueTimeouts, "backend")),
 		ctr("nfsync_proxy_panics_total", "Panics recovered in connection handlers.", []series{v(float64(m.panics))}),
 	}
+	// Queue sizes: every current backend (0 when none waits), plus any other reported.
+	var queued []series
+	inConfig := map[string]bool{}
+	for _, b := range g.Backends {
+		inConfig[b.Name] = true
+		queued = append(queued, v(float64(m.queued[b.Name]), "backend", b.Name))
+	}
+	for b, n := range m.queued {
+		if !inConfig[b] {
+			queued = append(queued, v(float64(n), "backend", b))
+		}
+	}
+	fams = append(fams, gauge("nfsync_proxy_backend_queued", "Connections waiting in a backend's queue because every eligible server is at max_connections.", queued))
 	m.mu.Unlock()
 
 	var active []series
@@ -393,7 +431,7 @@ func (m *Metrics) families(g Gauges) []family {
 	fams = append(fams,
 		gauge("nfsync_proxy_active_connections", "Open client connections by listener.", active),
 		gauge("nfsync_proxy_listener_state", "Listener state, one-hot: enforcing, failed_closed, failed_closed_new, failed_open.", states),
-		gauge("nfsync_proxy_server_up", "1 when a backend server receives new connections (healthy and resolved).", up),
+		gauge("nfsync_proxy_server_up", "1 when a backend server is eligible for new connections (healthy, resolved, not draining, weight above 0).", up),
 		ctr("nfsync_proxy_events_suppressed_total", "Log events dropped by the proxy's rate limits.",
 			[]series{v(float64(g.EventsSuppressed))}),
 		gauge("nfsync_proxy_build_info", "Proxy build information; the value is always 1.",

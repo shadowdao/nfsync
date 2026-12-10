@@ -56,7 +56,7 @@ func TestBuildProxyStanza(t *testing.T) {
 
 func TestBuildProxyErrorsHaveProjectPaths(t *testing.T) {
 	proj := strings.Replace(proxyProject, `{"name": "web", "port": 443, "backend": "app"}`,
-		`{"name": "web", "port": 443, "backend": "nope", "mode": "udp"}`, 1)
+		`{"name": "web", "port": 443, "backend": "nope", "mode": "http"}`, 1)
 	dir := writeProject(t, proj, defaultFiles())
 	p, err := LoadProject(dir)
 	if err != nil {
@@ -67,7 +67,7 @@ func TestBuildProxyErrorsHaveProjectPaths(t *testing.T) {
 		t.Fatal("want error")
 	}
 	for _, want := range []string{
-		`nfsync.project.json: proxy.listeners[0].mode: "udp" is not supported`,
+		`nfsync.project.json: proxy.listeners[0].mode: "http" is not supported`,
 		`nfsync.project.json: proxy.listeners[0].backend: backend "nope" is not defined in proxy.backends`,
 	} {
 		if !strings.Contains(err.Error(), want) {

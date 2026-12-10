@@ -163,6 +163,8 @@ func filterEnv(env []string) []string {
 type Inherited struct {
 	// Listeners by bind key.
 	Listeners map[string]net.Listener
+	// Packets are UDP listeners' sockets, by bind key ("udp/addr:port").
+	Packets map[string]net.PacketConn
 	// State is P1's backend state (nil if none).
 	State []byte
 	ready *os.File
@@ -176,7 +178,7 @@ func TakeInherited() (*Inherited, error) {
 		return nil, nil
 	}
 	os.Unsetenv(EnvUpgrade)
-	in := &Inherited{Listeners: map[string]net.Listener{}}
+	in := &Inherited{Listeners: map[string]net.Listener{}, Packets: map[string]net.PacketConn{}}
 	var stateFD, readyFD int
 	for _, kv := range strings.Split(spec, ",") {
 		k, v, _ := strings.Cut(kv, "=")
@@ -204,6 +206,15 @@ func TakeInherited() (*Inherited, error) {
 				return nil, fmt.Errorf("%s: bad entry %q", EnvInherit, kv)
 			}
 			f := os.NewFile(uintptr(n), "inherited:"+key)
+			if strings.HasPrefix(key, "udp/") {
+				pc, err := net.FilePacketConn(f)
+				f.Close() // FilePacketConn dups the descriptor
+				if err != nil {
+					return nil, fmt.Errorf("inherited socket %s: %w", key, err)
+				}
+				in.Packets[key] = pc
+				continue
+			}
 			ln, err := net.FileListener(f)
 			f.Close() // FileListener dups the descriptor
 			if err != nil {
@@ -234,7 +245,19 @@ func (in *Inherited) Take(key string) (net.Listener, bool) {
 	return ln, ok
 }
 
-// CloseUnused closes inherited listeners nothing took (listeners the new
+// TakePacket removes and returns the inherited UDP socket for key, if any.
+func (in *Inherited) TakePacket(key string) (net.PacketConn, bool) {
+	if in == nil {
+		return nil, false
+	}
+	pc, ok := in.Packets[key]
+	if ok {
+		delete(in.Packets, key)
+	}
+	return pc, ok
+}
+
+// CloseUnused closes inherited sockets nothing took (listeners the new
 // config no longer has).
 func (in *Inherited) CloseUnused() {
 	if in == nil {
@@ -243,6 +266,10 @@ func (in *Inherited) CloseUnused() {
 	for k, ln := range in.Listeners {
 		ln.Close()
 		delete(in.Listeners, k)
+	}
+	for k, pc := range in.Packets {
+		pc.Close()
+		delete(in.Packets, k)
 	}
 }
 

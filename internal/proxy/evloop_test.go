@@ -119,7 +119,7 @@ func TestConnectRetries(t *testing.T) {
 	dead.Backend = "dead"
 	cfg.Proxy.Listeners = append(cfg.Proxy.Listeners, dead)
 	logs, p := managerProxy(t, cfg)
-	if proxyEngine == engineEvloop && p.ev == nil {
+	if proxyEngine == engineEvloop && !p.tcpEv {
 		t.Fatal("event loops not in use")
 	}
 	for i := range 4 {

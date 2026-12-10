@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/hex"
 	"fmt"
 	"net"
 	"net/netip"
@@ -26,7 +27,37 @@ const (
 	MinResolveInterval     = time.Second
 	// MaxHealthCheckCount bounds fall and rise.
 	MaxHealthCheckCount = 100
+	// DefaultQueueTimeout, DefaultClientHelloTimeout and DefaultUDPTimeout
+	// are timeouts.queue, client_hello and udp.
+	DefaultQueueTimeout       = 5 * time.Second
+	DefaultClientHelloTimeout = 5 * time.Second
+	DefaultUDPTimeout         = 30 * time.Second
+	// DefaultRatePeriod is per_client.rate_period; MaxRatePeriod its bound.
+	DefaultRatePeriod = 10 * time.Second
+	MaxRatePeriod     = time.Hour
+	// MaxServerWeight bounds a server's weight.
+	MaxServerWeight = 256
+	// MaxCheckSend and MaxCheckExpect bound health check payloads (bytes).
+	MaxCheckSend   = 1024
+	MaxCheckExpect = 256
 )
+
+// sniPatternRE matches a route's server name: a DNS name, optionally
+// "*." followed by one.
+var sniPatternRE = regexp.MustCompile(`^(\*\.)?([A-Za-z0-9]([A-Za-z0-9_-]{0,61}[A-Za-z0-9])?)(\.[A-Za-z0-9]([A-Za-z0-9_-]{0,61}[A-Za-z0-9])?)*$`)
+
+// httpPathRE matches a health check request path: printable ASCII without
+// spaces, starting with "/".
+var httpPathRE = regexp.MustCompile(`^/[!-~]*$`)
+
+// CheckPayload returns a health check's send or expect bytes from the text
+// or hex field (at most one is set).
+func CheckPayload(text, hexText string) ([]byte, error) {
+	if hexText != "" {
+		return hex.DecodeString(hexText)
+	}
+	return []byte(text), nil
+}
 
 // hostnameRE matches a DNS name (RFC 1123 labels).
 var hostnameRE = regexp.MustCompile(`^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\.?$`)
@@ -35,10 +66,6 @@ var hostnameRE = regexp.MustCompile(`^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9]
 // names they write into configuration text (defence in depth: a name that
 // bypassed validation must not be able to inject syntax).
 func ValidName(s string) bool { return nameRE.MatchString(s) }
-
-// udpHint explains the UDP strategy (spec 14) in validation errors.
-const udpHint = "UDP is not proxied by nfsync: put a UDP listener on the load balancer that sends straight to the " +
-	"backend hosts (filtered by nftables there, or by filter policies on this host); see docs/proxy-mode.md#udp"
 
 // ParseServerAddress splits a backend server address "host:port". host is
 // an IP address (IPv6 in brackets) or a DNS name.
@@ -91,6 +118,22 @@ func validateProxy(m *Manifest, opts ValidateOptions, used map[string]bool, errs
 		errs.add("proxy.listeners", "at least one listener is required", nil)
 	}
 
+	// The protocol of each backend, from the listeners that use it.
+	udpBackend, tcpBackend := map[string]bool{}, map[string]bool{}
+	for _, l := range p.Listeners {
+		names := []string{l.Backend}
+		for _, r := range l.Routes {
+			names = append(names, r.Backend)
+		}
+		for _, n := range names {
+			if l.Mode == ProxyModeUDP {
+				udpBackend[n] = true
+			} else {
+				tcpBackend[n] = true
+			}
+		}
+	}
+
 	backends := map[string]int{}
 	referenced := map[string]bool{}
 	for i, b := range p.Backends {
@@ -136,17 +179,17 @@ func validateProxy(m *Manifest, opts ValidateOptions, used map[string]bool, errs
 			}
 			addrs[key] = k
 		}
+		validateServerSettings(b, bp, errs, &warnings)
+		isUDP := udpBackend[b.Name]
+		if isUDP && tcpBackend[b.Name] {
+			errs.add(bp, "used by both tcp and udp listeners: a backend serves one protocol (define one backend per protocol)", nil)
+		}
+		if isUDP && b.HealthCheck == nil {
+			errs.add(bp+".health_check", "required on a backend of udp listeners (a TCP connect check would test a different service): "+
+				`set type "udp" with send, a "tcp" or "http" check (with port if needed), or enabled: false`, nil)
+		}
 		if hc := b.HealthCheck; hc != nil {
-			hp := bp + ".health_check"
-			if hc.Interval != nil && hc.Interval.Duration < time.Millisecond {
-				errs.add(hp+".interval", "must be at least 1ms", nil)
-			}
-			if hc.Fall < 0 || hc.Fall > MaxHealthCheckCount {
-				errs.addf(hp+".fall", nil, "must be 1-%d (0 or unset: %d)", MaxHealthCheckCount, DefaultHealthCheckFall)
-			}
-			if hc.Rise < 0 || hc.Rise > MaxHealthCheckCount {
-				errs.addf(hp+".rise", nil, "must be 1-%d (0 or unset: %d)", MaxHealthCheckCount, DefaultHealthCheckRise)
-			}
+			validateHealthCheck(hc, bp+".health_check", isUDP, errs)
 		}
 	}
 
@@ -154,7 +197,8 @@ func validateProxy(m *Manifest, opts ValidateOptions, used map[string]bool, errs
 		for _, f := range []struct {
 			name string
 			d    *Duration
-		}{{"connect", t.Connect}, {"client", t.Client}, {"server", t.Server}, {"proxy_header", t.ProxyHeader}} {
+		}{{"connect", t.Connect}, {"client", t.Client}, {"server", t.Server}, {"proxy_header", t.ProxyHeader},
+			{"queue", t.Queue}, {"client_hello", t.ClientHello}, {"udp", t.UDP}} {
 			if f.d != nil && f.d.Duration < time.Millisecond {
 				errs.add("proxy.timeouts."+f.name, "must be at least 1ms", nil)
 			}
@@ -169,7 +213,11 @@ func validateProxy(m *Manifest, opts ValidateOptions, used map[string]bool, errs
 		addr netip.Addr // invalid = all IPv4
 		path string
 	}
-	ports := map[int][]bound{}
+	type portKey struct {
+		udp  bool
+		port int
+	}
+	ports := map[portKey][]bound{}
 	for i, l := range p.Listeners {
 		lp := joinIndex("proxy.listeners", i)
 		if !nameRE.MatchString(l.Name) {
@@ -180,14 +228,19 @@ func validateProxy(m *Manifest, opts ValidateOptions, used map[string]bool, errs
 			names[l.Name] = i
 		}
 
+		isUDP := l.Mode == ProxyModeUDP
 		switch l.Mode {
-		case "", ProxyModeTCP:
+		case "", ProxyModeTCP, ProxyModeUDP:
 		case ProxyModeHTTP:
-			errs.add(lp+".mode", `"http" is not supported (only "tcp"): the proxy forwards the TCP stream unchanged; terminate HTTP and TLS on the backends`, ErrNotImplemented)
-		case ProxyModeUDP:
-			errs.add(lp+".mode", `"udp" is not supported: `+udpHint, ErrNotImplemented)
+			errs.add(lp+".mode", `"http" is not supported (only "tcp" and "udp"): the proxy forwards the TCP stream unchanged; terminate HTTP and TLS on the backends`, ErrNotImplemented)
 		default:
-			errs.addf(lp+".mode", nil, "invalid mode %q: must be %q", l.Mode, ProxyModeTCP)
+			errs.addf(lp+".mode", nil, "invalid mode %q: must be %q or %q", l.Mode, ProxyModeTCP, ProxyModeUDP)
+		}
+		if isUDP && l.AcceptProxy {
+			errs.add(lp+".accept_proxy", "not valid on a udp listener (load balancers send no PROXY header with UDP; NLB preserves the client address instead)", nil)
+		}
+		if isUDP && len(l.Routes) > 0 {
+			errs.add(lp+".routes", "not valid on a udp listener (routes read the TLS server name of a TCP connection)", nil)
 		}
 
 		var addr netip.Addr
@@ -205,21 +258,27 @@ func validateProxy(m *Manifest, opts ValidateOptions, used map[string]bool, errs
 		if l.Port < 1 || l.Port > 65535 {
 			errs.addf(lp+".port", nil, "invalid port %d (must be 1-65535)", l.Port)
 		} else {
-			for _, o := range ports[l.Port] {
+			pk := portKey{isUDP, l.Port}
+			for _, o := range ports[pk] {
 				if bindOverlap(addr, o.addr) {
 					errs.addf(lp+".port", nil, "port %d is also bound by %s", l.Port, o.path)
 					break
 				}
 			}
-			ports[l.Port] = append(ports[l.Port], bound{addr, lp})
+			ports[pk] = append(ports[pk], bound{addr, lp})
 		}
 
-		if l.Backend == "" {
+		switch {
+		case l.Backend == "" && len(l.Routes) == 0:
 			errs.add(lp+".backend", "must name a backend", nil)
-		} else if _, ok := backends[l.Backend]; !ok {
-			errs.addf(lp+".backend", nil, "backend %q is not defined in proxy.backends", l.Backend)
+		case l.Backend != "":
+			if _, ok := backends[l.Backend]; !ok {
+				errs.addf(lp+".backend", nil, "backend %q is not defined in proxy.backends", l.Backend)
+			}
+			referenced[l.Backend] = true
 		}
-		referenced[l.Backend] = true
+		validateRoutes(l, lp, backends, referenced, errs)
+		validatePerClient(l.PerClient, lp+".per_client", errs)
 
 		for _, ref := range []struct {
 			field string
@@ -246,9 +305,13 @@ func validateProxy(m *Manifest, opts ValidateOptions, used map[string]bool, errs
 			warnings = append(warnings, lp+": accept_proxy without allow or deny lists: no client filtering "+
 				"(nftables only sees the load balancer's address on this port)")
 		}
-		if l.Port >= 1 && l.Port <= 65535 && !tcpPortPoliced(m, l.Port) {
-			warnings = append(warnings, fmt.Sprintf("%s.port: tcp port %d is not covered by a filter policy; "+
-				"with default_inbound \"drop\" (the default) only safe-list sources can reach it", lp, l.Port))
+		if l.Port >= 1 && l.Port <= 65535 && !portPoliced(m, isUDP, l.Port) {
+			proto := "tcp"
+			if isUDP {
+				proto = "udp"
+			}
+			warnings = append(warnings, fmt.Sprintf("%s.port: %s port %d is not covered by a filter policy; "+
+				"with default_inbound \"drop\" (the default) only safe-list sources can reach it", lp, proto, l.Port))
 		}
 	}
 
@@ -322,16 +385,184 @@ func bindOverlap(a, b netip.Addr) bool {
 	return a == b
 }
 
-func tcpPortPoliced(m *Manifest, port int) bool {
+func portPoliced(m *Manifest, udp bool, port int) bool {
 	if m.Filter == nil {
 		return false
 	}
 	for _, p := range m.Filter.Policies {
-		for _, r := range p.Ports.TCP {
+		ranges := p.Ports.TCP
+		if udp {
+			ranges = p.Ports.UDP
+		}
+		for _, r := range ranges {
 			if int(r.From) <= port && port <= int(r.To) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+// validateServerSettings checks the servers' weight, backup and
+// max_connections and the backend's slow_start.
+func validateServerSettings(b Backend, bp string, errs *Errors, warnings *[]string) {
+	active := 0
+	for k, s := range b.Servers {
+		sp := joinIndex(bp+".servers", k)
+		w := 1
+		if s.Weight != nil {
+			w = *s.Weight
+			if w < 0 || w > MaxServerWeight {
+				errs.addf(sp+".weight", nil, "must be 0-%d (unset: 1)", MaxServerWeight)
+			}
+		}
+		if s.MaxConnections < 0 {
+			errs.add(sp+".max_connections", "must not be negative (0 or unset: unlimited)", nil)
+		}
+		if !s.Backup && w > 0 {
+			active++
+		}
+	}
+	if len(b.Servers) > 0 && active == 0 {
+		*warnings = append(*warnings, bp+".servers: no server takes connections normally (every one is a backup or has weight 0)")
+	}
+	if d := b.SlowStart; d != nil {
+		switch {
+		case d.Duration < 0:
+			errs.add(bp+".slow_start", "must not be negative", nil)
+		case d.Duration > 0 && b.Balance == BalanceSource:
+			*warnings = append(*warnings, bp+".slow_start: not used with balance \"source\" (clients keep their server)")
+		}
+	}
+}
+
+// validateHealthCheck checks a backend's health_check; udp is set on
+// backends of UDP listeners.
+func validateHealthCheck(hc *HealthCheck, hp string, udp bool, errs *Errors) {
+	if hc.Interval != nil && hc.Interval.Duration < time.Millisecond {
+		errs.add(hp+".interval", "must be at least 1ms", nil)
+	}
+	if hc.Fall < 0 || hc.Fall > MaxHealthCheckCount {
+		errs.addf(hp+".fall", nil, "must be 1-%d (0 or unset: %d)", MaxHealthCheckCount, DefaultHealthCheckFall)
+	}
+	if hc.Rise < 0 || hc.Rise > MaxHealthCheckCount {
+		errs.addf(hp+".rise", nil, "must be 1-%d (0 or unset: %d)", MaxHealthCheckCount, DefaultHealthCheckRise)
+	}
+	if hc.Port < 0 || hc.Port > 65535 {
+		errs.add(hp+".port", "must be 1-65535 (0 or unset: the server's port)", nil)
+	}
+	typ := hc.Type
+	switch typ {
+	case "", HealthCheckTCP, HealthCheckHTTP, HealthCheckUDP:
+	default:
+		errs.addf(hp+".type", nil, "invalid type %q: must be %q, %q or %q", typ, HealthCheckTCP, HealthCheckHTTP, HealthCheckUDP)
+		return
+	}
+	if typ == HealthCheckUDP && !udp {
+		errs.add(hp+".type", `"udp" checks are only for backends of udp listeners`, nil)
+	}
+	payload := func(field, text, hexText string, limit int) int {
+		if text != "" && hexText != "" {
+			errs.addf(hp+"."+field, nil, "set %s or %s_hex, not both", field, field)
+			return 0
+		}
+		b, err := CheckPayload(text, hexText)
+		if err != nil {
+			errs.addf(hp+"."+field+"_hex", nil, "invalid hex: %v", err)
+			return 0
+		}
+		if len(b) > limit {
+			errs.addf(hp+"."+field, nil, "at most %d bytes", limit)
+		}
+		return len(b)
+	}
+	sendLen := payload("send", hc.Send, hc.SendHex, MaxCheckSend)
+	expectLen := payload("expect", hc.Expect, hc.ExpectHex, MaxCheckExpect)
+	switch typ {
+	case HealthCheckHTTP:
+		if sendLen+expectLen > 0 {
+			errs.add(hp, `send and expect are for "tcp" and "udp" checks (an "http" check uses http)`, nil)
+		}
+		if h := hc.HTTP; h != nil {
+			if h.Path != "" && (!httpPathRE.MatchString(h.Path) || len(h.Path) > 1024) {
+				errs.addf(hp+".http.path", nil, "invalid path %q: must start with / and contain no spaces or control characters", h.Path)
+			}
+			if h.Host != "" {
+				host := h.Host
+				if hh, _, err := net.SplitHostPort(host); err == nil {
+					host = strings.Trim(hh, "[]")
+				}
+				if _, err := netip.ParseAddr(host); err != nil && (!hostnameRE.MatchString(host) || len(host) > 253) {
+					errs.addf(hp+".http.host", nil, "invalid host %q", h.Host)
+				}
+			}
+			for k, c := range h.ExpectStatus {
+				if c < 100 || c > 599 {
+					errs.addf(joinIndex(hp+".http.expect_status", k), nil, "invalid status %d (must be 100-599)", c)
+				}
+			}
+		}
+	case HealthCheckUDP:
+		if sendLen == 0 {
+			errs.add(hp+".send", `required on "udp" checks (send or send_hex)`, nil)
+		}
+		if hc.TLS {
+			errs.add(hp+".tls", `not valid on "udp" checks`, nil)
+		}
+	}
+	if typ != HealthCheckHTTP && hc.HTTP != nil {
+		errs.add(hp+".http", `only valid with type "http"`, nil)
+	}
+}
+
+// validateRoutes checks a listener's SNI routes.
+func validateRoutes(l Listener, lp string, backends map[string]int, referenced map[string]bool, errs *Errors) {
+	seen := map[string]string{}
+	for i, r := range l.Routes {
+		rp := joinIndex(lp+".routes", i)
+		if r.Backend == "" {
+			errs.add(rp+".backend", "must name a backend", nil)
+		} else if _, ok := backends[r.Backend]; !ok {
+			errs.addf(rp+".backend", nil, "backend %q is not defined in proxy.backends", r.Backend)
+		}
+		referenced[r.Backend] = true
+		if len(r.SNI) == 0 {
+			errs.add(rp+".sni", "at least one server name is required", nil)
+		}
+		for k, n := range r.SNI {
+			np := joinIndex(rp+".sni", k)
+			if !sniPatternRE.MatchString(n) || len(n) > 253 {
+				errs.addf(np, nil, "invalid server name %q: must be a DNS name, or *. followed by one", n)
+				continue
+			}
+			key := strings.ToLower(n)
+			if other, dup := seen[key]; dup {
+				errs.addf(np, nil, "server name %q is also in %s", n, other)
+			}
+			seen[key] = np
+		}
+	}
+}
+
+// validatePerClient checks a listener's per_client limits.
+func validatePerClient(pc *PerClientLimits, pp string, errs *Errors) {
+	if pc == nil {
+		return
+	}
+	if pc.MaxConnections < 0 {
+		errs.add(pp+".max_connections", "must not be negative (0 or unset: no limit)", nil)
+	}
+	if pc.MaxRate < 0 {
+		errs.add(pp+".max_rate", "must not be negative (0 or unset: no limit)", nil)
+	}
+	if pc.MaxConnections == 0 && pc.MaxRate == 0 {
+		errs.add(pp, "set max_connections, max_rate or both", nil)
+	}
+	if d := pc.RatePeriod; d != nil {
+		if d.Duration < time.Second || d.Duration > MaxRatePeriod {
+			errs.addf(pp+".rate_period", nil, "must be 1s-%s", MaxRatePeriod)
+		} else if pc.MaxRate == 0 {
+			errs.add(pp+".rate_period", "only valid with max_rate", nil)
+		}
+	}
 }

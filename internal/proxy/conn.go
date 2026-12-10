@@ -15,8 +15,11 @@ import (
 	"time"
 
 	"github.com/shadowdao/nfsync/internal/events"
+	"github.com/shadowdao/nfsync/internal/proxy/backend"
+	"github.com/shadowdao/nfsync/internal/proxy/clientlimit"
 	"github.com/shadowdao/nfsync/internal/proxy/handoff"
 	"github.com/shadowdao/nfsync/internal/proxy/proxyproto"
+	"github.com/shadowdao/nfsync/internal/proxy/tlshello"
 )
 
 // Close reasons (the proxy_conn event's close field).
@@ -47,6 +50,7 @@ type conn struct {
 	client   netip.Addr
 	cc, sc   *net.TCPConn // goroutine engine
 	ev       *loopConn    // event-loop engine
+	uf       *udpFlow     // UDP flow
 
 	lastActivity atomic.Int64 // unix nanos, either direction
 	mu           sync.Mutex
@@ -64,6 +68,10 @@ func (c *conn) abort(reason string) {
 	}
 	if ec := c.ev; ec != nil {
 		ec.l.post(func() { ec.kill(c) })
+		return
+	}
+	if f := c.uf; f != nil {
+		f.u.l.post(func() { f.kill(c) })
 		return
 	}
 	if reason == closeRevoked {
@@ -148,12 +156,11 @@ type connEvent struct {
 	start                                          time.Time
 }
 
-func (p *Proxy) logConn(e *connEvent, cfg *handoff.Config) { p.logConnTo(e, cfg, nil) }
+func (p *Proxy) logConn(e *connEvent, cfg *handoff.Config) { p.logConnTo(e, cfg, p.log) }
 
-// logConnTo counts and logs a connection event. With queue set (event
-// loops), the record goes to queue instead of the handler, so that a slow
-// log destination never blocks a loop.
-func (p *Proxy) logConnTo(e *connEvent, cfg *handoff.Config, queue func(slog.Record)) {
+// logConnTo counts and logs a connection event to log (an event loop's
+// queueing logger, or p.log).
+func (p *Proxy) logConnTo(e *connEvent, cfg *handoff.Config, log *slog.Logger) {
 	p.m.Connection(e.listener, e.verdict)
 	level := handoff.LogAll
 	if cfg != nil {
@@ -164,7 +171,7 @@ func (p *Proxy) logConnTo(e *connEvent, cfg *handoff.Config, queue func(slog.Rec
 		return
 	}
 	ok, sum := p.logs.allow(e.listener, denial, p.logRate())
-	p.logSuppressed(sum)
+	p.logSuppressed(sum, log)
 	if !ok {
 		return
 	}
@@ -197,13 +204,36 @@ func (p *Proxy) logConnTo(e *connEvent, cfg *handoff.Config, queue func(slog.Rec
 	if denial {
 		msg = "connection refused"
 	}
-	if queue != nil {
-		r := slog.NewRecord(time.Now(), slog.LevelInfo, msg, 0)
-		r.AddAttrs(attrs...)
-		queue(r)
-		return
+	log.LogAttrs(context.Background(), slog.LevelInfo, msg, attrs...)
+}
+
+// readHello reads the client's first bytes until they hold a complete TLS
+// ClientHello, are not one, or deadline passes, and routes by the server
+// name. ok is false when the client closed first.
+func readHello(cc *net.TCPConn, r *tlshello.Router, deadline time.Time) (hello []byte, backend string, ok bool) {
+	buf := make([]byte, 0, tlshello.MaxLen)
+	var scratch [tlshello.MaxNameLen]byte
+	_ = cc.SetReadDeadline(deadline)
+	defer func() { _ = cc.SetReadDeadline(time.Time{}) }()
+	for {
+		sni, err := tlshello.ParseScratch(buf, &scratch)
+		if !errors.Is(err, tlshello.ErrIncomplete) || len(buf) == cap(buf) {
+			if err != nil {
+				sni = nil
+			}
+			return buf, r.Backend(sni), true
+		}
+		n, rerr := cc.Read(buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+n]
+		if rerr != nil {
+			var ne net.Error
+			if errors.As(rerr, &ne) && ne.Timeout() {
+				// Server-speaks-first protocols send nothing: route what there is.
+				return buf, r.Backend(nil), true
+			}
+			return nil, "", false
+		}
 	}
-	p.log.LogAttrs(context.Background(), slog.LevelInfo, msg, attrs...)
 }
 
 func addrPort(a net.Addr) netip.AddrPort {
@@ -270,11 +300,41 @@ func (p *Proxy) handle(nc net.Conn, name string, s *socket) {
 		return
 	}
 	ev.reason = reason // "failed_open" or ""
-	be := snap.backends[pol.l.Backend]
+	if ct := p.clientTable(name, pol.l.PerClient); ct != nil {
+		res, tracked := ct.Acquire(client, time.Now().UnixNano())
+		if res != clientlimit.OK {
+			ev.verdict, ev.reason = VerdictLimited, perClientReason(res)
+			p.logConn(ev, snap.cfg)
+			_ = cc.Close()
+			return
+		}
+		if tracked {
+			defer ct.Release(client)
+		}
+	}
+	beName := pol.l.Backend
+	var hello []byte
+	if pol.router != nil {
+		var ok bool
+		if hello, beName, ok = readHello(cc, pol.router, time.Now().Add(snap.cfg.Proxy.Timeouts.ClientHello.Or(handoff.DefaultClientHelloTimeout))); !ok {
+			ev.verdict, ev.reason = VerdictBadHeader, "client_hello_eof"
+			p.logConn(ev, snap.cfg)
+			_ = cc.Close()
+			return
+		}
+		if beName == "" {
+			ev.verdict = VerdictNoRoute
+			p.logConn(ev, snap.cfg)
+			_ = cc.Close()
+			return
+		}
+	}
+	be := snap.backends[beName]
 	var hdr []byte
 	if be.SendProxyV2 {
 		hdr, _ = proxyproto.AppendV2(nil, ev.client, dst)
 	}
+	hdr = append(hdr, hello...) // written to the server first, like the header
 	t := snap.cfg.Proxy.Timeouts
 	// No context of its own: every attempt has its connect timeout, which
 	// bounds Connect (a timer context per connection was measurable).
@@ -283,6 +343,9 @@ func (p *Proxy) handle(nc net.Conn, name string, s *socket) {
 		ev.verdict, ev.reason = VerdictConnectFailed, err.Error()
 		if errors.Is(err, ErrNoServer) {
 			ev.verdict, ev.reason = VerdictNoServer, ""
+			if errors.Is(err, backend.ErrQueueTimeout) {
+				ev.reason = "queue_timeout"
+			}
 		}
 		p.logConn(ev, snap.cfg)
 		_ = cc.Close()

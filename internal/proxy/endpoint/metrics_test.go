@@ -43,6 +43,12 @@ func fixedObservations() (*Metrics, Gauges) {
 	m.ConnectLatency("api", 500*time.Microsecond) // exactly on a bound: le is inclusive
 	m.ConnectLatency("api", 7*time.Second)
 	m.DNSError("db", "db-1")
+	m.QueueTimeout("api")
+	m.QueueTimeout("api")
+	m.Queued("api", 3)
+	m.Queued("db", 2)
+	m.Queued("db", 0)   // back to none
+	m.Queued("gone", 1) // a backend no longer in the status
 
 	g := Gauges{
 		Active:         map[string]int{"api": 4, "ssh": 0},

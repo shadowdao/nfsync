@@ -474,3 +474,64 @@ func TestNewRequiresAbsoluteDirs(t *testing.T) {
 		t.Fatal("relative handoff dir accepted")
 	}
 }
+
+// The fields added after the first release: compiled with defaults, and
+// omitted from config.json when unused (older proxies reject unknown
+// fields).
+func TestCompileBalancingFeatures(t *testing.T) {
+	plain, _ := handoff.Encode(compile(t))
+	for _, f := range []string{"weight", "backup", "slow_start", "routes", "per_client", `"mode"`, `"queue"`, `"udp"`, `"type"`, `"tls"`} {
+		if strings.Contains(string(plain), f) {
+			t.Errorf("config without the new features contains %s", f)
+		}
+	}
+
+	m := testManifest()
+	p := m.Proxy
+	w0, w1, w5 := 0, 1, 5
+	p.Backends = append(p.Backends,
+		config.Backend{Name: "api", SlowStart: dur(30 * time.Second),
+			HealthCheck: &config.HealthCheck{Type: config.HealthCheckHTTP, TLS: true, Port: 8443, HTTP: &config.HTTPCheck{ExpectStatus: []int{204}}},
+			Servers: []config.Server{
+				{Name: "a", Address: "10.0.2.1:443", Weight: &w5, MaxConnections: 100},
+				{Name: "b", Address: "10.0.2.2:443", Weight: &w1, Backup: true},
+				{Name: "c", Address: "10.0.2.3:443", Weight: &w0},
+			}},
+		config.Backend{Name: "dns", HealthCheck: &config.HealthCheck{Type: config.HealthCheckUDP, SendHex: "0001", Expect: "ok"},
+			Servers: []config.Server{{Name: "d", Address: "10.0.3.1:53"}}})
+	p.Listeners = append(p.Listeners,
+		config.Listener{Name: "sni", Port: 9443, Routes: []config.ListenerRoute{{SNI: []string{"API.example.com", "*.Example.org"}, Backend: "api"}},
+			PerClient: &config.PerClientLimits{MaxConnections: 10, MaxRate: 20}},
+		config.Listener{Name: "dns", Port: 53, Mode: config.ProxyModeUDP, Backend: "dns"})
+	p.Timeouts.Queue, p.Timeouts.UDP = dur(time.Second), dur(config.DefaultUDPTimeout)
+
+	c, err := Compile(Input{Manifest: m, ManifestSHA256: sha, Lists: testLists(t), Local: testLocal()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := handoff.Encode(c); err != nil {
+		t.Fatalf("compiled config does not validate: %v", err)
+	}
+	if to := c.Proxy.Timeouts; to.Queue.D() != time.Second || to.UDP != 0 || to.ClientHello != 0 {
+		t.Errorf("timeouts: %+v", to)
+	}
+	api, dns := c.Proxy.Backends[1], c.Proxy.Backends[2]
+	if api.SlowStart.D() != 30*time.Second || api.HealthCheck.Type != "http" || !api.HealthCheck.TLS || api.HealthCheck.Port != 8443 ||
+		api.HealthCheck.HTTP == nil || api.HealthCheck.HTTP.Path != "/" || api.HealthCheck.HTTP.ExpectStatus[0] != 204 {
+		t.Errorf("api: %+v %+v", api, api.HealthCheck.HTTP)
+	}
+	if s := api.Servers; s[0].W() != 5 || s[0].MaxConnections != 100 || s[1].Weight != nil || !s[1].Backup || s[2].W() != 0 {
+		t.Errorf("api servers: %+v", s)
+	}
+	if hc := dns.HealthCheck; hc.Type != "udp" || hc.Send != "0001" || hc.Expect != "6f6b" {
+		t.Errorf("dns check: %+v", hc)
+	}
+	sni, udp := c.Proxy.Listeners[2], c.Proxy.Listeners[3]
+	if sni.Backend != "" || len(sni.Routes) != 1 || strings.Join(sni.Routes[0].SNI, ",") != "api.example.com,*.example.org" ||
+		sni.PerClient == nil || sni.PerClient.MaxConnections != 10 || sni.PerClient.RatePeriod.D() != config.DefaultRatePeriod {
+		t.Errorf("sni listener: %+v %+v", sni, sni.PerClient)
+	}
+	if udp.Mode != handoff.ModeUDP {
+		t.Errorf("udp listener: %+v", udp)
+	}
+}

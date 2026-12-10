@@ -493,12 +493,19 @@ type ListRef struct {
 	Source string `json:"source,omitempty"`
 }
 
-// Proxy listener modes. Only "tcp" is implemented; "http" and "udp" are
-// recognised so validation can explain why they are rejected.
+// Proxy listener modes. "http" is recognised so validation can explain why
+// it is rejected.
 const (
 	ProxyModeTCP  = "tcp"
 	ProxyModeHTTP = "http"
 	ProxyModeUDP  = "udp"
+)
+
+// Backend health check types.
+const (
+	HealthCheckTCP  = "tcp"
+	HealthCheckHTTP = "http"
+	HealthCheckUDP  = "udp"
 )
 
 // Backend balance algorithms.
@@ -532,10 +539,21 @@ type Listener struct {
 	// Address is the local IP to bind. Default: all IPv4 addresses.
 	// "::" binds all IPv6 and IPv4 addresses.
 	Address string `json:"address,omitempty"`
-	// Mode is "tcp" (the default and the only supported value).
+	// Mode is "tcp" (the default) or "udp". A UDP listener forwards each
+	// client's datagrams (one flow per client address and port) to one
+	// server; it takes neither accept_proxy nor routes, and its backend
+	// serves only UDP listeners.
 	Mode string `json:"mode,omitempty"`
-	// Backend names the backend that receives the connections.
-	Backend string `json:"backend"`
+	// Backend names the backend that receives the connections: on a
+	// listener with routes, those that match no route. Optional with routes
+	// (unmatched connections are then closed).
+	Backend string `json:"backend,omitempty"`
+	// Routes choose the backend by the server name (SNI) of a TLS
+	// ClientHello, read without terminating TLS, within
+	// timeouts.client_hello. The first route that matches wins. TCP only.
+	Routes []ListenerRoute `json:"routes,omitempty"`
+	// PerClient limits each client address (IPv6: each /64).
+	PerClient *PerClientLimits `json:"per_client,omitempty"`
 	// AcceptProxy requires a PROXY protocol (v1 or v2) header on every
 	// connection, as sent by an upstream load balancer, within
 	// timeouts.proxy_header. The kernel then only sees the load balancer's
@@ -559,18 +577,44 @@ type Listener struct {
 	Revocation   *Revocation `json:"revocation,omitempty"`
 }
 
+// ListenerRoute sends the connections whose TLS server name matches SNI to
+// Backend.
+type ListenerRoute struct {
+	// SNI holds server names: "api.example.com" matches that name,
+	// "*.example.com" any name ending in ".example.com". Case is ignored.
+	SNI     []string `json:"sni"`
+	Backend string   `json:"backend"`
+}
+
+// PerClientLimits bound what one client address may use of a listener
+// (on UDP listeners: flows). Clients are counted by their address (from the
+// PROXY header on accept_proxy listeners); IPv6 clients by their /64.
+type PerClientLimits struct {
+	// MaxConnections bounds a client's concurrent connections. 0: none.
+	MaxConnections int `json:"max_connections,omitempty"`
+	// MaxRate bounds a client's new connections per RatePeriod. 0: none.
+	MaxRate int `json:"max_rate,omitempty"`
+	// RatePeriod is MaxRate's window. Default 10s.
+	RatePeriod *Duration `json:"rate_period,omitempty"`
+}
+
 // Backend is one proxy backend.
 type Backend struct {
 	Name string `json:"name"`
 	// Balance is "roundrobin" (default), "leastconn" or "source".
 	Balance string   `json:"balance,omitempty"`
 	Servers []Server `json:"servers"`
-	// HealthCheck configures TCP connect checks of the servers. Checks are
-	// on by default.
+	// HealthCheck configures checks of the servers: TCP connect checks by
+	// default. Required on backends of UDP listeners.
 	HealthCheck *HealthCheck `json:"health_check,omitempty"`
 	// SendProxyV2 sends a PROXY protocol v2 header to the servers (also on
-	// health checks), so they learn the client address.
+	// health checks), so they learn the client address. On UDP backends
+	// every datagram to a server carries one.
 	SendProxyV2 bool `json:"send_proxy_v2,omitempty"`
+	// SlowStart ramps a server's share of new connections up from almost
+	// nothing to its weight over this time after it comes back up. Not used
+	// with balance "source". Default 0: none.
+	SlowStart *Duration `json:"slow_start,omitempty"`
 }
 
 // Server is one backend server.
@@ -581,9 +625,19 @@ type Server struct {
 	// unresolvable name marks the server down, it does not reject the
 	// manifest). IPv6 addresses are written in brackets: "[2001:db8::1]:443".
 	Address string `json:"address"`
+	// Weight is the server's share of new connections relative to the
+	// others, 0-256. Default 1; 0 sends it no new connections.
+	Weight *int `json:"weight,omitempty"`
+	// Backup servers receive connections only while no other server of the
+	// backend is available.
+	Backup bool `json:"backup,omitempty"`
+	// MaxConnections bounds the server's concurrent connections (UDP:
+	// flows). 0: unlimited. Above it, TCP connections wait in the backend's
+	// queue for up to timeouts.queue.
+	MaxConnections int `json:"max_connections,omitempty"`
 }
 
-// HealthCheck configures a backend's TCP connect health check.
+// HealthCheck configures a backend's health check.
 type HealthCheck struct {
 	// Enabled turns checks on or off. Default true.
 	Enabled *bool `json:"enabled,omitempty"`
@@ -595,6 +649,36 @@ type HealthCheck struct {
 	// Rise is the number of passed checks before a server is marked up.
 	// Default 2.
 	Rise int `json:"rise,omitempty"`
+	// Type is "tcp" (default: connect, then optionally send and expect),
+	// "http" (a GET request, expecting a status) or "udp" (send a datagram,
+	// expect a reply).
+	Type string `json:"type,omitempty"`
+	// Port checks this port instead of the server's. Default 0: the
+	// server's port.
+	Port int `json:"port,omitempty"`
+	// Send is written after connecting (tcp) or sent (udp, required there);
+	// SendHex is the same as hex for binary payloads. At most one of them.
+	Send    string `json:"send,omitempty"`
+	SendHex string `json:"send_hex,omitempty"`
+	// Expect must occur in what the server sends back (tcp, udp); ExpectHex
+	// as hex. Unset: any reply passes on udp, a connect passes on tcp.
+	Expect    string `json:"expect,omitempty"`
+	ExpectHex string `json:"expect_hex,omitempty"`
+	// HTTP configures an "http" check.
+	HTTP *HTTPCheck `json:"http,omitempty"`
+	// TLS runs a tcp or http check over TLS (certificates are not
+	// verified: the check tests liveness, not identity).
+	TLS bool `json:"tls,omitempty"`
+}
+
+// HTTPCheck configures an "http" health check.
+type HTTPCheck struct {
+	// Path is the request path. Default "/".
+	Path string `json:"path,omitempty"`
+	// Host is the Host header. Default: the server's host.
+	Host string `json:"host,omitempty"`
+	// ExpectStatus lists the passing status codes. Default: 200-399.
+	ExpectStatus []int `json:"expect_status,omitempty"`
 }
 
 // ProxyTimeouts are the proxy's connect, inactivity and PROXY header
@@ -609,4 +693,12 @@ type ProxyTimeouts struct {
 	// ProxyHeader is the deadline from accept for the complete PROXY
 	// header on accept_proxy listeners. Default 3s.
 	ProxyHeader *Duration `json:"proxy_header,omitempty"`
+	// Queue bounds how long a connection waits for a server below its
+	// max_connections. Default 5s.
+	Queue *Duration `json:"queue,omitempty"`
+	// ClientHello is the deadline from accept (after the PROXY header) for
+	// the TLS ClientHello on listeners with routes. Default 5s.
+	ClientHello *Duration `json:"client_hello,omitempty"`
+	// UDP is the idle timeout of a UDP flow. Default 30s.
+	UDP *Duration `json:"udp,omitempty"`
 }

@@ -160,6 +160,30 @@ type Listener struct {
 	// MaxKills caps the connections closed by one list change; 0 means
 	// no cap.
 	MaxKills int `json:"max_kills"`
+	// Mode is "" (TCP) or ModeUDP. New fields are omitted when unused, so
+	// a config that uses none of them stays readable by older proxies.
+	Mode string `json:"mode,omitempty"`
+	// Routes choose the backend by TLS server name; Backend is then the
+	// default and may be empty.
+	Routes    []Route    `json:"routes,omitempty"`
+	PerClient *PerClient `json:"per_client,omitempty"`
+}
+
+// ModeUDP is a UDP listener's Mode.
+const ModeUDP = "udp"
+
+// Route is a listener route. SNI entries are lowercase: a name, or
+// "*.suffix" for every name ending in ".suffix".
+type Route struct {
+	SNI     []string `json:"sni"`
+	Backend string   `json:"backend"`
+}
+
+// PerClient are a listener's per-client limits (0: none).
+type PerClient struct {
+	MaxConnections int      `json:"max_connections,omitempty"`
+	MaxRate        int      `json:"max_rate,omitempty"`
+	RatePeriod     Duration `json:"rate_period,omitempty"`
 }
 
 // Filtered reports whether the proxy evaluates lists on this listener.
@@ -174,6 +198,7 @@ type Backend struct {
 	Servers     []Server    `json:"servers"`
 	HealthCheck HealthCheck `json:"health_check"`
 	SendProxyV2 bool        `json:"send_proxy_v2"`
+	SlowStart   Duration    `json:"slow_start,omitempty"`
 }
 
 // Server is one backend server. Address is "host:port"; host is an IP
@@ -181,14 +206,45 @@ type Backend struct {
 type Server struct {
 	Name    string `json:"name"`
 	Address string `json:"address"`
+	// Weight is 0-256; nil means 1.
+	Weight         *int `json:"weight,omitempty"`
+	Backup         bool `json:"backup,omitempty"`
+	MaxConnections int  `json:"max_connections,omitempty"`
 }
 
-// HealthCheck is a backend's TCP connect check.
+// W returns the server's weight.
+func (s Server) W() int {
+	if s.Weight == nil {
+		return 1
+	}
+	return *s.Weight
+}
+
+// HealthCheck is a backend's check.
 type HealthCheck struct {
 	Enabled  bool     `json:"enabled"`
 	Interval Duration `json:"interval"`
 	Fall     int      `json:"fall"`
 	Rise     int      `json:"rise"`
+	// Type is "" (tcp), "http" or "udp" (config.HealthCheck*).
+	Type string `json:"type,omitempty"`
+	// Port replaces the server's port when not 0.
+	Port int `json:"port,omitempty"`
+	// Send and Expect are hex: what a tcp or udp check sends, and what must
+	// occur in the reply.
+	Send   string `json:"send,omitempty"`
+	Expect string `json:"expect,omitempty"`
+	// HTTP is set on http checks.
+	HTTP *HTTPCheck `json:"http,omitempty"`
+	TLS  bool       `json:"tls,omitempty"`
+}
+
+// HTTPCheck is an http check. Host empty: the server's host. ExpectStatus
+// empty: 200-399.
+type HTTPCheck struct {
+	Path         string `json:"path"`
+	Host         string `json:"host,omitempty"`
+	ExpectStatus []int  `json:"expect_status,omitempty"`
 }
 
 // Timeouts are the proxy timeouts (design note section 2.6).
@@ -197,6 +253,25 @@ type Timeouts struct {
 	Client      Duration `json:"client"`
 	Server      Duration `json:"server"`
 	ProxyHeader Duration `json:"proxy_header"`
+	// Queue, ClientHello and UDP: 0 means the default (5s, 5s, 30s).
+	Queue       Duration `json:"queue,omitempty"`
+	ClientHello Duration `json:"client_hello,omitempty"`
+	UDP         Duration `json:"udp,omitempty"`
+}
+
+// Defaults of the Timeouts fields that may be 0.
+const (
+	DefaultQueueTimeout       = 5 * time.Second
+	DefaultClientHelloTimeout = 5 * time.Second
+	DefaultUDPTimeout         = 30 * time.Second
+)
+
+// Or returns d, or def when d is 0.
+func (d Duration) Or(def time.Duration) time.Duration {
+	if d <= 0 {
+		return def
+	}
+	return time.Duration(d)
 }
 
 // List is one list: prefixes in canonical order (IPv4 before IPv6, each
@@ -372,6 +447,14 @@ func (c *Config) Validate() error {
 	if p.ResolveInterval.D() < time.Second {
 		return errors.New("proxy.resolve_interval: must be at least 1s")
 	}
+	for _, d := range []struct {
+		path string
+		v    Duration
+	}{{"queue", t.Queue}, {"client_hello", t.ClientHello}, {"udp", t.UDP}} {
+		if d.v < 0 {
+			return fmt.Errorf("proxy.timeouts.%s: must not be negative", d.path)
+		}
+	}
 	backends := map[string]bool{}
 	for i, b := range p.Backends {
 		at := fmt.Sprintf("proxy.backends[%d]", i)
@@ -403,10 +486,19 @@ func (c *Config) Validate() error {
 			if err := checkHostPort(s.Address); err != nil {
 				return fmt.Errorf("%s.address: %v", sat, err)
 			}
+			if w := s.W(); w < 0 || w > 256 || s.MaxConnections < 0 {
+				return fmt.Errorf("%s: weight must be 0-256 and max_connections not negative", sat)
+			}
 		}
 		hc := b.HealthCheck
 		if hc.Interval <= 0 || hc.Fall < 1 || hc.Rise < 1 {
 			return fmt.Errorf("%s.health_check: interval must be positive and fall and rise at least 1", at)
+		}
+		if err := hc.validate(); err != nil {
+			return fmt.Errorf("%s.health_check.%v", at, err)
+		}
+		if b.SlowStart < 0 {
+			return fmt.Errorf("%s.slow_start: must not be negative", at)
 		}
 	}
 	for name, l := range c.Lists {
@@ -444,13 +536,16 @@ func (c *Config) Validate() error {
 		if l.Port < 1 || l.Port > 65535 {
 			return fmt.Errorf("%s.port: %d is not in 1-65535", at, l.Port)
 		}
-		key := netip.AddrPortFrom(a, uint16(l.Port)).String()
+		key := l.Mode + "/" + netip.AddrPortFrom(a, uint16(l.Port)).String()
 		if other, ok := binds[key]; ok {
 			return fmt.Errorf("%s: %s is also used by listener %q", at, key, other)
 		}
 		binds[key] = l.Name
-		if !backends[l.Backend] {
+		if !backends[l.Backend] && (l.Backend != "" || len(l.Routes) == 0) {
 			return fmt.Errorf("%s.backend: unknown backend %q", at, l.Backend)
+		}
+		if err := l.validateNew(backends); err != nil {
+			return fmt.Errorf("%s.%v", at, err)
 		}
 		for _, ref := range []struct {
 			field string
@@ -472,6 +567,75 @@ func (c *Config) Validate() error {
 		}
 		if l.MaxStaleness > 0 && !l.Filtered() {
 			return fmt.Errorf("%s.max_staleness: only valid on a listener with allow or deny lists", at)
+		}
+	}
+	return nil
+}
+
+// validateNew checks the listener fields added after format 1's first
+// release. Errors start with the field name.
+func (l Listener) validateNew(backends map[string]bool) error {
+	switch l.Mode {
+	case "":
+	case ModeUDP:
+		if l.AcceptProxy || len(l.Routes) > 0 {
+			return errors.New("mode: udp listeners take neither accept_proxy nor routes")
+		}
+	default:
+		return fmt.Errorf("mode: %q is not one of \"\", udp", l.Mode)
+	}
+	for i, r := range l.Routes {
+		if !backends[r.Backend] {
+			return fmt.Errorf("routes[%d].backend: unknown backend %q", i, r.Backend)
+		}
+		if len(r.SNI) == 0 {
+			return fmt.Errorf("routes[%d].sni: at least one name is required", i)
+		}
+		for j, n := range r.SNI {
+			name := strings.TrimPrefix(n, "*.")
+			if n != strings.ToLower(n) || len(n) > 253 || !hostRE.MatchString(strings.ReplaceAll(name, "_", "-")) || strings.HasSuffix(name, ".") {
+				return fmt.Errorf("routes[%d].sni[%d]: %q is not a lowercase name or *.name", i, j, n)
+			}
+		}
+	}
+	if pc := l.PerClient; pc != nil {
+		if pc.MaxConnections < 0 || pc.MaxRate < 0 || (pc.MaxRate > 0 && pc.RatePeriod < Duration(time.Second)) {
+			return errors.New("per_client: limits must not be negative and rate_period must be at least 1s with max_rate")
+		}
+	}
+	return nil
+}
+
+// validate checks the check fields added after format 1's first release.
+// Errors start with the field name.
+func (hc HealthCheck) validate() error {
+	switch hc.Type {
+	case "", "tcp", "http", "udp":
+	default:
+		return fmt.Errorf("type: %q is not one of tcp, http, udp", hc.Type)
+	}
+	if hc.Port < 0 || hc.Port > 65535 {
+		return fmt.Errorf("port: %d is not in 0-65535", hc.Port)
+	}
+	for _, f := range []struct{ name, v string }{{"send", hc.Send}, {"expect", hc.Expect}} {
+		if _, err := hex.DecodeString(f.v); err != nil {
+			return fmt.Errorf("%s: not hex: %v", f.name, err)
+		}
+	}
+	if hc.Type == "udp" && hc.Send == "" {
+		return errors.New("send: required with type udp")
+	}
+	if (hc.Type == "http") != (hc.HTTP != nil) {
+		return errors.New("http: required with type http and only valid there")
+	}
+	if h := hc.HTTP; h != nil {
+		if !strings.HasPrefix(h.Path, "/") || strings.ContainsFunc(h.Path+h.Host, func(r rune) bool { return r <= ' ' || r >= 0x7f }) {
+			return errors.New("http: path must start with / and path and host must be printable ASCII without spaces")
+		}
+		for _, c := range h.ExpectStatus {
+			if c < 100 || c > 599 {
+				return fmt.Errorf("http.expect_status: %d is not in 100-599", c)
+			}
 		}
 	}
 	return nil

@@ -28,6 +28,10 @@
         },
         "send_proxy_v2": {
           "type": "boolean"
+        },
+        "slow_start": {
+          "type": "string",
+          "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$"
         }
       },
       "additionalProperties": false,
@@ -62,6 +66,24 @@
         "lists"
       ]
     },
+    "HTTPCheck": {
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "host": {
+          "type": "string"
+        },
+        "expect_status": {
+          "items": {
+            "type": "integer"
+          },
+          "type": "array"
+        }
+      },
+      "additionalProperties": false,
+      "type": "object"
+    },
     "HealthCheck": {
       "properties": {
         "enabled": {
@@ -80,6 +102,30 @@
           "type": "integer",
           "maximum": 100,
           "minimum": 0
+        },
+        "type": {
+          "type": "string"
+        },
+        "port": {
+          "type": "integer"
+        },
+        "send": {
+          "type": "string"
+        },
+        "send_hex": {
+          "type": "string"
+        },
+        "expect": {
+          "type": "string"
+        },
+        "expect_hex": {
+          "type": "string"
+        },
+        "http": {
+          "$ref": "#/$defs/HTTPCheck"
+        },
+        "tls": {
+          "type": "boolean"
         }
       },
       "additionalProperties": false,
@@ -130,6 +176,15 @@
           "type": "string",
           "pattern": "^[a-z][a-z0-9_-]{0,31}$"
         },
+        "routes": {
+          "items": {
+            "$ref": "#/$defs/ListenerRoute"
+          },
+          "type": "array"
+        },
+        "per_client": {
+          "$ref": "#/$defs/PerClientLimits"
+        },
         "accept_proxy": {
           "type": "boolean"
         },
@@ -173,9 +228,43 @@
       "type": "object",
       "required": [
         "name",
-        "port",
+        "port"
+      ]
+    },
+    "ListenerRoute": {
+      "properties": {
+        "sni": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "backend": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "sni",
         "backend"
       ]
+    },
+    "PerClientLimits": {
+      "properties": {
+        "max_connections": {
+          "type": "integer"
+        },
+        "max_rate": {
+          "type": "integer"
+        },
+        "rate_period": {
+          "type": "string",
+          "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$"
+        }
+      },
+      "additionalProperties": false,
+      "type": "object"
     },
     "Policy": {
       "properties": {
@@ -319,6 +408,18 @@
         "proxy_header": {
           "type": "string",
           "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$"
+        },
+        "queue": {
+          "type": "string",
+          "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$"
+        },
+        "client_hello": {
+          "type": "string",
+          "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$"
+        },
+        "udp": {
+          "type": "string",
+          "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$"
         }
       },
       "additionalProperties": false,
@@ -358,6 +459,15 @@
         "address": {
           "type": "string",
           "minLength": 1
+        },
+        "weight": {
+          "type": "integer"
+        },
+        "backup": {
+          "type": "boolean"
+        },
+        "max_connections": {
+          "type": "integer"
         }
       },
       "additionalProperties": false,

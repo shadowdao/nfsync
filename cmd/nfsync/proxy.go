@@ -30,6 +30,10 @@ const proxyUsage = `usage:
   nfsync proxy [flags]                       run the built-in proxy
   nfsync proxy reload --pid PID [--timeout D] upgrade the running proxy to the binary on disk
                                              without closing its ports (systemctl reload)
+  nfsync proxy server drain BACKEND SERVER   send the server no new connections (existing ones
+                                             continue); kept across reloads, not restarts
+  nfsync proxy server ready BACKEND SERVER   end a drain
+    [--status-dir DIR]                       the running proxy's status directory
 `
 
 // proxyFlags are the process-level settings of `nfsync proxy` (design note
@@ -109,6 +113,9 @@ func cmdProxy(args []string) error {
 	if len(args) > 0 && args[0] == "reload" {
 		return cmdProxyReload(args[1:])
 	}
+	if len(args) > 0 && args[0] == "server" {
+		return cmdProxyServer(args[1:])
+	}
 	if len(args) > 0 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
 		fmt.Print(proxyUsage)
 		return nil
@@ -145,10 +152,22 @@ func cmdProxy(args []string) error {
 			}
 			return lc.Listen(ctx, network, addr)
 		},
+		ListenPacket: func(ctx context.Context, network, addr string) (net.PacketConn, error) {
+			if pc, ok := inh.TakePacket("udp/" + addr); ok {
+				return pc, nil
+			}
+			return lc.ListenPacket(ctx, network, addr)
+		},
 		Metrics: metrics,
 	})
 	d := daemon.New(daemon.Options{HandoffDir: f.handoffDir, StatusDir: f.statusDir, DrainTimeout: f.drainTimeout,
 		StopGrace: f.stopGrace, Version: version, Log: log, Proxy: p, Backends: m})
+	// Operator commands (nfsync proxy server drain|ready). An upgrade's new
+	// process takes the socket path over.
+	ctlLn, err := daemon.ListenControl(f.statusDir)
+	if err != nil {
+		log.Warn("proxy control socket unavailable; nfsync proxy server will not work", "err", err)
+	}
 
 	httpLn, ok := inh.Take(daemon.HTTPKey)
 	if !ok {
@@ -165,6 +184,11 @@ func cmdProxy(args []string) error {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	ctlCtx, stopCtl := context.WithCancel(ctx)
+	defer stopCtl()
+	if ctlLn != nil {
+		go daemon.ServeControl(ctlCtx, ctlLn, m, log)
+	}
 	src := &proxySource{d: d, p: p, m: m, started: time.Now()}
 	handler := metrics.Handler(src)
 	srvCtx, stopHTTP := context.WithCancel(ctx)
@@ -210,6 +234,7 @@ func cmdProxy(args []string) error {
 			<-runDone
 			stopHTTP()
 			<-httpDone
+			stopCtl() // the new process serves drain and ready now
 			drainCtx, cancelDrain := context.WithTimeout(ctx, f.upgradeDrainTimeout)
 			go func() { <-sigs; cancelDrain() }() // a stop during the drain ends it
 			p.Shutdown(drainCtx)
@@ -321,4 +346,33 @@ func (s *proxySource) Gauges() endpoint.Gauges {
 		g.Config = &endpoint.ConfigInfo{ManifestVersion: v, Hash: h, AppliedAt: at}
 	}
 	return g
+}
+
+// cmdProxyServer is `nfsync proxy server drain|ready BACKEND SERVER`.
+func cmdProxyServer(args []string) error {
+	fs := flag.NewFlagSet("proxy server", flag.ContinueOnError)
+	dir := fs.String("status-dir", envString("NFSYNC_PROXY_STATUS_DIR", "/run/nfsync-proxy"), "the running proxy's status directory")
+	if len(args) == 0 || (args[0] != "drain" && args[0] != "ready") {
+		return fmt.Errorf("usage: nfsync proxy server drain|ready BACKEND SERVER [--status-dir DIR]")
+	}
+	op := args[0]
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	// Flags may also follow the names.
+	pos := fs.Args()
+	if len(pos) > 2 {
+		if err := fs.Parse(pos[2:]); err != nil {
+			return err
+		}
+		pos = pos[:2]
+	}
+	if len(pos) != 2 {
+		return fmt.Errorf("usage: nfsync proxy server %s BACKEND SERVER [--status-dir DIR]", op)
+	}
+	if err := daemon.Control(*dir, daemon.ControlRequest{Op: op, Backend: pos[0], Server: pos[1]}); err != nil {
+		return err
+	}
+	fmt.Printf("%s/%s: %s\n", pos[0], pos[1], map[string]string{"drain": "draining", "ready": "ready"}[op])
+	return nil
 }

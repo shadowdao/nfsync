@@ -119,9 +119,11 @@ type ProxyProcess struct {
 
 // ProxyListener is one handed-over listener.
 type ProxyListener struct {
-	Name        string `json:"name"`
-	Port        int    `json:"port"`
-	Address     string `json:"address,omitempty"`
+	Name    string `json:"name"`
+	Port    int    `json:"port"`
+	Address string `json:"address,omitempty"`
+	// Mode is "udp" for UDP listeners, empty for TCP.
+	Mode        string `json:"mode,omitempty"`
 	Backend     string `json:"backend"`
 	AcceptProxy bool   `json:"accept_proxy,omitempty"`
 	// ProxyFiltering is true when the proxy enforces allow/deny lists on

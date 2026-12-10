@@ -1,21 +1,54 @@
 // Package backend manages the built-in proxy's backend servers: balancing, connect attempts,
-// health checks and DNS resolution. It implements sections 2.4, 2.5 and 2.7 of
-// docs/design/builtin-proxy.md, the proxy_server_state event of section 3.7 and the health and
-// DNS state handed over on a binary upgrade (section 5.3).
+// the backend queue, health checks and DNS resolution. It implements sections 2.4, 2.5 and 2.7
+// of docs/design/builtin-proxy.md, the proxy_server_state event of section 3.7 and the health,
+// DNS and drain state handed over on a binary upgrade (section 5.3).
+//
+// # Eligibility and balancing
+//
+// A server is eligible when it is up (by health check, or checks disabled), resolved, not
+// draining (SetDrain) and its weight is above 0. Backup servers are used only while no
+// non-backup server is eligible; then all eligible backups are used with the backend's
+// algorithm. A full server (active connections at its max_connections) is skipped but stays
+// eligible: when every eligible server is full, connections queue (see Dialing.Wait) rather
+// than spill over to backups.
+//
+//   - roundrobin: smooth weighted round robin (nginx's), over the effective weights, under a
+//     per-backend mutex. Its state restarts on every Update.
+//   - leastconn: the lowest (active+1)/effective weight; ties are broken round-robin.
+//   - source: weighted rendezvous hashing, score weight/-ln(h) with h in (0,1) from the fixed
+//     client/server-name hash, so a weight change moves only a proportional share of clients.
+//     With equal weights the mapping is that of plain rendezvous hashing (0.2.x). Slow start
+//     does not apply.
 //
 // # Choices where the design note is silent
 //
-//   - Retries: an attempt prefers eligible servers not yet tried by this connection. Once every
-//     eligible server has been tried, further attempts (up to 3 in all) go to eligible servers
-//     again, so a backend with one server gets 3 attempts.
-//   - Shared health checks: servers with the same (resolved address, send_proxy_v2) share one
-//     probe. The probe runs at the smallest interval of its servers, with the smallest timeout;
-//     each server applies its own fall and rise to the shared results.
+//   - Retries: an attempt prefers eligible, non-full servers not yet tried by this connection.
+//     Once none is left, further attempts (up to 3 in all) go to tried ones again, so a backend
+//     with one server gets 3 attempts.
+//   - Slow start: after a down to up transition (rise, checks disabled on a down server, an
+//     address change that restarts a down server's health), the effective weight ramps linearly
+//     from 5% to 100% of the weight over the backend's slow_start. Not for new servers, at
+//     process start, after Restore, or when a server stops draining.
+//   - Queue (HAProxy-like): FIFO per backend name, kept across Update. When a connection ends
+//     on a server (release, or a failed attempt) while the queue is not empty, its slot passes
+//     to the head waiter if the server is still eligible and within its limit; otherwise the
+//     queue is re-dispatched over all servers. New arrivals queue behind waiters. Whenever
+//     eligibility changes (Update, health, DNS, drain) the queue is re-dispatched; when no
+//     server of the backend is eligible any more (or the backend was removed), every waiter is
+//     woken without a slot, so its Next fails fast instead of waiting for the queue timeout.
+//     Waiters keep their place across an Update that leaves their backend usable.
+//   - Shared health checks: servers share one probe when everything that defines it is equal
+//     (address including the check port, send_proxy_v2, type, payloads, HTTP request and
+//     expected statuses, TLS and its server name). The probe runs at the smallest interval of
+//     its servers, with the smallest timeout; each server applies its own fall and rise.
 //   - DNS: every name-based server resolves on its own schedule (no sharing between servers).
 //     A server that has never resolved is ineligible and has no health check. A resolved address
 //     is unmapped (a v4-mapped IPv6 answer becomes IPv4).
 //   - Turning health checks on or off for a carried-over server restarts its health state (up,
-//     never passed); turning them off brings a down server up at once.
+//     never passed); turning them off brings a down server up at once. Changing other check
+//     settings keeps the health state and moves the server to the matching probe.
+//   - Weight, backup, max_connections and slow_start may change on Update without restarting a
+//     server's state; draining is kept across Update and upgrades.
 //   - Source hashing keys servers by name, so a server's DNS address change does not move its
 //     clients.
 //   - ConnectTime is the duration of the successful attempt (dial plus header write), the same
@@ -28,6 +61,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"math/rand/v2"
 	"net"
 	"net/netip"
@@ -41,11 +75,16 @@ import (
 	"github.com/shadowdao/nfsync/internal/config"
 	"github.com/shadowdao/nfsync/internal/events"
 	"github.com/shadowdao/nfsync/internal/proxy/handoff"
-	"github.com/shadowdao/nfsync/internal/proxy/proxyproto"
 )
 
 // ErrNoServer is returned by Connect when no server of the backend is eligible.
 var ErrNoServer = errors.New("no eligible server")
+
+// ErrQueueTimeout is returned by Connect (and Dialing.Err after Dialing.QueueTimedOut) when a
+// connection waited in the backend queue for timeouts.queue without getting a server. It wraps
+// ErrNoServer, so errors.Is(err, ErrNoServer) holds as well; test ErrQueueTimeout first to tell
+// the two apart.
+var ErrQueueTimeout = fmt.Errorf("queue timeout: %w", ErrNoServer)
 
 // MaxAttempts is the number of connect attempts per client connection.
 const MaxAttempts = 3
@@ -88,6 +127,10 @@ type Options struct {
 	// Resolve looks up a host (default: net.DefaultResolver.LookupNetIP with network "ip").
 	// Each call is bounded by ResolveTimeout.
 	Resolve func(ctx context.Context, host string) ([]netip.Addr, error)
+	// DialUDP opens a connected UDP socket for udp health checks. Default:
+	// net.Dialer.DialContext.
+	DialUDP func(ctx context.Context, network, addr string) (net.Conn, error)
+	// Now is the clock of health state, slow start and status. Default time.Now.
 	Now     func() time.Time
 	Metrics Metrics // may be nil
 }
@@ -98,9 +141,18 @@ type Metrics interface {
 	ConnectError(backend, server, reason string) // reason Reason*
 	ConnectLatency(backend string, d time.Duration)
 	DNSError(backend, server string)
+	// Queued reports the number of connections waiting in the backend's queue (a gauge). It is
+	// called with an internal lock held whenever the number changes, and with 0 when a backend
+	// is removed.
+	Queued(backend string, n int)
+	// QueueTimeout counts a connection that left the queue at timeouts.queue.
+	QueueTimeout(backend string)
 }
 
 type noMetrics struct{}
+
+func (noMetrics) Queued(string, int)  {}
+func (noMetrics) QueueTimeout(string) {}
 
 func (noMetrics) HealthCheck(string, string, string)   {}
 func (noMetrics) ConnectError(string, string, string)  {}
@@ -118,8 +170,10 @@ type ServerInfo struct {
 
 // BackendStatus is one backend in Status.
 type BackendStatus struct {
-	Name    string         `json:"name"`
-	Balance string         `json:"balance"`
+	Name    string `json:"name"`
+	Balance string `json:"balance"`
+	// Queued is the number of connections waiting in the backend's queue.
+	Queued  int            `json:"queued"`
 	Servers []ServerStatus `json:"servers"`
 }
 
@@ -134,9 +188,18 @@ type ServerStatus struct {
 	HealthCheck bool `json:"health_check"`
 	// Up is the health state (always true with checks disabled).
 	Up bool `json:"up"`
-	// Eligible is Up and resolved: the server receives new connections.
+	// Eligible is Up, resolved, not draining and a weight above 0: the server may receive new
+	// connections (backups only while no other server is eligible; not while full).
 	Eligible bool  `json:"eligible"`
 	Active   int64 `json:"active_connections"`
+	// Weight is the configured weight; EffectiveWeight is set only while slow start reduces it.
+	Weight          int     `json:"weight"`
+	EffectiveWeight float64 `json:"effective_weight,omitempty"`
+	Backup          bool    `json:"backup,omitempty"`
+	// MaxConnections is the server's limit (0: unlimited).
+	MaxConnections int `json:"max_connections,omitempty"`
+	// Draining is set by SetDrain: no new connections, existing ones continue.
+	Draining bool `json:"draining,omitempty"`
 	// LastError is the last failed health check's error, cleared by a passing check.
 	LastError string `json:"last_error,omitempty"`
 	// LastChange is when the health state last changed (or the server was added).
@@ -152,6 +215,7 @@ type Manager struct {
 	// connect dials a server for a client connection, bounded by timeout.
 	connect func(ctx context.Context, ap netip.AddrPort, timeout time.Duration) (net.Conn, error)
 	resolve func(ctx context.Context, host string) ([]netip.Addr, error)
+	dialUDP func(ctx context.Context, network, addr string) (net.Conn, error)
 	now     func() time.Time
 	metrics Metrics
 
@@ -161,6 +225,7 @@ type Manager struct {
 	table           atomic.Pointer[table]
 	dialInjected    bool         // Options.Dial set: Dialing unusable
 	connectTimeout  atomic.Int64 // time.Duration
+	queueTimeout    atomic.Int64 // time.Duration
 	resolveInterval atomic.Int64 // time.Duration
 
 	updateMu sync.Mutex // serialises Update
@@ -170,6 +235,7 @@ type Manager struct {
 	servers  map[identity]*server
 	checkers map[checkKey]*checker
 	restored map[identity]savedServer
+	queues   map[string]*queue // by backend name, kept across Update
 
 	wg sync.WaitGroup
 }
@@ -180,10 +246,15 @@ type table struct {
 }
 
 type backend struct {
-	name    string
-	balance string
-	servers []*server
-	rr      atomic.Uint64
+	name      string
+	balance   string
+	slowStart int64 // ns; 0: none
+	servers   []*server
+	q         *queue
+	rr        atomic.Uint64 // leastconn tie-break
+
+	mu sync.Mutex // guards cw
+	cw []int64    // smooth weighted round robin current weights, by index in servers
 }
 
 type identity struct {
@@ -191,26 +262,51 @@ type identity struct {
 	sendProxy                bool
 }
 
+// checkKey is everything that defines a probe: servers with equal keys share one.
 type checkKey struct {
-	addr      netip.AddrPort
+	addr      netip.AddrPort // the check port applied
 	sendProxy bool
+	spec      checkSpec // with host set to the Host header used (http only)
+	sni       string    // TLS server name ("" without TLS or when none applies)
+}
+
+// checkSpec is a backend's check definition, comparable.
+type checkSpec struct {
+	typ          string // config.HealthCheckTCP, HTTP or UDP
+	port         uint16 // 0: the server's port
+	send, expect string // decoded payloads
+	path, host   string // http; host "": the server's host
+	status       string // http expected statuses, comma separated; "": 200-399
+	tls          bool
+	bad          string // a configuration error: every probe fails with it
 }
 
 type hcConfig struct {
 	enabled    bool
 	interval   time.Duration
 	fall, rise int
+	spec       checkSpec
 }
 
 type server struct {
 	id       identity
 	host     string // empty for an IP literal
+	hostname string // the configured host: DNS name or IP literal
 	port     uint16
 	nameHash uint64
+	q        *queue // the queue of the server's backend (fixed: identity includes the backend)
 
 	active atomic.Int64
 	up     atomic.Bool                    // health state
 	addr   atomic.Pointer[netip.AddrPort] // nil while never resolved
+
+	// Settings of the current config (not part of the identity), and runtime flags.
+	weight   atomic.Int32
+	backup   atomic.Bool
+	maxConn  atomic.Int64 // 0: unlimited
+	draining atomic.Bool
+	live     atomic.Bool  // in the current table
+	upSince  atomic.Int64 // unix ns of the last down to up transition (slow start); 0: none
 
 	// Guarded by Manager.mu.
 	installed bool
@@ -227,7 +323,62 @@ type server struct {
 	dnsErr     string
 }
 
-func (s *server) eligible() bool { return s.up.Load() && s.addr.Load() != nil }
+// eligible reports whether s may take new connections (ignoring backup and fullness).
+func (s *server) eligible() bool {
+	return s.up.Load() && s.addr.Load() != nil && !s.draining.Load() && s.weight.Load() > 0
+}
+
+// full reports whether s is at its connection limit.
+func (s *server) full() bool {
+	mc := s.maxConn.Load()
+	return mc > 0 && s.active.Load() >= mc
+}
+
+// acquire counts a connection on s unless s is full.
+func (s *server) acquire() bool {
+	mc := s.maxConn.Load()
+	if mc <= 0 {
+		s.active.Add(1)
+		return true
+	}
+	for {
+		n := s.active.Load()
+		if n >= mc {
+			return false
+		}
+		if s.active.CompareAndSwap(n, n+1) {
+			return true
+		}
+	}
+}
+
+// ewScale is the fixed-point scale of effective weights.
+const ewScale = 1000
+
+// ew is s's effective weight at now (unix ns; 0: ignore slow start) with the backend's slow
+// start ss (ns).
+func (s *server) ew(now, ss int64) int64 {
+	w := int64(s.weight.Load()) * ewScale
+	if now == 0 || ss <= 0 {
+		return w
+	}
+	since := s.upSince.Load()
+	if since == 0 {
+		return w
+	}
+	el := max(now-since, 0)
+	if el >= ss {
+		return w
+	}
+	f := 0.05 + 0.95*float64(el)/float64(ss)
+	return max(1, int64(float64(w)*f))
+}
+
+// markUp records a down to up transition at now (starts slow start).
+func (s *server) markUp(now time.Time) {
+	s.up.Store(true)
+	s.upSince.Store(now.UnixNano())
+}
 
 func (s *server) hcConfig() hcConfig {
 	s.mu.Lock()
@@ -247,10 +398,16 @@ func NewManager(o Options) *Manager {
 		log:      o.Log,
 		dial:     o.Dial,
 		resolve:  o.Resolve,
+		dialUDP:  o.DialUDP,
 		now:      o.Now,
 		metrics:  o.Metrics,
 		servers:  map[identity]*server{},
 		checkers: map[checkKey]*checker{},
+		queues:   map[string]*queue{},
+	}
+	if m.dialUDP == nil {
+		var d net.Dialer
+		m.dialUDP = d.DialContext
 	}
 	if m.log == nil {
 		m.log = slog.New(slog.DiscardHandler)
@@ -292,17 +449,20 @@ func NewManager(o Options) *Manager {
 	}
 	m.table.Store(&table{backends: map[string]*backend{}})
 	m.connectTimeout.Store(int64(5 * time.Second))
+	m.queueTimeout.Store(int64(handoff.DefaultQueueTimeout))
 	m.resolveInterval.Store(int64(30 * time.Second))
 	return m
 }
 
 // Update installs the backends of a new config. Server state (health, resolved address, active
-// connection counts) carries over for servers whose identity (backend name, server name,
-// address string, send_proxy_v2) is unchanged; new servers start up but unproven (section 2.5);
-// removed servers stop their checks and resolvers. It is safe to call concurrently with
-// Connect. It returns after the first resolution attempt of new DNS names has completed or
-// failed (each bounded by ResolveTimeout). State given to Restore is used for new servers of
-// matching identity and dropped afterwards.
+// connection counts, drain) carries over for servers whose identity (backend name, server name,
+// address string, send_proxy_v2) is unchanged; their weight, backup flag and max_connections
+// take the new values. New servers start up but unproven (section 2.5); removed servers stop
+// their checks and resolvers. The queue of a backend whose name remains is kept and
+// re-dispatched over the new servers; waiters of removed backends are woken. It is safe to call
+// concurrently with Connect and Dialing. It returns after the first resolution attempt of new
+// DNS names has completed or failed (each bounded by ResolveTimeout). State given to Restore is
+// used for new servers of matching identity and dropped afterwards.
 func (m *Manager) Update(backends []handoff.Backend, t handoff.Timeouts, resolveInterval time.Duration) {
 	m.updateMu.Lock()
 	defer m.updateMu.Unlock()
@@ -310,6 +470,7 @@ func (m *Manager) Update(backends []handoff.Backend, t handoff.Timeouts, resolve
 	if t.Connect > 0 {
 		m.connectTimeout.Store(int64(t.Connect.D()))
 	}
+	m.queueTimeout.Store(int64(t.Queue.Or(handoff.DefaultQueueTimeout)))
 	if resolveInterval > 0 {
 		m.resolveInterval.Store(int64(resolveInterval))
 	}
@@ -321,23 +482,34 @@ func (m *Manager) Update(backends []handoff.Backend, t handoff.Timeouts, resolve
 	}
 	existing := m.servers
 	restored := m.restored
+	oldQueues := m.queues
 	m.restored = nil
 	m.mu.Unlock()
 
 	now := m.now()
 	nt := &table{backends: make(map[string]*backend, len(backends))}
 	all := map[identity]*server{}
+	queues := make(map[string]*queue, len(backends))
 	var fresh []*server
 	for _, hb := range backends {
-		b := &backend{name: hb.Name, balance: hb.Balance}
+		q := oldQueues[hb.Name]
+		if q == nil {
+			q = &queue{name: hb.Name}
+		}
+		queues[hb.Name] = q
+		b := &backend{name: hb.Name, balance: hb.Balance, slowStart: int64(max(hb.SlowStart.D(), 0)), q: q}
 		hc := hcConfig{
 			enabled:  hb.HealthCheck.Enabled,
 			interval: hb.HealthCheck.Interval.D(),
 			fall:     max(hb.HealthCheck.Fall, 1),
 			rise:     max(hb.HealthCheck.Rise, 1),
+			spec:     parseCheck(hb.HealthCheck),
 		}
 		if hc.interval <= 0 {
 			hc.interval = 2 * time.Second
+		}
+		if hc.enabled && hc.spec.bad != "" {
+			m.log.Error("backend health check unusable; its servers will be marked down", "backend", hb.Name, "err", hc.spec.bad)
 		}
 		for _, hs := range hb.Servers {
 			id := identity{backend: hb.Name, server: hs.Name, address: hs.Address, sendProxy: hb.SendProxyV2}
@@ -363,14 +535,19 @@ func (m *Manager) Update(backends []handoff.Backend, t handoff.Timeouts, resolve
 					m.log.Error("backend server address unusable", "backend", hb.Name, "server", hs.Name, "address", hs.Address, "err", err)
 					continue
 				}
+				s.q = q
 				if st, ok := restored[id]; ok {
 					s.restore(st)
 				}
 				fresh = append(fresh, s)
 			}
+			s.weight.Store(int32(min(max(hs.W(), 0), 256)))
+			s.backup.Store(hs.Backup)
+			s.maxConn.Store(int64(max(hs.MaxConnections, 0)))
 			all[id] = s
 			b.servers = append(b.servers, s)
 		}
+		b.cw = make([]int64, len(b.servers))
 		nt.backends[b.name] = b
 		nt.order = append(nt.order, b)
 	}
@@ -390,13 +567,14 @@ func (m *Manager) Update(backends []handoff.Backend, t handoff.Timeouts, resolve
 	wg.Wait()
 
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.closed {
+		m.mu.Unlock()
 		return
 	}
 	for id, s := range existing {
 		if _, ok := all[id]; !ok {
 			s.installed = false
+			s.live.Store(false)
 			if s.stopDNS != nil {
 				close(s.stopDNS)
 				s.stopDNS = nil
@@ -406,6 +584,7 @@ func (m *Manager) Update(backends []handoff.Backend, t handoff.Timeouts, resolve
 	}
 	for _, s := range all {
 		s.installed = true
+		s.live.Store(true)
 		if s.host != "" && s.stopDNS == nil {
 			s.stopDNS = make(chan struct{})
 			if !m.noLoops {
@@ -416,7 +595,20 @@ func (m *Manager) Update(backends []handoff.Backend, t handoff.Timeouts, resolve
 		m.resubscribeLocked(s)
 	}
 	m.servers = all
+	m.queues = queues
 	m.table.Store(nt)
+	m.mu.Unlock()
+
+	// Re-dispatch the queues over the new table; wake the waiters of removed backends.
+	for name, q := range oldQueues {
+		if queues[name] != q {
+			m.kick(q)
+			m.metrics.Queued(name, 0)
+		}
+	}
+	for _, q := range queues {
+		m.kick(q)
+	}
 }
 
 func newServer(id identity, hc hcConfig, now time.Time) (*server, error) {
@@ -428,8 +620,9 @@ func newServer(id identity, hc hcConfig, now time.Time) (*server, error) {
 	if err != nil || port == 0 {
 		return nil, fmt.Errorf("invalid port %q", portStr)
 	}
-	s := &server{id: id, port: uint16(port), nameHash: fnv64a(fnvOffset, []byte(id.server)), hc: hc, lastChange: now}
+	s := &server{id: id, hostname: host, port: uint16(port), nameHash: fnv64a(fnvOffset, []byte(id.server)), hc: hc, lastChange: now}
 	s.up.Store(true)
+	s.weight.Store(1)
 	if a, err := netip.ParseAddr(host); err == nil {
 		ap := netip.AddrPortFrom(a.Unmap(), s.port)
 		s.addr.Store(&ap)
@@ -439,15 +632,18 @@ func newServer(id identity, hc hcConfig, now time.Time) (*server, error) {
 	return s, nil
 }
 
-// resetHealthLocked restarts s's health state (up, never passed). Requires s.mu.
-func (m *Manager) resetHealthLocked(s *server, now time.Time, reason string) {
+// resetHealthLocked restarts s's health state (up, never passed). Requires s.mu. It reports
+// whether s came up (the caller kicks the queue once it has released its locks).
+func (m *Manager) resetHealthLocked(s *server, now time.Time, reason string) bool {
 	s.passed, s.fails, s.rises = false, 0, 0
 	s.lastErr = ""
 	if !s.up.Load() {
-		s.up.Store(true)
+		s.markUp(now)
 		s.lastChange = now
 		m.logState(s, StateUp, reason, "")
+		return true
 	}
+	return false
 }
 
 func (m *Manager) logState(s *server, state, reason, errText string) {
@@ -471,9 +667,9 @@ func (m *Manager) logState(s *server, state, reason, errText string) {
 func (m *Manager) resubscribeLocked(s *server) {
 	var want checkKey
 	need := false
-	if s.installed && !m.closed && s.hcConfig().enabled {
+	if hc := s.hcConfig(); s.installed && !m.closed && hc.enabled {
 		if a := s.addr.Load(); a != nil {
-			want, need = checkKey{addr: *a, sendProxy: s.id.sendProxy}, true
+			want, need = s.checkKey(*a, hc.spec), true
 		}
 	}
 	if s.sub != nil && (!need || s.sub.key != want) {
@@ -561,28 +757,14 @@ func (m *Manager) checkOnce(c *checker) {
 	_, _, subs := m.checkParams(c)
 	now := m.now()
 	for _, s := range subs {
-		m.applyCheck(s, err, now)
+		if m.applyCheck(s, err, now) {
+			m.kick(s.q)
+		}
 	}
 }
 
-func (m *Manager) probe(ctx context.Context, k checkKey) error {
-	conn, err := m.dial(ctx, "tcp", k.addr.String())
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	if k.sendProxy {
-		if dl, ok := ctx.Deadline(); ok {
-			_ = conn.SetWriteDeadline(dl)
-		}
-		if _, err := conn.Write(proxyproto.AppendV2Local(nil)); err != nil {
-			return fmt.Errorf("write PROXY header: %w", err)
-		}
-	}
-	return nil
-}
-
-func (m *Manager) applyCheck(s *server, err error, now time.Time) {
+// applyCheck applies one check result to s and reports whether its health state changed.
+func (m *Manager) applyCheck(s *server, err error, now time.Time) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err != nil {
@@ -594,8 +776,9 @@ func (m *Manager) applyCheck(s *server, err error, now time.Time) {
 			s.up.Store(false)
 			s.lastChange = now
 			m.logState(s, StateDown, ReasonCheckFailed, s.lastErr)
+			return true
 		}
-		return
+		return false
 	}
 	m.metrics.HealthCheck(s.id.backend, s.id.server, CheckOK)
 	s.lastErr = ""
@@ -603,15 +786,17 @@ func (m *Manager) applyCheck(s *server, err error, now time.Time) {
 	s.fails = 0
 	if s.up.Load() {
 		s.rises = 0
-		return
+		return false
 	}
 	s.rises++
 	if s.rises >= s.hc.rise {
 		s.rises = 0
-		s.up.Store(true)
+		s.markUp(now)
 		s.lastChange = now
 		m.logState(s, StateUp, ReasonCheckPassed, "")
+		return true
 	}
+	return false
 }
 
 func (m *Manager) resolveLoop(s *server, stop chan struct{}) {
@@ -666,12 +851,12 @@ func (m *Manager) resolveOnce(ctx context.Context, s *server) {
 	ap := netip.AddrPortFrom(addr, s.port)
 
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	s.mu.Lock()
 	s.dnsErr = ""
 	old := s.addr.Load()
 	if old != nil && *old == ap {
 		s.mu.Unlock()
+		m.mu.Unlock()
 		return
 	}
 	s.addr.Store(&ap)
@@ -681,57 +866,67 @@ func (m *Manager) resolveOnce(ctx context.Context, s *server) {
 	}
 	s.mu.Unlock()
 	m.resubscribeLocked(s)
+	m.mu.Unlock()
+	// A first resolution or a restart may make room for waiters.
+	m.kick(s.q)
 }
 
 // Connect picks a server of the named backend for client (used by "source" balancing), dials
 // it with timeouts.connect per attempt, writes header (may be nil) and returns the connection.
 // Up to MaxAttempts attempts, each to a different eligible server while untried ones remain.
-// Connect errors do not change health state. release must be called exactly once when the
-// proxied connection ends; extra calls are ignored. ErrNoServer when no server is eligible (no
-// attempt made). On other errors s describes the last server tried.
+// When every eligible server is full (max_connections) it waits in the backend queue for up to
+// timeouts.queue (ErrQueueTimeout) or until ctx is done. Connect errors do not change health
+// state. release must be called exactly once when the proxied connection ends; extra calls are
+// ignored. ErrNoServer when no server is eligible (no attempt made). On other errors s
+// describes the last server tried.
 func (m *Manager) Connect(ctx context.Context, backendName string, client netip.Addr, header []byte) (c net.Conn, s ServerInfo, release func(), err error) {
-	b := m.table.Load().backends[backendName]
-	if b == nil {
-		return nil, ServerInfo{Backend: backendName}, nil, ErrNoServer
-	}
-	s.Backend = backendName
-	timeout := time.Duration(m.connectTimeout.Load())
-	var tried []*server
-	var lastErr error
-	for attempt := 0; attempt < MaxAttempts; attempt++ {
-		srv := m.pick(b, client, tried)
-		if srv == nil {
-			if attempt == 0 {
-				return nil, s, nil, ErrNoServer
+	d := &Dialing{}
+	m.Begin(d, backendName, client)
+	var (
+		woken    chan struct{}
+		wake     func()
+		deadline *time.Timer
+	)
+	defer func() {
+		if deadline != nil {
+			deadline.Stop()
+		}
+	}()
+	for {
+		ap, timeout, r := d.Next()
+		switch r {
+		case PickNone:
+			return nil, d.Info(), nil, d.Err()
+		case PickFull:
+			if woken == nil {
+				woken = make(chan struct{}, 1)
+				wake = func() { woken <- struct{}{} }
+				deadline = time.NewTimer(timeout)
 			}
-			break
+			if !d.Wait(wake) {
+				continue
+			}
+			select {
+			case <-woken:
+				continue
+			case <-deadline.C:
+				d.QueueTimedOut()
+				return nil, d.Info(), nil, d.Err()
+			case <-ctx.Done():
+				d.Cancel()
+				return nil, d.Info(), nil, ctx.Err()
+			}
 		}
-		tried = append(tried, srv)
-		ap := *srv.addr.Load()
-		s.Name, s.Addr, s.Attempts = srv.id.server, ap, attempt+1
-
-		srv.active.Add(1)
-		start := time.Now()
 		conn, reason, err := m.attempt(ctx, ap, header, timeout)
-		d := time.Since(start)
 		if err == nil {
-			s.ConnectTime = d
-			m.metrics.ConnectLatency(backendName, d)
-			var once atomic.Bool
-			return conn, s, func() {
-				if once.CompareAndSwap(false, true) {
-					srv.active.Add(-1)
-				}
-			}, nil
+			return conn, d.Connected(), d.Release, nil
 		}
-		srv.active.Add(-1)
 		if ctx.Err() != nil {
-			return nil, s, nil, ctx.Err()
+			d.Release()
+			return nil, d.Info(), nil, ctx.Err()
 		}
-		m.metrics.ConnectError(backendName, srv.id.server, reason)
-		lastErr = fmt.Errorf("server %s (%s): %w", srv.id.server, ap, err)
+		d.Failed(reason, err)
 	}
-	return nil, s, nil, fmt.Errorf("backend %s: %d connect attempts failed, last: %w", backendName, s.Attempts, lastErr)
 }
 
 func (m *Manager) attempt(ctx context.Context, ap netip.AddrPort, header []byte, timeout time.Duration) (net.Conn, string, error) {
@@ -765,53 +960,128 @@ func classify(err error) string {
 	return ReasonOther
 }
 
-// pick chooses a server among the eligible ones, preferring those not in tried.
-func (m *Manager) pick(b *backend, client netip.Addr, tried []*server) *server {
-	var buf [16]*server
-	cands := buf[:0]
+// pick chooses a server of b for client and counts the connection on it (PickOK). PickNone:
+// no server is eligible. PickFull: every eligible server is full, or queued is set (there are
+// waiters, which new arrivals must not overtake). Backup servers are considered only while no
+// other server is eligible.
+func (m *Manager) pick(b *backend, client netip.Addr, tried []*server, queued bool) (*server, Pick) {
+	primary, backup := false, false
 	for _, s := range b.servers {
-		if s.eligible() && !contains(tried, s) {
-			cands = append(cands, s)
+		if s.eligible() {
+			if !s.backup.Load() {
+				primary = true
+				break
+			}
+			backup = true
 		}
 	}
-	if len(cands) == 0 && len(tried) > 0 {
+	if !primary && !backup {
+		return nil, PickNone
+	}
+	if queued {
+		return nil, PickFull
+	}
+	var now int64
+	if b.slowStart > 0 && b.balance != config.BalanceSource {
+		now = m.now().UnixNano()
+	}
+	// Another goroutine may fill the chosen server between choice and reservation: choose again.
+	for range 4 {
+		s := m.choose(b, client, tried, !primary, now)
+		if s == nil {
+			return nil, PickFull
+		}
+		if s.acquire() {
+			return s, PickOK
+		}
+	}
+	return nil, PickFull
+}
+
+// candidate reports whether s may be chosen in the tier (backups or not), avoiding tried
+// servers when avoid is set.
+func candidate(s *server, backupTier, avoid bool, tried []*server) bool {
+	return s.eligible() && s.backup.Load() == backupTier && !s.full() && !(avoid && contains(tried, s))
+}
+
+// choose applies b's algorithm to the candidates, preferring servers not in tried.
+func (m *Manager) choose(b *backend, client netip.Addr, tried []*server, backupTier bool, now int64) *server {
+	avoid := false
+	if len(tried) > 0 {
 		for _, s := range b.servers {
-			if s.eligible() {
-				cands = append(cands, s)
+			if candidate(s, backupTier, true, tried) {
+				avoid = true
+				break
 			}
 		}
 	}
-	if len(cands) == 0 {
-		return nil
-	}
 	switch b.balance {
 	case config.BalanceSource:
+		// Weighted rendezvous hashing: the highest weight/-ln(h) wins, h in (0,1) from the
+		// fixed hash; ties (equal weights and equal top 53 bits) by the full hash.
 		ch := clientHash(client)
 		var best *server
-		var bestScore uint64
-		for _, s := range cands {
-			if sc := score(s.nameHash, ch); best == nil || sc > bestScore {
-				best, bestScore = s, sc
+		var bestScore float64
+		var bestRaw uint64
+		for _, s := range b.servers {
+			if !candidate(s, backupTier, avoid, tried) {
+				continue
+			}
+			raw := score(s.nameHash, ch)
+			h := (float64(raw>>11) + 0.5) / (1 << 53)
+			sc := float64(s.weight.Load()) / -math.Log(h)
+			if best == nil || sc > bestScore || sc == bestScore && raw > bestRaw {
+				best, bestScore, bestRaw = s, sc, raw
 			}
 		}
 		return best
 	case config.BalanceLeastConn:
+		// The lowest (active+1)/weight, compared by cross-multiplication.
 		var tbuf [16]*server
 		ties := tbuf[:0]
-		least := int64(-1)
-		for _, s := range cands {
-			n := s.active.Load()
-			switch {
-			case least < 0 || n < least:
-				least = n
-				ties = append(ties[:0], s)
-			case n == least:
+		var bn, bw int64
+		for _, s := range b.servers {
+			if !candidate(s, backupTier, avoid, tried) {
+				continue
+			}
+			n, w := s.active.Load()+1, s.ew(now, b.slowStart)
+			if len(ties) == 0 {
+				ties, bn, bw = append(ties, s), n, w
+				continue
+			}
+			switch l, r := n*bw, bn*w; {
+			case l < r:
+				ties, bn, bw = append(ties[:0], s), n, w
+			case l == r:
 				ties = append(ties, s)
 			}
 		}
+		if len(ties) == 0 {
+			return nil
+		}
 		return ties[(b.rr.Add(1)-1)%uint64(len(ties))]
 	default:
-		return cands[(b.rr.Add(1)-1)%uint64(len(cands))]
+		// Smooth weighted round robin (nginx).
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		var total int64
+		best := -1
+		for i, s := range b.servers {
+			if !candidate(s, backupTier, avoid, tried) {
+				continue
+			}
+			w := s.ew(now, b.slowStart)
+			b.cw[i] += w
+			total += w
+			if best < 0 || b.cw[i] > b.cw[best] {
+				best = i
+			}
+		}
+		if best < 0 {
+			return nil
+		}
+		b.cw[best] -= total
+		return b.servers[best]
 	}
 }
 
@@ -866,32 +1136,68 @@ func score(serverHash, clientHash uint64) uint64 {
 // Status reports every backend and server, in config order.
 func (m *Manager) Status() []BackendStatus {
 	t := m.table.Load()
+	now := m.now().UnixNano()
 	out := make([]BackendStatus, 0, len(t.order))
 	for _, b := range t.order {
-		bs := BackendStatus{Name: b.name, Balance: b.balance, Servers: make([]ServerStatus, 0, len(b.servers))}
+		bs := BackendStatus{Name: b.name, Balance: b.balance, Queued: int(b.q.n.Load()), Servers: make([]ServerStatus, 0, len(b.servers))}
 		for _, s := range b.servers {
 			s.mu.Lock()
 			ss := ServerStatus{
-				Name:        s.id.server,
-				Address:     s.id.address,
-				HealthCheck: s.hc.enabled,
-				Up:          s.up.Load(),
-				Eligible:    s.eligible(),
-				Active:      s.active.Load(),
-				LastError:   s.lastErr,
-				LastChange:  s.lastChange,
-				DNSError:    s.dnsErr,
+				Name:           s.id.server,
+				Address:        s.id.address,
+				HealthCheck:    s.hc.enabled,
+				Up:             s.up.Load(),
+				Eligible:       s.eligible(),
+				Active:         s.active.Load(),
+				Weight:         int(s.weight.Load()),
+				Backup:         s.backup.Load(),
+				MaxConnections: int(s.maxConn.Load()),
+				Draining:       s.draining.Load(),
+				LastError:      s.lastErr,
+				LastChange:     s.lastChange,
+				DNSError:       s.dnsErr,
 			}
 			if a := s.addr.Load(); a != nil {
 				ss.Resolved = a.String()
 			}
 			s.mu.Unlock()
+			if b.balance != config.BalanceSource {
+				if ew := s.ew(now, b.slowStart); ew < int64(ss.Weight)*ewScale {
+					ss.EffectiveWeight = float64(ew) / ewScale
+				}
+			}
 			bs.Servers = append(bs.Servers, ss)
 		}
 		out = append(out, bs)
 	}
 	return out
 }
+
+// SetDrain sets or clears the drain flag of a server of the current config: a draining server
+// takes no new connections (queued ones included); established ones continue. The flag is kept
+// across Update for the same server identity and across upgrades (State, Restore). Clearing it
+// does not start slow start.
+func (m *Manager) SetDrain(backendName, serverName string, drain bool) error {
+	b := m.table.Load().backends[backendName]
+	if b == nil {
+		return fmt.Errorf("unknown backend %q", backendName)
+	}
+	for _, s := range b.servers {
+		if s.id.server != serverName {
+			continue
+		}
+		if s.draining.Swap(drain) != drain {
+			m.log.Info("backend server drain changed", "backend", backendName, "server", serverName, "draining", drain)
+			m.kick(s.q)
+		}
+		return nil
+	}
+	return fmt.Errorf("backend %q has no server %q", backendName, serverName)
+}
+
+// QueueTimeout returns timeouts.queue of the current config (the default before the first
+// Update).
+func (m *Manager) QueueTimeout() time.Duration { return time.Duration(m.queueTimeout.Load()) }
 
 // Close stops all checks and resolvers and waits for their goroutines. Connect keeps working
 // with the last state; Update becomes a no-op.

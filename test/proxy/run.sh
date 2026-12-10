@@ -13,7 +13,8 @@
 #
 # Checks: both /healthz 503 before the first manifest, 200 once applied;
 # client -> proxy -> backend; nftables drops a client in the filter deny
-# list; on accept_proxy listeners the proxy evaluates lists on the PROXY v2
+# list; UDP flows, routing by TLS server name, drain and ready; on
+# accept_proxy listeners the proxy evaluates lists on the PROXY v2
 # source (deny beats allow); a manifest update switches the backend in place
 # without a failed connection; a manifest whose listener cannot bind is
 # rejected by the proxy and rolled back by the agent; an established
@@ -109,14 +110,14 @@ run() {
 	docker start "$name" >/dev/null
 }
 for b in b1:$b1_ip b2:$b2_ip; do
-	run "$p-${b%%:*}" "${b#*:}" --entrypoint bash -- -c "ithelper echo -listen :9000 -id ${b%%:*} & exec ithelper echo -listen :9001 -id ${b%%:*} -hold"
+	run "$p-${b%%:*}" "${b#*:}" --entrypoint bash -- -c "ithelper echo -listen :9000 -id ${b%%:*} & ithelper udpecho -listen :9002 -id ${b%%:*} & exec ithelper echo -listen :9001 -id ${b%%:*} -hold"
 done
 for c in client:$client_ip denied:$denied_ip lb:$lb_ip; do
 	run "$p-${c%%:*}" "${c#*:}" --entrypoint sleep -- infinity
 done
 # --init: an upgraded proxy is reparented to PID 1, which must reap it
 # (systemd does on a host; `sleep` would leave a zombie).
-run "$p-proxy" "$proxy_ip" --init --cap-add NET_ADMIN -e "DENIED_IP=$denied_ip" -e "LB_IP=$lb_ip" --entrypoint sleep -- infinity
+run "$p-proxy" "$proxy_ip" --init --cap-add NET_ADMIN -e "DENIED_IP=$denied_ip" -e "LB_IP=$lb_ip" -e "B1_IP=$b1_ip" -e "B2_IP=$b2_ip" --entrypoint sleep -- infinity
 docker exec "$p-proxy" mkdir -p /w/src /w/state
 docker cp "$work/nfsync" "$p-proxy:/w/nfsync"
 docker cp "$repo/test/proxy/publish.sh" "$p-proxy:/w/publish.sh"
@@ -240,6 +241,19 @@ echo "proxy-it:   loop: $(head -1 <<<"$loop")"
 grep -q '^ok=[0-9]* fail=0 ids=b1,b2$' <<<"$loop" || fail "connections failed or wrong backends during the update: $loop"
 agent_version 2 || fail "status after v2: $(status)"
 
+step "5b. UDP flows, routing by TLS server name, drain and ready"
+wait_for 15 "UDP through the proxy" bash -c "[[ \$(docker exec $p-client ithelper client -udp -addr $proxy_ip:8448) == 'ok b2' ]]"
+expect "ok b2" client client -udp -addr "$proxy_ip:8448"
+expect "timeout" denied client -udp -addr "$proxy_ip:8448" # filter deny list (nftables drop)
+expect "ok b1" client client -addr "$proxy_ip:8447" -sni api.other.test
+expect "ok b2" client client -addr "$proxy_ip:8447" -sni www.example.test
+expect "ok b2" client client -addr "$proxy_ip:8447" # no ClientHello: the default after client_hello
+px "/usr/local/bin/nfsync proxy server drain app s1" || fail "drain"
+expect "closed" client client -addr "$proxy_ip:8443"
+px "/usr/local/bin/nfsync proxy server ready app s1" || fail "ready"
+expect "ok b2" client client -addr "$proxy_ip:8443"
+px "/usr/local/bin/nfsync proxy server drain app nope" 2>/dev/null && fail "drain of an unknown server succeeded"
+
 step "6. v3 adds a listener on a busy port: the proxy rejects it, nothing changes"
 docker exec -d "$p-proxy" ithelper echo -listen :8445 -id squatter
 px "EXTRA_PORT=8445 /w/publish.sh 3 $b2_ip"
@@ -304,6 +318,9 @@ grep -q '^ok=[0-9]* fail=0 ids=b2$' <<<"$loop" || fail "connections failed durin
 hold_result upgrade
 [[ $r == "open b2" ]] || fail "established connection lost in the upgrade: $r"
 [[ $(phealthz) == 200 ]] || fail "proxy healthz after the upgrade: $(phealthz)"
+expect "ok b2" client client -udp -addr "$proxy_ip:8448" # the UDP socket went over too
+px "/usr/local/bin/nfsync proxy server drain app s1 && /usr/local/bin/nfsync proxy server ready app s1" ||
+	fail "control socket after the upgrade"
 wait_for 15 "the old process to exit after its drain" gone "$old"
 
 step "11. agent stopped, proxy restarted: serves from the handoff"

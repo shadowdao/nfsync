@@ -27,7 +27,8 @@ func runChild() {
 		os.Exit(1)
 	}
 	ln, ok := in.Take("127.0.0.1:test")
-	if !ok || string(in.State) != "state-from-p1" {
+	pc, okUDP := in.TakePacket("udp/127.0.0.1:test")
+	if !ok || !okUDP || string(in.State) != "state-from-p1" {
 		in.Ready(errors.New("missing socket or state"))
 		os.Exit(1)
 	}
@@ -40,6 +41,16 @@ func runChild() {
 			}
 			io.WriteString(c, "child\n")
 			c.Close()
+		}
+	}()
+	go func() {
+		buf := make([]byte, 100)
+		for {
+			_, from, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			pc.WriteTo([]byte("child"), from)
 		}
 	}()
 	in.Ready(nil)
@@ -108,11 +119,23 @@ func TestUpgradeHandsOverSockets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A UDP listener's socket goes over too.
+	pc, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	uf, err := pc.File()
+	if err != nil {
+		t.Fatal(err)
+	}
+	udpAddr := pc.LocalAddr().(*net.UDPAddr)
+	pc.Close() // the socket lives on in uf
 	os.Setenv(childEnv, "ok")
 	defer os.Unsetenv(childEnv)
 	child, err := StartUpgrade(context.Background(), os.Args[0], []string{"-test.run=^$"},
-		map[string]*os.File{"127.0.0.1:test": f}, []byte("state-from-p1"))
+		map[string]*os.File{"127.0.0.1:test": f, "udp/127.0.0.1:test": uf}, []byte("state-from-p1"))
 	f.Close()
+	uf.Close()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -130,6 +153,17 @@ func TestUpgradeHandsOverSockets(t *testing.T) {
 		if who, err := ask(addr); err != nil || who != "child" {
 			t.Fatalf("after the handoff: %q, %v", who, err)
 		}
+	}
+	uc, err := net.DialUDP("udp4", nil, udpAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer uc.Close()
+	uc.Write([]byte("who"))
+	uc.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 100)
+	if n, err := uc.Read(buf); err != nil || string(buf[:n]) != "child" {
+		t.Fatalf("UDP after the handoff: %q, %v", buf[:n], err)
 	}
 	t.Logf("%d connections served across the handoff", served.Load())
 }

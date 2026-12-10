@@ -18,6 +18,7 @@ type socket struct {
 	// else -1; ln is then closed (see takeFD).
 	fd   int
 	ev   *evEngine
+	udp  bool // a UDP listener's socket, served by one loop (evudp.go)
 	once sync.Once
 	done chan struct{}
 	// ka records whether accepted sockets keep the keepalive settings
@@ -35,6 +36,13 @@ const (
 func (s *socket) close() {
 	s.once.Do(func() {
 		close(s.done)
+		if s.udp {
+			// The owning loop closes the descriptor once its flows end.
+			if !s.ev.removeUDP(s) {
+				_ = syscall.Close(s.fd)
+			}
+			return
+		}
 		if s.fd >= 0 {
 			s.ev.removeListener(s)
 			_ = syscall.Close(s.fd)
@@ -182,7 +190,7 @@ func (p *Proxy) acceptLoop(s *socket) {
 		ok, waited := ll.acquire(s.done)
 		if waited {
 			p.m.LimitReached(name, "listener")
-			p.limitEvent(name, "listener")
+			p.limitEvent(name, "listener", p.log)
 		}
 		if !ok {
 			return
@@ -190,7 +198,7 @@ func (p *Proxy) acceptLoop(s *socket) {
 		ok, waited = p.global.acquire(s.done)
 		if waited {
 			p.m.LimitReached(name, "global")
-			p.limitEvent(name, "global")
+			p.limitEvent(name, "global", p.log)
 		}
 		if !ok {
 			ll.release()

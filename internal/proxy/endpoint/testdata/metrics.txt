@@ -24,6 +24,14 @@ nfsync_proxy_backend_connect_seconds_bucket{backend="api",le="5"} 2
 nfsync_proxy_backend_connect_seconds_bucket{backend="api",le="+Inf"} 3
 nfsync_proxy_backend_connect_seconds_sum{backend="api"} 7.0023
 nfsync_proxy_backend_connect_seconds_count{backend="api"} 3
+# HELP nfsync_proxy_backend_queue_timeouts_total Connections closed after waiting timeouts.queue in a backend's queue for a server below max_connections.
+# TYPE nfsync_proxy_backend_queue_timeouts_total counter
+nfsync_proxy_backend_queue_timeouts_total{backend="api"} 2
+# HELP nfsync_proxy_backend_queued Connections waiting in a backend's queue because every eligible server is at max_connections.
+# TYPE nfsync_proxy_backend_queued gauge
+nfsync_proxy_backend_queued{backend="api"} 3
+nfsync_proxy_backend_queued{backend="db"} 0
+nfsync_proxy_backend_queued{backend="gone"} 1
 # HELP nfsync_proxy_build_info Proxy build information; the value is always 1.
 # TYPE nfsync_proxy_build_info gauge
 nfsync_proxy_build_info{version="0.3.0",goversion="GOVERSION"} 1
@@ -106,7 +114,7 @@ nfsync_proxy_revocation_skipped_total{listener="api"} 1
 # HELP nfsync_proxy_revoked_connections_total Established connections closed because the client became denied.
 # TYPE nfsync_proxy_revoked_connections_total counter
 nfsync_proxy_revoked_connections_total{listener="api"} 3
-# HELP nfsync_proxy_server_up 1 when a backend server receives new connections (healthy and resolved).
+# HELP nfsync_proxy_server_up 1 when a backend server is eligible for new connections (healthy, resolved, not draining, weight above 0).
 # TYPE nfsync_proxy_server_up gauge
 nfsync_proxy_server_up{backend="api",server="api-1"} 1
 nfsync_proxy_server_up{backend="api",server="api-2"} 0

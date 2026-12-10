@@ -597,17 +597,28 @@ func validVPCEndpointID(id []byte) bool {
 // IPv4; otherwise both are encoded as IPv6, IPv4 addresses in v4-mapped form. It returns
 // ErrInvalidAddr, and b unchanged, if either address is invalid.
 func AppendV2(b []byte, src, dst netip.AddrPort) ([]byte, error) {
+	return appendV2(b, src, dst, famTCP4, famTCP6)
+}
+
+// AppendV2UDP is AppendV2 for a UDP datagram (transport DGRAM): a server
+// behind a UDP listener with send_proxy_v2 receives one before the payload
+// of every datagram.
+func AppendV2UDP(b []byte, src, dst netip.AddrPort) ([]byte, error) {
+	return appendV2(b, src, dst, famTCP4+1, famTCP6+1)
+}
+
+func appendV2(b []byte, src, dst netip.AddrPort, fam4, fam6 byte) ([]byte, error) {
 	if !src.Addr().IsValid() || !dst.Addr().IsValid() {
 		return b, ErrInvalidAddr
 	}
 	sa, da := src.Addr().Unmap().WithZone(""), dst.Addr().Unmap().WithZone("")
 	b = append(b, v2Sig[:]...)
 	if sa.Is4() && da.Is4() {
-		b = append(b, verCmdBase|0x1, famTCP4, 0, addrLenV4)
+		b = append(b, verCmdBase|0x1, fam4, 0, addrLenV4)
 		b = append(b, sa.AsSlice()...)
 		b = append(b, da.AsSlice()...)
 	} else {
-		b = append(b, verCmdBase|0x1, famTCP6, 0, addrLenV6)
+		b = append(b, verCmdBase|0x1, fam6, 0, addrLenV6)
 		s16, d16 := sa.As16(), da.As16()
 		b = append(b, s16[:]...)
 		b = append(b, d16[:]...)

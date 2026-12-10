@@ -12,12 +12,14 @@
 package proxyhandoff
 
 import (
+	"encoding/hex"
 	"fmt"
 	"math"
 	"net"
 	"net/netip"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/shadowdao/nfsync/internal/config"
@@ -100,6 +102,17 @@ func Compile(in Input) (*handoff.Config, error) {
 		Server:      dur(t.Server, config.DefaultProxyServerTimeout),
 		ProxyHeader: dur(t.ProxyHeader, config.DefaultProxyHeaderTimeout),
 	}
+	// The newer timeouts stay 0 (omitted) at their defaults, so that a
+	// config not using them is readable by proxies that predate them.
+	opt := func(d *config.Duration, def time.Duration) handoff.Duration {
+		if d == nil || d.Duration == def {
+			return 0
+		}
+		return handoff.Duration(d.Duration)
+	}
+	out.Proxy.Timeouts.Queue = opt(t.Queue, config.DefaultQueueTimeout)
+	out.Proxy.Timeouts.ClientHello = opt(t.ClientHello, config.DefaultClientHelloTimeout)
+	out.Proxy.Timeouts.UDP = opt(t.UDP, config.DefaultUDPTimeout)
 	out.Proxy.ResolveInterval = dur(p.ResolveInterval, config.DefaultResolveInterval)
 
 	out.Proxy.Backends = make([]handoff.Backend, 0, len(p.Backends))
@@ -123,13 +136,24 @@ func Compile(in Input) (*handoff.Config, error) {
 			if hc.Rise > 0 {
 				hb.HealthCheck.Rise = hc.Rise
 			}
+			if err := compileCheck(hc, &hb.HealthCheck); err != nil {
+				return nil, fmt.Errorf("proxy.backends[%d].health_check: %w", i, err)
+			}
+		}
+		if b.SlowStart != nil {
+			hb.SlowStart = handoff.Duration(b.SlowStart.Duration)
 		}
 		for k, s := range b.Servers {
 			addr, err := serverAddress(s.Address)
 			if err != nil {
 				return nil, fmt.Errorf("proxy.backends[%d].servers[%d].address: %w", i, k, err)
 			}
-			hb.Servers = append(hb.Servers, handoff.Server{Name: s.Name, Address: addr})
+			hs := handoff.Server{Name: s.Name, Address: addr, Backup: s.Backup, MaxConnections: s.MaxConnections}
+			if s.Weight != nil && *s.Weight != 1 {
+				w := *s.Weight
+				hs.Weight = &w
+			}
+			hb.Servers = append(hb.Servers, hs)
 		}
 		out.Proxy.Backends = append(out.Proxy.Backends, hb)
 	}
@@ -141,6 +165,25 @@ func Compile(in Input) (*handoff.Config, error) {
 			AcceptProxy: l.AcceptProxy, Allow: slices.Clone(l.Allow), Deny: slices.Clone(l.Deny),
 			MaxConnections: l.MaxConnections, OnFailure: l.OnFailure,
 			DropEstablished: true, MaxKills: config.DefaultMaxKills}
+		if l.Mode == config.ProxyModeUDP {
+			hl.Mode = handoff.ModeUDP
+		}
+		for _, r := range l.Routes {
+			hr := handoff.Route{Backend: r.Backend}
+			for _, n := range r.SNI {
+				hr.SNI = append(hr.SNI, strings.ToLower(n))
+			}
+			hl.Routes = append(hl.Routes, hr)
+		}
+		if pc := l.PerClient; pc != nil {
+			hl.PerClient = &handoff.PerClient{MaxConnections: pc.MaxConnections, MaxRate: pc.MaxRate}
+			if pc.MaxRate > 0 {
+				hl.PerClient.RatePeriod = handoff.Duration(config.DefaultRatePeriod)
+				if pc.RatePeriod != nil {
+					hl.PerClient.RatePeriod = handoff.Duration(pc.RatePeriod.Duration)
+				}
+			}
+		}
 		if l.Address != "" {
 			a, err := netip.ParseAddr(l.Address)
 			if err != nil || a.Zone() != "" {
@@ -194,4 +237,34 @@ func serverAddress(s string) (string, error) {
 		host = a.Unmap().String()
 	}
 	return net.JoinHostPort(host, strconv.Itoa(port)), nil
+}
+
+// compileCheck copies a health check's type, port, payloads (as hex), HTTP
+// settings and TLS into out.
+func compileCheck(hc *config.HealthCheck, out *handoff.HealthCheck) error {
+	if hc.Type != config.HealthCheckTCP {
+		out.Type = hc.Type
+	}
+	out.Port, out.TLS = hc.Port, hc.TLS
+	send, err := config.CheckPayload(hc.Send, hc.SendHex)
+	if err != nil {
+		return fmt.Errorf("send_hex: %w", err)
+	}
+	expect, err := config.CheckPayload(hc.Expect, hc.ExpectHex)
+	if err != nil {
+		return fmt.Errorf("expect_hex: %w", err)
+	}
+	out.Send, out.Expect = hex.EncodeToString(send), hex.EncodeToString(expect)
+	if hc.Type == config.HealthCheckHTTP {
+		h := handoff.HTTPCheck{Path: "/"}
+		if hc.HTTP != nil {
+			if hc.HTTP.Path != "" {
+				h.Path = hc.HTTP.Path
+			}
+			h.Host = hc.HTTP.Host
+			h.ExpectStatus = slices.Clone(hc.HTTP.ExpectStatus)
+		}
+		out.HTTP = &h
+	}
+	return nil
 }

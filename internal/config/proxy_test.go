@@ -43,14 +43,99 @@ func TestValidateProxy(t *testing.T) {
 	}{
 		{name: "minimal", proxy: `{"listeners":[{"name":"web","port":443,"backend":"app"}],"backends":[` + okBackend + `]}`},
 		{
-			name:  "udp and http listeners",
-			proxy: `{"listeners":[{"name":"dns","port":443,"mode":"udp","backend":"app"},{"name":"h","port":444,"mode":"http","backend":"app"},{"name":"x","port":445,"mode":"sctp","backend":"app"}],"backends":[` + okBackend + `]}`,
+			name:  "http and unknown modes",
+			proxy: `{"listeners":[{"name":"h","port":444,"mode":"http","backend":"app"},{"name":"x","port":445,"mode":"sctp","backend":"app"}],"backends":[` + okBackend + `]}`,
 			errs: []string{
-				`proxy.listeners[0].mode: "udp" is not supported: UDP is not proxied by nfsync: put a UDP listener on the load balancer`,
-				`docs/proxy-mode.md#udp`,
-				`proxy.listeners[1].mode: "http" is not supported (only "tcp")`,
-				`proxy.listeners[2].mode: invalid mode "sctp": must be "tcp"`,
+				`proxy.listeners[0].mode: "http" is not supported (only "tcp" and "udp")`,
+				`proxy.listeners[1].mode: invalid mode "sctp": must be "tcp" or "udp"`,
 			},
+		},
+		{
+			name: "udp listener",
+			proxy: `{"listeners":[{"name":"web","port":443,"backend":"app"},{"name":"dns","port":443,"mode":"udp","backend":"dns"}],"backends":[` + okBackend +
+				`,{"name":"dns","servers":[{"name":"d1","address":"10.0.0.2:53"}],"health_check":{"type":"udp","send_hex":"00","expect":"x"}}]}`,
+			warnings: []string{`proxy.listeners[1].port: udp port 443 is not covered by a filter policy`},
+		},
+		{
+			name: "udp listener restrictions",
+			proxy: `{"listeners":[{"name":"web","port":443,"backend":"app","routes":[{"sni":["a.example"],"backend":"dns"}]},` +
+				`{"name":"dns","port":53,"mode":"udp","backend":"dns","accept_proxy":true,"routes":[{"sni":["x.example"],"backend":"dns"}]},` +
+				`{"name":"dns2","port":54,"mode":"udp","backend":"dns2"}],"backends":[` + okBackend +
+				`,{"name":"dns","servers":[{"name":"d1","address":"10.0.0.2:53"}],"health_check":{"enabled":false}}` +
+				`,{"name":"dns2","servers":[{"name":"d1","address":"10.0.0.2:53"}]}]}`,
+			errs: []string{
+				`proxy.backends[1]: used by both tcp and udp listeners`,
+				`proxy.backends[2].health_check: required on a backend of udp listeners`,
+				`proxy.listeners[1].accept_proxy: not valid on a udp listener`,
+				`proxy.listeners[1].routes: not valid on a udp listener`,
+			},
+		},
+		{
+			name: "routes",
+			proxy: `{"listeners":[{"name":"web","port":443,"routes":[{"sni":["api.example.com","*.Example.com"],"backend":"app"},` +
+				`{"sni":["*.example.com","bad name",""],"backend":"nope"},{"sni":[],"backend":"app"}]}],"backends":[` + okBackend + `]}`,
+			errs: []string{
+				`proxy.listeners[0].routes[1].sni[0]: server name "*.example.com" is also in proxy.listeners[0].routes[0].sni[1]`,
+				`proxy.listeners[0].routes[1].sni[1]: invalid server name "bad name"`,
+				`proxy.listeners[0].routes[1].sni[2]: invalid server name ""`,
+				`proxy.listeners[0].routes[1].backend: backend "nope" is not defined`,
+				`proxy.listeners[0].routes[2].sni: at least one server name is required`,
+			},
+		},
+		{
+			name:  "routes without default backend",
+			proxy: `{"listeners":[{"name":"web","port":443,"routes":[{"sni":["*.example.com"],"backend":"app"}]}],"backends":[` + okBackend + `]}`,
+		},
+		{
+			name: "per_client",
+			proxy: `{"listeners":[{"name":"web","port":443,"backend":"app","per_client":{"max_rate":5,"rate_period":"10m"}},` +
+				`{"name":"w2","port":444,"backend":"app","per_client":{}},` +
+				`{"name":"w3","port":445,"backend":"app","per_client":{"max_connections":-1,"max_rate":0,"rate_period":"500ms"}}],"backends":[` + okBackend + `]}`,
+			errs: []string{
+				`proxy.listeners[1].per_client: set max_connections, max_rate or both`,
+				`proxy.listeners[2].per_client.max_connections: must not be negative`,
+				`proxy.listeners[2].per_client.rate_period: must be 1s-1h0m0s`,
+			},
+			warnings: []string{`tcp port 444 is not covered`},
+		},
+		{
+			name: "server settings",
+			proxy: `{"listeners":[{"name":"web","port":443,"backend":"app"},{"name":"w2","port":443,"address":"::1","backend":"b2"}],"backends":[` +
+				`{"name":"app","balance":"source","slow_start":"30s","servers":[{"name":"s1","address":"10.0.0.1:443","weight":0},{"name":"s2","address":"10.0.0.2:443","backup":true}]},` +
+				`{"name":"b2","servers":[{"name":"s1","address":"10.0.0.1:443","weight":257,"max_connections":-1}]}]}`,
+			errs: []string{
+				`proxy.backends[1].servers[0].weight: must be 0-256`,
+				`proxy.backends[1].servers[0].max_connections: must not be negative`,
+			},
+			warnings: []string{
+				`proxy.backends[0].servers: no server takes connections normally`,
+				`proxy.backends[0].slow_start: not used with balance "source"`,
+			},
+		},
+		{
+			name: "health checks",
+			proxy: `{"listeners":[{"name":"web","port":443,"backend":"app"}],"backends":[` +
+				`{"name":"app","servers":[{"name":"s1","address":"10.0.0.1:443"}],"health_check":{"type":"http","port":70000,"send":"x","http":{"path":"no-slash","host":"a b","expect_status":[200,99]}}},` +
+				`{"name":"b2","servers":[{"name":"s1","address":"10.0.0.1:443"}],"health_check":{"type":"udp","send":"a","send_hex":"00","expect_hex":"zz","http":{}}},` +
+				`{"name":"b3","servers":[{"name":"s1","address":"10.0.0.1:443"}],"health_check":{"type":"icmp"}}]}`,
+			errs: []string{
+				`proxy.backends[0].health_check.port: must be 1-65535`,
+				`proxy.backends[0].health_check: send and expect are for "tcp" and "udp" checks`,
+				`proxy.backends[0].health_check.http.path: invalid path "no-slash"`,
+				`proxy.backends[0].health_check.http.host: invalid host "a b"`,
+				`proxy.backends[0].health_check.http.expect_status[1]: invalid status 99`,
+				`proxy.backends[1].health_check.type: "udp" checks are only for backends of udp listeners`,
+				`proxy.backends[1].health_check.send: set send or send_hex, not both`,
+				`proxy.backends[1].health_check.expect_hex: invalid hex`,
+				`proxy.backends[1].health_check.http: only valid with type "http"`,
+				`proxy.backends[2].health_check.type: invalid type "icmp"`,
+			},
+		},
+		{
+			name: "valid health checks",
+			proxy: `{"listeners":[{"name":"web","port":443,"backend":"app"},{"name":"w2","port":443,"address":"::1","backend":"b2"}],"backends":[` +
+				`{"name":"app","servers":[{"name":"s1","address":"10.0.0.1:443"}],"health_check":{"type":"http","tls":true,"port":8443,"http":{"path":"/healthz?x=1","host":"app.example.com","expect_status":[204]}}},` +
+				`{"name":"b2","servers":[{"name":"s1","address":"10.0.0.1:443"}],"health_check":{"send":"PING\r\n","expect":"PONG"}}]}`,
 		},
 		{
 			name: "names, ports, references",

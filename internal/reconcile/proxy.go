@@ -205,7 +205,7 @@ func (a *Agent) applyProxy(ctx context.Context, des *desired, pc *handoff.Config
 	}
 	listeners := make([]report.ProxyListener, len(pc.Proxy.Listeners))
 	for i, l := range pc.Proxy.Listeners {
-		listeners[i] = report.ProxyListener{Name: l.Name, Port: l.Port, Address: l.Address, Backend: l.Backend,
+		listeners[i] = report.ProxyListener{Name: l.Name, Port: l.Port, Address: l.Address, Backend: l.Backend, Mode: l.Mode,
 			AcceptProxy: l.AcceptProxy, ProxyFiltering: l.Filtered()}
 	}
 	section := sectionHashes(des.manifestRaw)["proxy"]

@@ -18,7 +18,10 @@ import (
 	"unsafe"
 
 	"github.com/shadowdao/nfsync/internal/proxy/backend"
+	"github.com/shadowdao/nfsync/internal/proxy/clientlimit"
+	"github.com/shadowdao/nfsync/internal/proxy/handoff"
 	"github.com/shadowdao/nfsync/internal/proxy/proxyproto"
+	"github.com/shadowdao/nfsync/internal/proxy/tlshello"
 )
 
 // The event-loop engine (design note section 4.6). One loop per CPU, each
@@ -84,31 +87,48 @@ type evEngine struct {
 	p     *Proxy
 	loops []*evLoop
 	wg    sync.WaitGroup
-	// logq carries connection events from the loops to logWriter.
-	logq    chan slog.Record
+	// log is what loops log through: its handler queues records for
+	// logWriter, so that a slow log destination never blocks a loop.
+	log     *slog.Logger
+	logq    chan queuedRecord
 	logDone chan struct{}
+}
+
+type queuedRecord struct {
+	h slog.Handler
+	r slog.Record
+}
+
+// queueHandler hands records to the engine's log writer without blocking;
+// when the queue is full they are dropped and counted (proxy_suppressed,
+// log_queue_full).
+type queueHandler struct {
+	e *evEngine
+	h slog.Handler
+}
+
+func (q queueHandler) Enabled(ctx context.Context, l slog.Level) bool { return q.h.Enabled(ctx, l) }
+func (q queueHandler) WithAttrs(as []slog.Attr) slog.Handler {
+	return queueHandler{q.e, q.h.WithAttrs(as)}
+}
+func (q queueHandler) WithGroup(g string) slog.Handler { return queueHandler{q.e, q.h.WithGroup(g)} }
+func (q queueHandler) Handle(_ context.Context, r slog.Record) error {
+	select {
+	case q.e.logq <- queuedRecord{q.h, r.Clone()}:
+	default:
+		q.e.p.logs.dropped()
+	}
+	return nil
 }
 
 // logQueueLen bounds the connection events waiting for the log writer;
 // more are dropped and counted (proxy_suppressed, reason log_queue_full).
 const logQueueLen = 4096
 
-// queueLog hands r to the log writer without blocking.
-func (e *evEngine) queueLog(r slog.Record) {
-	select {
-	case e.logq <- r:
-	default:
-		e.p.logs.dropped()
-	}
-}
-
 func (e *evEngine) logWriter() {
 	defer close(e.logDone)
-	h := e.p.log.Handler()
-	for r := range e.logq {
-		if h.Enabled(context.Background(), r.Level) {
-			_ = h.Handle(context.Background(), r)
-		}
+	for q := range e.logq {
+		_ = q.h.Handle(context.Background(), q.r)
 	}
 }
 
@@ -131,7 +151,8 @@ func (e *evEngine) start() error {
 		}
 		e.loops = append(e.loops, l)
 	}
-	e.logq, e.logDone = make(chan slog.Record, logQueueLen), make(chan struct{})
+	e.logq, e.logDone = make(chan queuedRecord, logQueueLen), make(chan struct{})
+	e.log = slog.New(queueHandler{e, e.p.log.Handler()})
 	go e.logWriter()
 	for _, l := range e.loops {
 		e.wg.Add(1)
@@ -240,6 +261,16 @@ type evLoop struct {
 	buf      []byte
 	now      time.Time
 	stopping bool
+	gen      uint64
+	hellos   [][]byte // free ClientHello buffers
+	sni      [tlshello.MaxNameLen]byte
+
+	// UDP listeners served by this loop (evudp.go).
+	udps     map[*socket]*udpListen
+	udpLs    map[*udpListen]struct{} // also removed ones with flows left
+	udpFlows int
+	udpSwept time.Time
+	ubuf     []byte
 
 	mu      sync.Mutex
 	inbox   []func()
@@ -326,6 +357,9 @@ func (l *evLoop) run(wg *sync.WaitGroup) {
 			d := time.Until(time.Unix(0, next))
 			timeout = max(0, int((d+time.Millisecond-1)/time.Millisecond))
 		}
+		if l.udpFlows > 0 && (timeout < 0 || timeout > int(udpSweepInterval/time.Millisecond)) {
+			timeout = int(udpSweepInterval / time.Millisecond)
+		}
 		// Poll first without telling the scheduler (a raw syscall that
 		// cannot block): under load there is usually something ready, and a
 		// blocking syscall lets sysmon take the loop's P and hand it on,
@@ -336,7 +370,7 @@ func (l *evLoop) run(wg *sync.WaitGroup) {
 			n, err = syscall.EpollWait(l.ep, events, timeout)
 		}
 		if err != nil && err != syscall.EINTR {
-			l.p.log.Error("proxy event loop: epoll_wait failed", "err", err)
+			l.e.log.Error("proxy event loop: epoll_wait failed", "err", err)
 			time.Sleep(10 * time.Millisecond)
 		}
 		l.now = time.Now()
@@ -352,6 +386,7 @@ func (l *evLoop) run(wg *sync.WaitGroup) {
 			}
 		}
 		l.runTimers()
+		l.sweepUDP()
 		if l.stopping {
 			l.mu.Lock()
 			l.stopped = true
@@ -366,7 +401,7 @@ func (l *evLoop) safely(ec *loopConn, f func()) {
 	defer func() {
 		if r := recover(); r != nil {
 			l.p.m.Panic()
-			l.p.log.Error("proxy connection handler panicked", "panic", fmt.Sprint(r), "stack", string(debug.Stack()))
+			l.e.log.Error("proxy connection handler panicked", "panic", fmt.Sprint(r), "stack", string(debug.Stack()))
 			if ec != nil {
 				func() {
 					defer func() { _ = recover() }()
@@ -403,6 +438,10 @@ func (l *evLoop) dispatch(tok uint64, events uint32) {
 			x.writable = true
 		}
 		l.safely(ec, func() { ec.step(x) })
+	case *udpListen:
+		l.safely(nil, func() { l.readUDP(x) })
+	case *udpFlow:
+		l.safely(nil, func() { x.readServer() })
 	}
 }
 
@@ -459,7 +498,7 @@ func (l *evLoop) resume(el *evListen) {
 	}
 	tok, err := l.register(el.s.fd, syscall.EPOLLIN|epollExclusive, el)
 	if err != nil {
-		l.p.log.Error("proxy event loop: cannot watch listener", "listener", el.s.key, "err", err)
+		l.e.log.Error("proxy event loop: cannot watch listener", "listener", el.s.key, "err", err)
 		el.paused = true
 		return
 	}
@@ -469,7 +508,7 @@ func (l *evLoop) resume(el *evListen) {
 // waitSlot pauses el until lim has a free slot.
 func (l *evLoop) waitSlot(el *evListen, lim *limiter, name, scope string) {
 	l.p.m.LimitReached(name, scope)
-	l.p.limitEvent(name, scope)
+	l.p.limitEvent(name, scope, l.e.log)
 	l.pause(el)
 	lim.notify(func() { l.post(func() { l.resume(el) }) })
 }
@@ -521,7 +560,7 @@ func (l *evLoop) accept(el *evListen) {
 			} else if el.backoff *= 2; el.backoff > time.Second {
 				el.backoff = time.Second
 			}
-			p.log.Warn("proxy accept error", "listener", name, "err", err, "retry_in", el.backoff)
+			l.e.log.Warn("proxy accept error", "listener", name, "err", err, "retry_in", el.backoff)
 			l.pause(el)
 			el.retry = l.now.Add(el.backoff).UnixNano()
 			l.retries = append(l.retries, el)
@@ -552,6 +591,8 @@ func sockaddrAddrPort(sa syscall.Sockaddr) netip.AddrPort {
 // Connection states of the event-loop engine.
 const (
 	stHeader = iota
+	stHello  // reading the TLS ClientHello for routes
+	stQueued // waiting in the backend's queue for a server slot
 	stConnecting
 	stOpen
 	stClosed
@@ -589,7 +630,11 @@ type loopConn struct {
 
 	hbuf     []byte // PROXY header being read
 	hdr      []byte // PROXY header for the server
-	hdrSent  int
+	hello    []byte // bytes read for routing (ClientHello), from l.hellos; sent after hdr
+	hdrSent  int    // of hdr then hello
+	ct       *clientlimit.Table
+	gen      uint64 // distinguishes uses of a reused loopConn
+	queuedAt int64  // when it first queued (unix nanos), 0 never
 	dst      netip.AddrPort
 	client   netip.Addr
 	admitAt  time.Time // when admit decided, and the listener's state then
@@ -613,6 +658,10 @@ func (ec *loopConn) step(side *loopSide) {
 	case stHeader:
 		if side == &ec.cl && ec.cl.readable {
 			ec.readHeader()
+		}
+	case stHello:
+		if side == &ec.cl && ec.cl.readable {
+			ec.readHello()
 		}
 	case stConnecting:
 		if side == &ec.sv && ec.sv.writable {
@@ -691,7 +740,7 @@ func (ec *loopConn) headerFailed(r proxyproto.Reason) {
 	reason := string(r)
 	ec.p.m.HeaderError(ec.name, reason)
 	ec.ev.verdict, ec.ev.reason = VerdictBadHeader, reason
-	ec.p.logConnTo(&ec.ev, ec.snap.cfg, ec.l.e.queueLog)
+	ec.p.logConnTo(&ec.ev, ec.snap.cfg, ec.l.e.log)
 	ec.finish()
 }
 
@@ -704,12 +753,89 @@ func (ec *loopConn) admit() {
 	verdict, reason := ec.pol.admit(ec.client, ec.admitSt, now)
 	if verdict != VerdictAllow {
 		ec.ev.verdict, ec.ev.reason = verdict, reason
-		p.logConnTo(&ec.ev, ec.snap.cfg, ec.l.e.queueLog)
+		p.logConnTo(&ec.ev, ec.snap.cfg, ec.l.e.log)
 		ec.finish()
 		return
 	}
 	ec.ev.reason = reason // "failed_open" or ""
-	be := ec.snap.backends[ec.pol.l.Backend]
+	if ct := p.clientTable(ec.name, ec.pol.l.PerClient); ct != nil {
+		res, tracked := ct.Acquire(ec.client, ec.l.now.UnixNano())
+		if res != clientlimit.OK {
+			ec.ev.verdict, ec.ev.reason = VerdictLimited, perClientReason(res)
+			p.logConnTo(&ec.ev, ec.snap.cfg, ec.l.e.log)
+			ec.finish()
+			return
+		}
+		if tracked {
+			ec.ct = ct
+		}
+	}
+	if ec.pol.router != nil {
+		ec.state = stHello
+		ec.deadline = ec.l.now.Add(ec.snap.cfg.Proxy.Timeouts.ClientHello.Or(handoff.DefaultClientHelloTimeout)).UnixNano()
+		ec.arm()
+		if ec.cl.readable {
+			ec.readHello()
+		}
+		return
+	}
+	ec.connectTo(ec.pol.l.Backend)
+}
+
+// readHello reads the client's first bytes until they hold a complete TLS
+// ClientHello (or are not one), then routes by its server name.
+func (ec *loopConn) readHello() {
+	if ec.hello == nil {
+		ec.hello = ec.l.helloBuf()
+	}
+	for {
+		sni, err := tlshello.ParseScratch(ec.hello, &ec.l.sni)
+		if !errors.Is(err, tlshello.ErrIncomplete) {
+			// Not TLS, malformed or too long: the default backend, as
+			// for a ClientHello without a server name.
+			if err != nil {
+				sni = nil
+			}
+			ec.route(sni)
+			return
+		}
+		if len(ec.hello) == cap(ec.hello) {
+			ec.route(nil)
+			return
+		}
+		k, rerr := rawRead(ec.cl.fd, ec.hello[len(ec.hello):cap(ec.hello)])
+		switch {
+		case rerr == syscall.EAGAIN:
+			ec.cl.readable = false
+			return
+		case rerr == syscall.EINTR:
+			continue
+		case rerr != nil || k <= 0:
+			ec.ev.verdict, ec.ev.reason = VerdictBadHeader, "client_hello_eof"
+			ec.p.logConnTo(&ec.ev, ec.snap.cfg, ec.l.e.log)
+			ec.finish()
+			return
+		}
+		ec.hello = ec.hello[:len(ec.hello)+k]
+	}
+}
+
+// route picks the backend for sni (nil: none) and connects.
+func (ec *loopConn) route(sni []byte) {
+	be := ec.pol.router.Backend(sni)
+	if be == "" {
+		ec.ev.verdict = VerdictNoRoute
+		ec.p.logConnTo(&ec.ev, ec.snap.cfg, ec.l.e.log)
+		ec.finish()
+		return
+	}
+	ec.connectTo(be)
+}
+
+// connectTo starts connecting to the named backend.
+func (ec *loopConn) connectTo(name string) {
+	p := ec.p
+	be := ec.snap.backends[name]
 	if be.SendProxyV2 {
 		if !ec.dst.IsValid() {
 			if sa, err := syscall.Getsockname(ec.cl.fd); err == nil {
@@ -725,6 +851,9 @@ func (ec *loopConn) admit() {
 			ec.nextAttempt()
 			return
 		}
+	}
+	if len(ec.hello) > 0 {
+		ec.hdr = append(ec.hdr, ec.hello...)
 	}
 	ec.connectInGoroutine(be.Name)
 }
@@ -787,11 +916,18 @@ func (ec *loopConn) connectInGoroutine(be string) {
 // none is left.
 func (ec *loopConn) nextAttempt() {
 	for {
-		ap, timeout, ok := ec.dial.Next()
-		if !ok {
+		ap, timeout, r := ec.dial.Next()
+		if r == backend.PickFull {
+			if ec.queue() {
+				return
+			}
+			continue
+		}
+		if r != backend.PickOK {
 			ec.connectFailed(ec.dial.Err())
 			return
 		}
+		ec.state = stConnecting
 		family := syscall.AF_INET6
 		if ap.Addr().Is4() {
 			family = syscall.AF_INET
@@ -822,6 +958,28 @@ func (ec *loopConn) nextAttempt() {
 	}
 }
 
+// queue waits for a server slot. It reports false when a slot came free
+// meanwhile (try again at once).
+func (ec *loopConn) queue() bool {
+	if ec.queuedAt == 0 {
+		ec.queuedAt = ec.l.now.UnixNano()
+		ec.deadline = ec.l.now.Add(ec.snap.cfg.Proxy.Timeouts.Queue.Or(handoff.DefaultQueueTimeout)).UnixNano()
+	}
+	l, gen := ec.l, ec.gen
+	ec.state = stQueued
+	if !ec.dial.Wait(func() {
+		l.post(func() {
+			if ec.gen == gen && ec.state == stQueued {
+				ec.nextAttempt()
+			}
+		})
+	}) {
+		return false
+	}
+	ec.arm()
+	return true
+}
+
 // connectDone handles the server socket becoming writable while connecting.
 func (ec *loopConn) connectDone() {
 	if ec.hdrSent == 0 {
@@ -831,8 +989,12 @@ func (ec *loopConn) connectDone() {
 			return
 		}
 	}
-	for ec.hdrSent < len(ec.hdr) {
-		n, err := rawWrite(ec.sv.fd, ec.hdr[ec.hdrSent:])
+	for ec.hdrSent < len(ec.hdr)+len(ec.hello) {
+		b := ec.hdr[min(ec.hdrSent, len(ec.hdr)):]
+		if ec.hdrSent >= len(ec.hdr) {
+			b = ec.hello[ec.hdrSent-len(ec.hdr):]
+		}
+		n, err := rawWrite(ec.sv.fd, b)
 		if err == syscall.EAGAIN {
 			ec.sv.writable = false
 			return
@@ -846,6 +1008,7 @@ func (ec *loopConn) connectDone() {
 		}
 		ec.hdrSent += n
 	}
+	ec.freeHello()
 	ec.open(ec.dial.Connected())
 }
 
@@ -859,11 +1022,14 @@ func (ec *loopConn) connectFailed(err error) {
 	ec.ev.verdict, ec.ev.reason = VerdictConnectFailed, err.Error()
 	if errors.Is(err, ErrNoServer) {
 		ec.ev.verdict, ec.ev.reason = VerdictNoServer, ""
+		if errors.Is(err, backend.ErrQueueTimeout) {
+			ec.ev.reason = "queue_timeout"
+		}
 	}
 	if ec.dial != nil {
 		ec.ev.up = upstream(ec.dial.Info())
 	}
-	ec.p.logConnTo(&ec.ev, ec.snap.cfg, ec.l.e.queueLog)
+	ec.p.logConnTo(&ec.ev, ec.snap.cfg, ec.l.e.log)
 	ec.finish()
 }
 
@@ -1100,6 +1266,11 @@ func (ec *loopConn) finish() {
 	if ec.release != nil {
 		ec.release()
 	}
+	ec.freeHello()
+	if ec.ct != nil {
+		ec.ct.Release(ec.client)
+		ec.ct = nil
+	}
 	if wasOpen {
 		ec.p.conns.remove(ec.c)
 		reason := ec.c.abortReason()
@@ -1108,7 +1279,7 @@ func (ec *loopConn) finish() {
 		}
 		ec.ev.in, ec.ev.out, ec.ev.close = ec.in, ec.out, reason
 		ec.p.m.Closed(ec.name, ec.in, ec.out, time.Since(ec.start))
-		ec.p.logConnTo(&ec.ev, ec.snap.cfg, ec.l.e.queueLog)
+		ec.p.logConnTo(&ec.ev, ec.snap.cfg, ec.l.e.log)
 	}
 	ec.releaseSlots()
 	ec.l.freeConn(ec)
@@ -1121,14 +1292,39 @@ const maxFreeConns = 1024
 // (an allocation per connection kept the garbage collector busy, and its
 // work delayed the loops: section 8.4).
 func (l *evLoop) newConn() *loopConn {
+	var ec *loopConn
 	if n := len(l.free); n > 0 {
-		ec := l.free[n-1]
+		ec = l.free[n-1]
 		l.free[n-1] = nil
 		l.free = l.free[:n-1]
 		*ec = loopConn{l: l, hidx: -1}
-		return ec
+	} else {
+		ec = &loopConn{l: l, hidx: -1}
 	}
-	return &loopConn{l: l, hidx: -1}
+	l.gen++
+	ec.gen = l.gen
+	return ec
+}
+
+// helloBuf returns an empty buffer of tlshello.MaxLen for a ClientHello.
+func (l *evLoop) helloBuf() []byte {
+	if n := len(l.hellos); n > 0 {
+		b := l.hellos[n-1]
+		l.hellos = l.hellos[:n-1]
+		return b[:0]
+	}
+	return make([]byte, 0, tlshello.MaxLen)
+}
+
+// freeHello returns ec's ClientHello buffer to the loop.
+func (ec *loopConn) freeHello() {
+	if ec.hello == nil {
+		return
+	}
+	if len(ec.l.hellos) < maxFreeConns/8 {
+		ec.l.hellos = append(ec.l.hellos, ec.hello)
+	}
+	ec.hello = nil
 }
 
 func (l *evLoop) freeConn(ec *loopConn) {
@@ -1202,7 +1398,7 @@ func (h *timerHeap) remove(ec *loopConn) {
 // due is ec's current deadline (0: none).
 func (ec *loopConn) due() int64 {
 	switch ec.state {
-	case stHeader:
+	case stHeader, stHello, stQueued:
 		return ec.deadline
 	case stConnecting:
 		if ec.dial == nil {
@@ -1277,6 +1473,16 @@ func (ec *loopConn) expire() {
 	switch ec.state {
 	case stHeader:
 		ec.headerFailed(proxyproto.ReasonTimeout)
+	case stHello:
+		// Server-speaks-first protocols send nothing: route what there is.
+		sni, err := tlshello.ParseScratch(ec.hello, &ec.l.sni)
+		if err != nil {
+			sni = nil
+		}
+		ec.route(sni)
+	case stQueued:
+		ec.dial.QueueTimedOut()
+		ec.connectFailed(ec.dial.Err())
 	case stConnecting:
 		ec.attemptFailed("", os.ErrDeadlineExceeded)
 	case stOpen:

@@ -23,6 +23,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"flag"
@@ -46,6 +47,8 @@ func main() {
 	switch cmd {
 	case "echo":
 		err = echo(args)
+	case "udpecho":
+		err = udpEcho(args)
 	case "client":
 		err = client(args)
 	case "loop":
@@ -91,6 +94,72 @@ func echo(args []string) error {
 	}
 }
 
+// udpEcho answers every datagram with its identity.
+func udpEcho(args []string) error {
+	fs := flag.NewFlagSet("udpecho", flag.ExitOnError)
+	listen := fs.String("listen", ":9002", "listen address")
+	id := fs.String("id", "backend", "identity to answer with")
+	fs.Parse(args)
+	pc, err := net.ListenPacket("udp", *listen)
+	if err != nil {
+		return err
+	}
+	buf := make([]byte, 65536)
+	for {
+		_, from, err := pc.ReadFrom(buf)
+		if err != nil {
+			return err
+		}
+		pc.WriteTo([]byte(*id+"\n"), from)
+	}
+}
+
+// tryUDP sends one datagram and classifies the reply.
+func tryUDP(addr string, timeout time.Duration) (string, error) {
+	c, err := net.Dial("udp", addr)
+	if err != nil {
+		return "", err
+	}
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(timeout))
+	if _, err := c.Write([]byte("ping")); err != nil {
+		return "", err
+	}
+	buf := make([]byte, 1500)
+	n, err := c.Read(buf)
+	if err != nil {
+		var ne net.Error
+		if errors.As(err, &ne) && ne.Timeout() {
+			return "timeout", nil
+		}
+		if strings.Contains(err.Error(), "refused") {
+			return "refused", nil
+		}
+		return "", err
+	}
+	return "ok " + strings.TrimSpace(string(buf[:n])), nil
+}
+
+// clientHello returns a TLS ClientHello for serverName.
+func clientHello(serverName string) []byte {
+	a, b := net.Pipe()
+	defer b.Close()
+	go func() {
+		_ = tls.Client(a, &tls.Config{ServerName: serverName, InsecureSkipVerify: true}).Handshake()
+		a.Close()
+	}()
+	b.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var out []byte
+	buf := make([]byte, 16384)
+	for {
+		n, err := b.Read(buf)
+		out = append(out, buf[:n]...)
+		if len(out) >= 5 && len(out) >= 5+(int(out[3])<<8|int(out[4])) || err != nil {
+			return out
+		}
+	}
+}
+
 // proxyV2Header builds a PROXY protocol v2 header for a TCP connection
 // from src to dst.
 func proxyV2Header(src, dst netip.AddrPort) []byte {
@@ -116,7 +185,7 @@ func proxyV2Header(src, dst netip.AddrPort) []byte {
 }
 
 // try makes one connection and classifies the outcome.
-func try(addr string, timeout time.Duration, proxySrc string) (string, error) {
+func try(addr string, timeout time.Duration, proxySrc, sni string) (string, error) {
 	c, err := net.DialTimeout("tcp", addr, timeout)
 	if err != nil {
 		var ne net.Error
@@ -137,6 +206,11 @@ func try(addr string, timeout time.Duration, proxySrc string) (string, error) {
 			return "", err
 		}
 		if _, err := c.Write(proxyV2Header(src, dst)); err != nil {
+			return "", err
+		}
+	}
+	if sni != "" {
+		if _, err := c.Write(clientHello(sni)); err != nil {
 			return "", err
 		}
 	}
@@ -161,8 +235,16 @@ func client(args []string) error {
 	addr := fs.String("addr", "", "host:port")
 	timeout := fs.Duration("timeout", 2*time.Second, "connect and read timeout")
 	proxySrc := fs.String("proxy-src", "", "send a PROXY v2 header with this source ip:port")
+	sni := fs.String("sni", "", "send a TLS ClientHello with this server name")
+	udp := fs.Bool("udp", false, "send one UDP datagram instead")
 	fs.Parse(args)
-	out, err := try(*addr, *timeout, *proxySrc)
+	var out string
+	var err error
+	if *udp {
+		out, err = tryUDP(*addr, *timeout)
+	} else {
+		out, err = try(*addr, *timeout, *proxySrc, *sni)
+	}
 	if err != nil {
 		fmt.Println("error", err)
 		return nil
@@ -182,7 +264,7 @@ func loop(args []string) error {
 	var fails []string
 	end := time.Now().Add(*duration)
 	for time.Now().Before(end) {
-		out, err := try(*addr, 2*time.Second, "")
+		out, err := try(*addr, 2*time.Second, "", "")
 		if err == nil && strings.HasPrefix(out, "ok ") {
 			ok++
 			id := strings.TrimPrefix(out, "ok ")

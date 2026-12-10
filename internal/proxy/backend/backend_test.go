@@ -94,15 +94,25 @@ func (f *fakeNet) takeDials() []string {
 }
 
 type fakeMetrics struct {
-	mu      sync.Mutex
-	checks  map[string]int // backend/server/result
-	errs    map[string]int // backend/server/reason
-	dnsErrs map[string]int
-	latency int
+	mu        sync.Mutex
+	checks    map[string]int // backend/server/result
+	errs      map[string]int // backend/server/reason
+	dnsErrs   map[string]int
+	latency   int
+	queued    map[string]int
+	qtimeouts map[string]int
 }
 
 func newFakeMetrics() *fakeMetrics {
-	return &fakeMetrics{checks: map[string]int{}, errs: map[string]int{}, dnsErrs: map[string]int{}}
+	return &fakeMetrics{checks: map[string]int{}, errs: map[string]int{}, dnsErrs: map[string]int{},
+		queued: map[string]int{}, qtimeouts: map[string]int{}}
+}
+func (f *fakeMetrics) Queued(b string, n int) { f.mu.Lock(); f.queued[b] = n; f.mu.Unlock() }
+func (f *fakeMetrics) QueueTimeout(b string)  { f.mu.Lock(); f.qtimeouts[b]++; f.mu.Unlock() }
+func (f *fakeMetrics) get(m map[string]int, k string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return m[k]
 }
 func (f *fakeMetrics) HealthCheck(b, s, r string) {
 	f.mu.Lock()
@@ -462,17 +472,20 @@ func TestRetries(t *testing.T) {
 		e.net.dialErr = map[string]error{"10.0.0.1:80": &net.OpError{Op: "dial", Err: context.DeadlineExceeded}}
 		e.net.writeErr["10.0.0.3:80"] = errors.New("broken pipe")
 	})
-	e.m.table.Load().backends["five"].rr.Store(0)
+	clear(e.m.table.Load().backends["five"].cw)
+	e.net.set(func() { e.net.writeErr["10.0.0.2:80"] = errors.New("broken pipe") })
+	e.net.writeErr["10.0.0.3:80"] = nil
 	c, si, rel, err := e.m.Connect(context.Background(), "five", netip.Addr{}, []byte("HDR"))
-	// Attempts: s1 (rr 0), then s3 (index 1 of s2..s5), then s5 (index 2 of s2, s4, s5).
-	if err != nil || si.Name != "s5" || si.Attempts != 3 || si.Addr != netip.MustParseAddrPort("10.0.0.5:80") {
+	// Smooth round robin from zero state with equal weights: s1, then s2 (first of s2..s5),
+	// then s3.
+	if err != nil || si.Name != "s3" || si.Attempts != 3 || si.Addr != netip.MustParseAddrPort("10.0.0.3:80") {
 		t.Fatalf("err=%v info=%+v", err, si)
 	}
 	if got := c.(*fakeConn).buf.String(); got != "HDR" {
 		t.Fatalf("header %q", got)
 	}
 	rel()
-	if e.met.errs["five/s1/timeout"] != 1 || e.met.errs["five/s3/header_write"] != 1 || e.met.latency != 1 {
+	if e.met.errs["five/s1/timeout"] != 1 || e.met.errs["five/s2/header_write"] != 1 || e.met.latency != 1 {
 		t.Fatalf("metrics %v latency %d", e.met.errs, e.met.latency)
 	}
 
@@ -480,10 +493,10 @@ func TestRetries(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	e.net.set(func() {
-		e.net.dialErr["10.0.0.3:80"] = context.Canceled
-		e.net.dialErr["10.0.0.4:80"] = context.Canceled
+		for i := 1; i <= 5; i++ {
+			e.net.dialErr[fmt.Sprintf("10.0.0.%d:80", i)] = context.Canceled
+		}
 	})
-	e.m.table.Load().backends["five"].rr.Store(2)
 	e.net.takeDials()
 	if _, _, _, err := e.m.Connect(ctx, "five", netip.Addr{}, nil); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled: %v", err)

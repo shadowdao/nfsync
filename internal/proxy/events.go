@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"log/slog"
 	"sync"
 	"time"
 
@@ -109,7 +110,7 @@ func (e *eventLimiter) dropped() {
 	e.mu.Unlock()
 }
 
-func (p *Proxy) logSuppressed(sum map[string]int) {
+func (p *Proxy) logSuppressed(sum map[string]int, log *slog.Logger) {
 	if sum == nil {
 		return
 	}
@@ -117,14 +118,14 @@ func (p *Proxy) logSuppressed(sum map[string]int) {
 	for k, v := range sum {
 		args = append(args, k, v)
 	}
-	p.log.Warn("proxy connection events suppressed", args...)
+	log.Warn("proxy connection events suppressed", args...)
 }
 
-func (p *Proxy) limitEvent(listener, scope string) {
+func (p *Proxy) limitEvent(listener, scope string, log *slog.Logger) {
 	ok, sum := p.logs.allow(listener, true, p.logRate())
-	p.logSuppressed(sum)
+	p.logSuppressed(sum, log)
 	if ok {
-		p.log.Warn("proxy connection limit reached; new connections wait", events.Attr(evLimit),
+		log.Warn("proxy connection limit reached; new connections wait", events.Attr(evLimit),
 			"listener", listener, "scope", scope)
 	}
 }
