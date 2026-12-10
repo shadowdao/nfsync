@@ -101,6 +101,14 @@ func (e *eventLimiter) allow(listener string, denial bool, rate int) (ok bool, s
 	return ok, summary
 }
 
+// dropped counts a connection event the log queue had no room for.
+func (e *eventLimiter) dropped() {
+	e.mu.Lock()
+	e.suppressed["log_queue_full"]++
+	e.total++
+	e.mu.Unlock()
+}
+
 func (p *Proxy) logSuppressed(sum map[string]int) {
 	if sum == nil {
 		return

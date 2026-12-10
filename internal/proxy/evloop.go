@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/netip"
 	"os"
@@ -83,6 +84,32 @@ type evEngine struct {
 	p     *Proxy
 	loops []*evLoop
 	wg    sync.WaitGroup
+	// logq carries connection events from the loops to logWriter.
+	logq    chan slog.Record
+	logDone chan struct{}
+}
+
+// logQueueLen bounds the connection events waiting for the log writer;
+// more are dropped and counted (proxy_suppressed, reason log_queue_full).
+const logQueueLen = 4096
+
+// queueLog hands r to the log writer without blocking.
+func (e *evEngine) queueLog(r slog.Record) {
+	select {
+	case e.logq <- r:
+	default:
+		e.p.logs.dropped()
+	}
+}
+
+func (e *evEngine) logWriter() {
+	defer close(e.logDone)
+	h := e.p.log.Handler()
+	for r := range e.logq {
+		if h.Enabled(context.Background(), r.Level) {
+			_ = h.Handle(context.Background(), r)
+		}
+	}
 }
 
 func (e *evEngine) start() error {
@@ -94,7 +121,7 @@ func (e *evEngine) start() error {
 		n = v // internal setting for the load tests
 	}
 	for i := 0; i < n; i++ {
-		l, err := newLoop(e.p)
+		l, err := newLoop(e)
 		if err != nil {
 			for _, l := range e.loops {
 				l.closeFDs()
@@ -104,6 +131,8 @@ func (e *evEngine) start() error {
 		}
 		e.loops = append(e.loops, l)
 	}
+	e.logq, e.logDone = make(chan slog.Record, logQueueLen), make(chan struct{})
+	go e.logWriter()
 	for _, l := range e.loops {
 		e.wg.Add(1)
 		go l.run(&e.wg)
@@ -124,6 +153,8 @@ func (e *evEngine) stop() {
 		l.closeFDs()
 	}
 	e.loops = nil
+	close(e.logq)
+	<-e.logDone
 }
 
 // addListener makes every loop accept from s.
@@ -194,6 +225,7 @@ type evListen struct {
 // evLoop is one event loop.
 type evLoop struct {
 	p        *Proxy
+	e        *evEngine
 	ep, efd  int
 	ents     map[uint64]any // token -> *evListen | *loopSide
 	listens  map[*socket]*evListen
@@ -215,17 +247,18 @@ type evLoop struct {
 	stopped bool
 }
 
-func newLoop(p *Proxy) (*evLoop, error) {
+func newLoop(e *evEngine) (*evLoop, error) {
+	p := e.p
 	ep, err := syscall.EpollCreate1(syscall.EPOLL_CLOEXEC)
 	if err != nil {
 		return nil, fmt.Errorf("epoll_create1: %w", err)
 	}
-	efd, _, e := syscall.Syscall(syscall.SYS_EVENTFD2, 0, syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
-	if e != 0 {
+	efd, _, errno := syscall.Syscall(syscall.SYS_EVENTFD2, 0, syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if errno != 0 {
 		syscall.Close(ep)
-		return nil, fmt.Errorf("eventfd2: %w", e)
+		return nil, fmt.Errorf("eventfd2: %w", errno)
 	}
-	l := &evLoop{p: p, ep: ep, efd: int(efd), ents: map[uint64]any{}, listens: map[*socket]*evListen{},
+	l := &evLoop{p: p, e: e, ep: ep, efd: int(efd), ents: map[uint64]any{}, listens: map[*socket]*evListen{},
 		nextTok: tokEventfd + 1, buf: make([]byte, copyBufSize)}
 	ev := syscall.EpollEvent{Events: syscall.EPOLLIN}
 	setTok(&ev, tokEventfd)
@@ -658,7 +691,7 @@ func (ec *loopConn) headerFailed(r proxyproto.Reason) {
 	reason := string(r)
 	ec.p.m.HeaderError(ec.name, reason)
 	ec.ev.verdict, ec.ev.reason = VerdictBadHeader, reason
-	ec.p.logConn(&ec.ev, ec.snap.cfg)
+	ec.p.logConnTo(&ec.ev, ec.snap.cfg, ec.l.e.queueLog)
 	ec.finish()
 }
 
@@ -671,7 +704,7 @@ func (ec *loopConn) admit() {
 	verdict, reason := ec.pol.admit(ec.client, ec.admitSt, now)
 	if verdict != VerdictAllow {
 		ec.ev.verdict, ec.ev.reason = verdict, reason
-		p.logConn(&ec.ev, ec.snap.cfg)
+		p.logConnTo(&ec.ev, ec.snap.cfg, ec.l.e.queueLog)
 		ec.finish()
 		return
 	}
@@ -830,7 +863,7 @@ func (ec *loopConn) connectFailed(err error) {
 	if ec.dial != nil {
 		ec.ev.up = upstream(ec.dial.Info())
 	}
-	ec.p.logConn(&ec.ev, ec.snap.cfg)
+	ec.p.logConnTo(&ec.ev, ec.snap.cfg, ec.l.e.queueLog)
 	ec.finish()
 }
 
@@ -1075,7 +1108,7 @@ func (ec *loopConn) finish() {
 		}
 		ec.ev.in, ec.ev.out, ec.ev.close = ec.in, ec.out, reason
 		ec.p.m.Closed(ec.name, ec.in, ec.out, time.Since(ec.start))
-		ec.p.logConn(&ec.ev, ec.snap.cfg)
+		ec.p.logConnTo(&ec.ev, ec.snap.cfg, ec.l.e.queueLog)
 	}
 	ec.releaseSlots()
 	ec.l.freeConn(ec)

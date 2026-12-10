@@ -226,3 +226,41 @@ func TestTimerHeap(t *testing.T) {
 		prev = ec.sched
 	}
 }
+
+// blockingWriter blocks every write until release is closed.
+type blockingWriter struct{ release chan struct{} }
+
+func (w blockingWriter) Write(p []byte) (int, error) { <-w.release; return len(p), nil }
+
+// A log destination that stops accepting writes does not stop the event
+// loops: connection events queue, then are dropped and counted.
+func TestBlockedLogDoesNotStallLoops(t *testing.T) {
+	if proxyEngine != engineEvloop {
+		t.Skip("event-loop engine only")
+	}
+	e := newEcho(t, false)
+	port := freePort(t)
+	w := blockingWriter{release: make(chan struct{})}
+	m := backend.NewManager(backend.Options{})
+	t.Cleanup(m.Close)
+	p := New(Options{Log: slog.New(slog.NewJSONHandler(w, nil)), Connector: NewConnector(m), DrainTimeout: 100 * time.Millisecond})
+	t.Cleanup(func() {
+		close(w.release)
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		p.Shutdown(ctx)
+	})
+	cfg := baseConfig(e.addr(), false, listener("web", port))
+	raw, _ := handoff.Encode(cfg)
+	dec, _ := handoff.Decode(raw)
+	go func() { _, _ = p.Apply(context.Background(), raw, dec, ApplyOptions{}) }() // logs "applied": blocks
+	waitFor(t, func() bool { return p.Hash() != "" })
+	for i := range logQueueLen + 200 {
+		c := dial(t, port, nil)
+		if err := roundTrip(t, c, "x"); err != nil {
+			t.Fatalf("connection %d: %v", i, err)
+		}
+		c.Close()
+	}
+	waitFor(t, func() bool { return p.EventsSuppressed() > 0 })
+}

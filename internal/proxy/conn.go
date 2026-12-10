@@ -148,7 +148,12 @@ type connEvent struct {
 	start                                          time.Time
 }
 
-func (p *Proxy) logConn(e *connEvent, cfg *handoff.Config) {
+func (p *Proxy) logConn(e *connEvent, cfg *handoff.Config) { p.logConnTo(e, cfg, nil) }
+
+// logConnTo counts and logs a connection event. With queue set (event
+// loops), the record goes to queue instead of the handler, so that a slow
+// log destination never blocks a loop.
+func (p *Proxy) logConnTo(e *connEvent, cfg *handoff.Config, queue func(slog.Record)) {
 	p.m.Connection(e.listener, e.verdict)
 	level := handoff.LogAll
 	if cfg != nil {
@@ -191,6 +196,12 @@ func (p *Proxy) logConn(e *connEvent, cfg *handoff.Config) {
 	msg := "connection closed"
 	if denial {
 		msg = "connection refused"
+	}
+	if queue != nil {
+		r := slog.NewRecord(time.Now(), slog.LevelInfo, msg, 0)
+		r.AddAttrs(attrs...)
+		queue(r)
+		return
 	}
 	p.log.LogAttrs(context.Background(), slog.LevelInfo, msg, attrs...)
 }
