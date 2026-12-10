@@ -3,7 +3,9 @@ package proxy
 import (
 	"bufio"
 	"context"
+	"io"
 	"log/slog"
+	"math/rand/v2"
 	"net"
 	"strings"
 	"syscall"
@@ -157,4 +159,70 @@ func TestLoopIdleTimeout(t *testing.T) {
 		t.Fatal("idle connection not closed")
 	}
 	waitFor(t, func() bool { return strings.Contains(logs.String(), `"close":"idle_timeout"`) })
+}
+
+// BenchmarkConnection measures one proxied connection end to end (connect,
+// 64-byte echo, close), for CPU and allocation profiles of the data path.
+func BenchmarkConnection(b *testing.B) {
+	e := newEcho(&testing.T{}, false)
+	ln, _ := net.Listen("tcp4", "127.0.0.1:0")
+	port := ln.Addr().(*net.TCPAddr).Port
+	ln.Close()
+	cfg := baseConfig(e.addr(), false, listener("web", port))
+	_, _ = managerProxy(&testing.T{}, cfg)
+	addr := net.JoinHostPort("127.0.0.1", itoa(port))
+	msg := make([]byte, 64)
+	buf := make([]byte, 64)
+	b.ReportAllocs()
+	for b.Loop() {
+		c, err := net.Dial("tcp4", addr)
+		if err != nil {
+			b.Fatal(err)
+		}
+		c.Write(msg)
+		if _, err := io.ReadFull(c, buf); err != nil {
+			b.Fatal(err)
+		}
+		c.Close()
+	}
+}
+
+// The timer heap pops in deadline order and removes from any position.
+func TestTimerHeap(t *testing.T) {
+	rng := rand.New(rand.NewPCG(1, 2))
+	var h timerHeap
+	live := map[*loopConn]bool{}
+	for i := 0; i < 5000; i++ {
+		switch op := rng.IntN(4); {
+		case op < 2:
+			ec := &loopConn{hidx: -1, sched: rng.Int64N(1000)}
+			h.push(ec)
+			live[ec] = true
+		case op == 2 && len(h) > 0:
+			ec := h[rng.IntN(len(h))]
+			h.remove(ec)
+			delete(live, ec)
+		case op == 3 && len(h) > 0:
+			ec := h[rng.IntN(len(h))]
+			ec.sched -= rng.Int64N(100)
+			h.up(ec.hidx)
+		}
+		for j, ec := range h {
+			if ec.hidx != j || (j > 0 && h[(j-1)/2].sched > ec.sched) {
+				t.Fatalf("step %d: heap invariant broken at %d", i, j)
+			}
+		}
+	}
+	if len(h) != len(live) {
+		t.Fatalf("%d in heap, %d live", len(h), len(live))
+	}
+	prev := int64(-1 << 62)
+	for len(h) > 0 {
+		ec := h[0]
+		h.remove(ec)
+		if ec.sched < prev || ec.hidx != -1 {
+			t.Fatal("not popped in order")
+		}
+		prev = ec.sched
+	}
 }

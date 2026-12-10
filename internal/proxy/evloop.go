@@ -1,7 +1,6 @@
 package proxy
 
 import (
-	"container/heap"
 	"context"
 	"errors"
 	"fmt"
@@ -67,14 +66,16 @@ const (
 // asyncDialer is a Connector whose connect attempts a loop can make itself
 // (managerConnector over a Manager that dials real sockets).
 type asyncDialer interface {
-	dialing(backend string, client netip.Addr) *backend.Dialing
+	// dialing starts d; false if the loop cannot dial for this connector.
+	dialing(d *backend.Dialing, backend string, client netip.Addr) bool
 }
 
-func (m managerConnector) dialing(be string, client netip.Addr) *backend.Dialing {
+func (m managerConnector) dialing(d *backend.Dialing, be string, client netip.Addr) bool {
 	if !m.Manager.Dials() {
-		return nil
+		return false
 	}
-	return m.Manager.StartConnect(be, client)
+	m.Manager.Begin(d, be, client)
+	return true
 }
 
 // evEngine is the set of loops of a Proxy.
@@ -197,8 +198,13 @@ type evLoop struct {
 	ents     map[uint64]any // token -> *evListen | *loopSide
 	listens  map[*socket]*evListen
 	nextTok  uint64
-	timers   timerHeap
+	timers   timerHeap   // connections with a deadline, by deadline
+	retries  []*evListen // listeners paused after an accept error
 	again    []*loopConn // connections whose turn ended before EAGAIN
+	free     []*loopConn // finished connections for reuse
+	rsa      syscall.RawSockaddrAny
+	csa4     syscall.RawSockaddrInet4
+	csa6     syscall.RawSockaddrInet6
 	buf      []byte
 	now      time.Time
 	stopping bool
@@ -283,11 +289,19 @@ func (l *evLoop) run(wg *sync.WaitGroup) {
 		timeout := -1
 		if len(l.again) > 0 {
 			timeout = 0
-		} else if len(l.timers) > 0 {
-			d := time.Until(time.Unix(0, l.timers[0].when))
+		} else if next := l.nextDeadline(); next != 0 {
+			d := time.Until(time.Unix(0, next))
 			timeout = max(0, int((d+time.Millisecond-1)/time.Millisecond))
 		}
-		n, err := syscall.EpollWait(l.ep, events, timeout)
+		// Poll first without telling the scheduler (a raw syscall that
+		// cannot block): under load there is usually something ready, and a
+		// blocking syscall lets sysmon take the loop's P and hand it on,
+		// which costs futex wakeups and delays the loop when it returns
+		// (section 4.6). Only an empty poll blocks.
+		n, err := epollPoll(l.ep, events)
+		if n == 0 && err == nil && timeout != 0 {
+			n, err = syscall.EpollWait(l.ep, events, timeout)
+		}
 		if err != nil && err != syscall.EINTR {
 			l.p.log.Error("proxy event loop: epoll_wait failed", "err", err)
 			time.Sleep(10 * time.Millisecond)
@@ -438,7 +452,7 @@ func (l *evLoop) accept(el *evListen) {
 		name, ok := snap.byBind[s.key]
 		if !ok {
 			// Removed in a newer generation; Apply closes the socket.
-			nfd, _, err := syscall.Accept4(s.fd, syscall.SOCK_NONBLOCK|syscall.SOCK_CLOEXEC)
+			nfd, _, err := l.accept4(s.fd)
 			if err != nil {
 				return
 			}
@@ -456,7 +470,7 @@ func (l *evLoop) accept(el *evListen) {
 			l.waitSlot(el, p.global, name, "global")
 			return
 		}
-		nfd, sa, err := syscall.Accept4(s.fd, syscall.SOCK_NONBLOCK|syscall.SOCK_CLOEXEC)
+		nfd, sa, err := l.accept4(s.fd)
 		if err != nil {
 			ll.release()
 			p.global.release()
@@ -477,16 +491,17 @@ func (l *evLoop) accept(el *evListen) {
 			p.log.Warn("proxy accept error", "listener", name, "err", err, "retry_in", el.backoff)
 			l.pause(el)
 			el.retry = l.now.Add(el.backoff).UnixNano()
-			heap.Push(&l.timers, timer{when: el.retry, el: el})
+			l.retries = append(l.retries, el)
 			return
 		}
 		el.backoff = 0
 		p.wg.Add(1)
-		ec := &loopConn{l: l, p: p, s: s, name: name, snap: snap, pol: pol, ll: ll, start: l.now}
+		ec := l.newConn()
+		ec.p, ec.s, ec.name, ec.snap, ec.pol, ec.ll, ec.start = p, s, name, snap, pol, ll, l.now
 		ec.cl = loopSide{fd: nfd, ec: ec, name: "client"}
 		ec.sv = loopSide{fd: -1, ec: ec, name: "server"}
 		ec.cl.peer, ec.sv.peer = &ec.sv, &ec.cl
-		ec.peerAddr = sockaddrAddrPort(sa)
+		ec.peerAddr = sa
 		l.safely(ec, ec.begin)
 	}
 }
@@ -499,13 +514,6 @@ func sockaddrAddrPort(sa syscall.Sockaddr) netip.AddrPort {
 		return netip.AddrPortFrom(netip.AddrFrom16(a.Addr).Unmap(), uint16(a.Port))
 	}
 	return netip.AddrPort{}
-}
-
-func addrPortSockaddr(ap netip.AddrPort) (syscall.Sockaddr, int) {
-	if a := ap.Addr(); a.Is4() {
-		return &syscall.SockaddrInet4{Port: int(ap.Port()), Addr: a.As4()}, syscall.AF_INET
-	}
-	return &syscall.SockaddrInet6{Port: int(ap.Port()), Addr: ap.Addr().As16()}, syscall.AF_INET6
 }
 
 // Connection states of the event-loop engine.
@@ -553,7 +561,8 @@ type loopConn struct {
 	client   netip.Addr
 	admitAt  time.Time // when admit decided, and the listener's state then
 	admitSt  string
-	dial     *backend.Dialing
+	dial     *backend.Dialing // &dialBuf while the loop dials
+	dialBuf  backend.Dialing
 	release  func() // of a connection made by Connector.Connect
 	deadline int64  // header or connect attempt deadline (unix nanos)
 	idle     time.Duration
@@ -561,9 +570,9 @@ type loopConn struct {
 	in, out  int64
 	first    string // side of the first direction to finish
 
-	sched  int64 // earliest timer queued for this connection
-	timed  bool
-	queued bool // in l.again
+	sched  int64 // when its timer fires (while hidx >= 0)
+	hidx   int   // index in l.timers, -1 if none
+	queued bool  // in l.again
 }
 
 func (ec *loopConn) step(side *loopSide) {
@@ -630,7 +639,7 @@ func (ec *loopConn) readHeader() {
 		if ec.hbuf == nil {
 			ec.hbuf = make([]byte, 0, proxyproto.MaxV2HeaderLen)
 		}
-		k, rerr := syscall.Read(ec.cl.fd, ec.hbuf[len(ec.hbuf):len(ec.hbuf)+n])
+		k, rerr := rawRead(ec.cl.fd, ec.hbuf[len(ec.hbuf):len(ec.hbuf)+n])
 		switch {
 		case rerr == syscall.EAGAIN:
 			ec.cl.readable = false
@@ -678,7 +687,8 @@ func (ec *loopConn) admit() {
 	}
 	ec.state = stConnecting
 	if ad, ok := p.o.Connector.(asyncDialer); ok {
-		if ec.dial = ad.dialing(be.Name, ec.client); ec.dial != nil {
+		if ad.dialing(&ec.dialBuf, be.Name, ec.client) {
+			ec.dial = &ec.dialBuf
 			ec.nextAttempt()
 			return
 		}
@@ -749,15 +759,18 @@ func (ec *loopConn) nextAttempt() {
 			ec.connectFailed(ec.dial.Err())
 			return
 		}
-		sa, family := addrPortSockaddr(ap)
-		fd, err := syscall.Socket(family, syscall.SOCK_STREAM|syscall.SOCK_NONBLOCK|syscall.SOCK_CLOEXEC, 0)
+		family := syscall.AF_INET6
+		if ap.Addr().Is4() {
+			family = syscall.AF_INET
+		}
+		fd, err := rawSocket(family)
 		if err != nil {
 			ec.dial.Failed("", os.NewSyscallError("socket", err))
 			continue
 		}
 		// Go sets TCP_NODELAY on every TCP connection; so does this engine.
 		_ = syscall.SetsockoptInt(fd, syscall.IPPROTO_TCP, syscall.TCP_NODELAY, 1)
-		if err := syscall.Connect(fd, sa); err != nil && err != syscall.EINPROGRESS && err != syscall.EINTR {
+		if err := ec.l.connect(fd, ap); err != nil && err != syscall.EINPROGRESS && err != syscall.EINTR {
 			syscall.Close(fd)
 			ec.dial.Failed("", os.NewSyscallError("connect", err))
 			continue
@@ -786,7 +799,7 @@ func (ec *loopConn) connectDone() {
 		}
 	}
 	for ec.hdrSent < len(ec.hdr) {
-		n, err := syscall.Write(ec.sv.fd, ec.hdr[ec.hdrSent:])
+		n, err := rawWrite(ec.sv.fd, ec.hdr[ec.hdrSent:])
 		if err == syscall.EAGAIN {
 			ec.sv.writable = false
 			return
@@ -845,7 +858,7 @@ func (ec *loopConn) open(up any) {
 	if cur := p.snap.Load(); cur != ec.snap || p.stateOf(ec.pol, p.o.Now()) != ec.admitSt {
 		if np := cur.policies[ec.name]; np == nil || !np.keeps(ec.client, p.stateOf(np, p.o.Now()), p.o.Now()) {
 			ec.c.setReason(closeRevoked)
-			ec.kill()
+			ec.kill(ec.c)
 			return
 		}
 	}
@@ -887,7 +900,7 @@ func (ec *loopConn) pumpAll() {
 // source has ended.
 func (ec *loopConn) flush(dst *loopSide) {
 	for len(dst.pend) > 0 && dst.writable {
-		n, err := syscall.Write(dst.fd, dst.pend)
+		n, err := rawWrite(dst.fd, dst.pend)
 		switch {
 		case err == syscall.EAGAIN:
 			dst.writable = false
@@ -930,7 +943,7 @@ func (ec *loopConn) pump(src, dst *loopSide) {
 			}
 			return
 		}
-		k, err := syscall.Read(src.fd, buf)
+		k, err := rawRead(src.fd, buf)
 		switch {
 		case err == syscall.EAGAIN:
 			src.readable = false
@@ -952,7 +965,7 @@ func (ec *loopConn) pump(src, dst *loopSide) {
 		ec.last = ec.l.now.UnixNano()
 		w := 0
 		for w < k && dst.writable {
-			n, werr := syscall.Write(dst.fd, buf[w:k])
+			n, werr := rawWrite(dst.fd, buf[w:k])
 			if werr == syscall.EAGAIN {
 				dst.writable = false
 				break
@@ -1009,9 +1022,9 @@ func setLinger0(fd int) {
 
 // kill ends an open connection aborted by another goroutine (revocation,
 // drain) with the reason conn.abort recorded.
-func (ec *loopConn) kill() {
-	if ec.state == stClosed {
-		return
+func (ec *loopConn) kill(c *conn) {
+	if ec.state == stClosed || ec.c != c {
+		return // finished, perhaps reused since
 	}
 	if ec.c.abortReason() == closeRevoked {
 		// A client behind a load balancer notices a reset at once.
@@ -1043,6 +1056,9 @@ func (ec *loopConn) finish() {
 	}
 	wasOpen := ec.state == stOpen
 	ec.state = stClosed
+	if ec.hidx >= 0 {
+		ec.l.timers.remove(ec)
+	}
 	ec.closeSide(&ec.cl)
 	ec.closeSide(&ec.sv)
 	if ec.dial != nil {
@@ -1062,28 +1078,92 @@ func (ec *loopConn) finish() {
 		ec.p.logConn(&ec.ev, ec.snap.cfg)
 	}
 	ec.releaseSlots()
+	ec.l.freeConn(ec)
+}
+
+// maxFreeConns bounds a loop's cache of finished connections for reuse.
+const maxFreeConns = 1024
+
+// newConn returns a zeroed connection of the loop, reusing a finished one
+// (an allocation per connection kept the garbage collector busy, and its
+// work delayed the loops: section 8.4).
+func (l *evLoop) newConn() *loopConn {
+	if n := len(l.free); n > 0 {
+		ec := l.free[n-1]
+		l.free[n-1] = nil
+		l.free = l.free[:n-1]
+		*ec = loopConn{l: l, hidx: -1}
+		return ec
+	}
+	return &loopConn{l: l, hidx: -1}
+}
+
+func (l *evLoop) freeConn(ec *loopConn) {
+	if len(l.free) < maxFreeConns {
+		l.free = append(l.free, ec)
+	}
 }
 
 // Timers: a heap of deadlines, each checked against the connection's
 // current deadline when it fires (activity only moves last, never the heap).
 
-type timer struct {
-	when int64
-	ec   *loopConn
-	el   *evListen
+// timerHeap is an indexed binary min-heap of connections by sched: one
+// entry per connection, moved when its deadline comes closer and removed
+// when it finishes, so the heap holds only live connections.
+type timerHeap []*loopConn
+
+func (h timerHeap) swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].hidx, h[j].hidx = i, j
 }
 
-type timerHeap []timer
+func (h timerHeap) up(i int) {
+	for i > 0 {
+		parent := (i - 1) / 2
+		if h[parent].sched <= h[i].sched {
+			break
+		}
+		h.swap(parent, i)
+		i = parent
+	}
+}
 
-func (h timerHeap) Len() int           { return len(h) }
-func (h timerHeap) Less(i, j int) bool { return h[i].when < h[j].when }
-func (h timerHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
-func (h *timerHeap) Push(x any)        { *h = append(*h, x.(timer)) }
-func (h *timerHeap) Pop() any {
-	old := *h
-	t := old[len(old)-1]
-	*h = old[:len(old)-1]
-	return t
+func (h timerHeap) down(i int) {
+	for {
+		l, r, m := 2*i+1, 2*i+2, i
+		if l < len(h) && h[l].sched < h[m].sched {
+			m = l
+		}
+		if r < len(h) && h[r].sched < h[m].sched {
+			m = r
+		}
+		if m == i {
+			return
+		}
+		h.swap(i, m)
+		i = m
+	}
+}
+
+func (h *timerHeap) push(ec *loopConn) {
+	ec.hidx = len(*h)
+	*h = append(*h, ec)
+	h.up(ec.hidx)
+}
+
+// remove takes ec out of the heap.
+func (h *timerHeap) remove(ec *loopConn) {
+	i, last := ec.hidx, len(*h)-1
+	if i != last {
+		h.swap(i, last)
+	}
+	(*h)[last] = nil
+	*h = (*h)[:last]
+	ec.hidx = -1
+	if i != last {
+		h.down(i)
+		h.up(i)
+	}
 }
 
 // due is ec's current deadline (0: none).
@@ -1105,32 +1185,52 @@ func (ec *loopConn) due() int64 {
 	return 0
 }
 
-// arm makes sure a timer fires no later than ec's deadline.
+// arm makes sure ec's timer fires no later than its deadline. A later
+// deadline (activity) leaves the timer alone: it re-arms when it fires.
 func (ec *loopConn) arm() {
 	d := ec.due()
-	if d == 0 || (ec.timed && ec.sched <= d) {
-		return
+	switch {
+	case d == 0:
+	case ec.hidx < 0:
+		ec.sched = d
+		ec.l.timers.push(ec)
+	case d < ec.sched:
+		ec.sched = d
+		ec.l.timers.up(ec.hidx)
 	}
-	ec.timed, ec.sched = true, d
-	heap.Push(&ec.l.timers, timer{when: d, ec: ec})
+}
+
+// nextDeadline is the earliest timer of the loop (0: none).
+func (l *evLoop) nextDeadline() int64 {
+	var next int64
+	if len(l.timers) > 0 {
+		next = l.timers[0].sched
+	}
+	for _, el := range l.retries {
+		if next == 0 || el.retry < next {
+			next = el.retry
+		}
+	}
+	return next
 }
 
 func (l *evLoop) runTimers() {
 	now := time.Now().UnixNano()
-	for len(l.timers) > 0 && l.timers[0].when <= now {
-		t := heap.Pop(&l.timers).(timer)
-		if t.el != nil {
-			if t.el.retry == t.when {
-				t.el.retry = 0
-				l.resume(t.el)
+	if len(l.retries) > 0 {
+		keep := l.retries[:0]
+		for _, el := range l.retries {
+			if el.retry <= now {
+				el.retry = 0
+				l.resume(el)
+			} else {
+				keep = append(keep, el)
 			}
-			continue
 		}
-		ec := t.ec
-		if ec.state == stClosed || !ec.timed || t.when != ec.sched {
-			continue // superseded
-		}
-		ec.timed = false
+		l.retries = keep
+	}
+	for len(l.timers) > 0 && l.timers[0].sched <= now {
+		ec := l.timers[0]
+		l.timers.remove(ec)
 		if d := ec.due(); d == 0 || d > now {
 			ec.arm()
 			continue
@@ -1172,4 +1272,91 @@ func (s *socket) keepAliveFD(fd int) {
 	}
 	setKeepAlive(fd)
 	_ = syscall.SetsockoptInt(fd, syscall.IPPROTO_TCP, syscall.TCP_NODELAY, 1)
+}
+
+// epollPoll is epoll_wait with a zero timeout as a raw syscall.
+func epollPoll(ep int, events []syscall.EpollEvent) (int, error) {
+	r, _, e := syscall.RawSyscall6(syscall.SYS_EPOLL_PWAIT, uintptr(ep),
+		uintptr(unsafe.Pointer(&events[0])), uintptr(len(events)), 0, 0, 0)
+	if e != 0 {
+		return 0, e
+	}
+	return int(r), nil
+}
+
+// Nonblocking socket calls as raw syscalls: they never block, so the
+// loop's thread keeps its P (see epollPoll), and the addresses live in the
+// loop instead of being allocated per call.
+
+func rawRead(fd int, p []byte) (int, error) {
+	r, _, e := syscall.RawSyscall(syscall.SYS_READ, uintptr(fd), uintptr(unsafe.Pointer(unsafe.SliceData(p))), uintptr(len(p)))
+	if e != 0 {
+		return 0, e
+	}
+	return int(r), nil
+}
+
+func rawWrite(fd int, p []byte) (int, error) {
+	r, _, e := syscall.RawSyscall(syscall.SYS_WRITE, uintptr(fd), uintptr(unsafe.Pointer(unsafe.SliceData(p))), uintptr(len(p)))
+	if e != 0 {
+		return 0, e
+	}
+	return int(r), nil
+}
+
+func rawSocket(family int) (int, error) {
+	r, _, e := syscall.RawSyscall(syscall.SYS_SOCKET, uintptr(family),
+		syscall.SOCK_STREAM|syscall.SOCK_NONBLOCK|syscall.SOCK_CLOEXEC, 0)
+	if e != 0 {
+		return -1, e
+	}
+	return int(r), nil
+}
+
+// accept4 accepts a connection from the nonblocking listener fd.
+func (l *evLoop) accept4(fd int) (int, netip.AddrPort, error) {
+	alen := uint32(syscall.SizeofSockaddrAny)
+	r, _, e := syscall.RawSyscall6(syscall.SYS_ACCEPT4, uintptr(fd), uintptr(unsafe.Pointer(&l.rsa)),
+		uintptr(unsafe.Pointer(&alen)), syscall.SOCK_NONBLOCK|syscall.SOCK_CLOEXEC, 0, 0)
+	if e != 0 {
+		return -1, netip.AddrPort{}, e
+	}
+	return int(r), rawAddrPort(&l.rsa), nil
+}
+
+func rawAddrPort(rsa *syscall.RawSockaddrAny) netip.AddrPort {
+	switch rsa.Addr.Family {
+	case syscall.AF_INET:
+		sa := (*syscall.RawSockaddrInet4)(unsafe.Pointer(rsa))
+		pb := (*[2]byte)(unsafe.Pointer(&sa.Port))
+		return netip.AddrPortFrom(netip.AddrFrom4(sa.Addr), uint16(pb[0])<<8|uint16(pb[1]))
+	case syscall.AF_INET6:
+		sa := (*syscall.RawSockaddrInet6)(unsafe.Pointer(rsa))
+		pb := (*[2]byte)(unsafe.Pointer(&sa.Port))
+		return netip.AddrPortFrom(netip.AddrFrom16(sa.Addr).Unmap(), uint16(pb[0])<<8|uint16(pb[1]))
+	}
+	return netip.AddrPort{}
+}
+
+// connect starts a nonblocking connect of fd to ap.
+func (l *evLoop) connect(fd int, ap netip.AddrPort) error {
+	var ptr unsafe.Pointer
+	var n uintptr
+	port := ap.Port()
+	if a := ap.Addr(); a.Is4() {
+		l.csa4 = syscall.RawSockaddrInet4{Family: syscall.AF_INET, Addr: a.As4()}
+		pb := (*[2]byte)(unsafe.Pointer(&l.csa4.Port))
+		pb[0], pb[1] = byte(port>>8), byte(port)
+		ptr, n = unsafe.Pointer(&l.csa4), syscall.SizeofSockaddrInet4
+	} else {
+		l.csa6 = syscall.RawSockaddrInet6{Family: syscall.AF_INET6, Addr: a.As16()}
+		pb := (*[2]byte)(unsafe.Pointer(&l.csa6.Port))
+		pb[0], pb[1] = byte(port>>8), byte(port)
+		ptr, n = unsafe.Pointer(&l.csa6), syscall.SizeofSockaddrInet6
+	}
+	_, _, e := syscall.RawSyscall(syscall.SYS_CONNECT, uintptr(fd), uintptr(ptr), n)
+	if e != 0 {
+		return e
+	}
+	return nil
 }

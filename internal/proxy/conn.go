@@ -63,7 +63,7 @@ func (c *conn) abort(reason string) {
 		return
 	}
 	if ec := c.ev; ec != nil {
-		ec.l.post(ec.kill)
+		ec.l.post(func() { ec.kill(c) })
 		return
 	}
 	if reason == closeRevoked {

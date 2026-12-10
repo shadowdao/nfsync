@@ -13,15 +13,16 @@ import (
 // caller reports each attempt's outcome with Failed or Connected. A Dialing is used by one
 // goroutine at a time.
 type Dialing struct {
-	m       *Manager
-	b       *backend
-	client  netip.Addr
-	tried   []*server
-	cur     *server
-	start   time.Time
-	info    ServerInfo
-	lastErr error
-	done    atomic.Bool // released (after Connected) or abandoned
+	m        *Manager
+	b        *backend
+	client   netip.Addr
+	tried    []*server
+	triedBuf [MaxAttempts]*server
+	cur      *server
+	start    time.Time
+	info     ServerInfo
+	lastErr  error
+	done     atomic.Bool // released (after Connected) or abandoned
 }
 
 // Dials reports whether Dialing may be used: false when Options.Dial replaced the real dialer
@@ -30,8 +31,19 @@ func (m *Manager) Dials() bool { return !m.dialInjected }
 
 // StartConnect begins the connect attempts of a client connection to the named backend.
 func (m *Manager) StartConnect(backendName string, client netip.Addr) *Dialing {
-	return &Dialing{m: m, b: m.table.Load().backends[backendName], client: client,
-		info: ServerInfo{Backend: backendName}}
+	d := &Dialing{}
+	m.Begin(d, backendName, client)
+	return d
+}
+
+// Begin is StartConnect into d, which may be reused once released (no allocation).
+func (m *Manager) Begin(d *Dialing, backendName string, client netip.Addr) {
+	d.m, d.b, d.client = m, m.table.Load().backends[backendName], client
+	d.triedBuf = [MaxAttempts]*server{}
+	d.tried = d.triedBuf[:0]
+	d.cur, d.start, d.lastErr = nil, time.Time{}, nil
+	d.info = ServerInfo{Backend: backendName}
+	d.done.Store(false)
 }
 
 // Next picks the server of the next attempt and counts the connection as active on it. ok is
