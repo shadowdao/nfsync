@@ -37,7 +37,7 @@ byte-identical to the one in the signed release. To check, verify the release as
 [README](../README.md#install), then compare the binary in the zip with the one in the image:
 
 ```sh
-v=0.2.0 arch=amd64
+v=0.3.0 arch=amd64
 gpg --verify nfsync_${v}_SHA256SUMS.sig nfsync_${v}_SHA256SUMS
 sha256sum --ignore-missing -c nfsync_${v}_SHA256SUMS            # the zip is the released one
 unzip -p nfsync_${v}_linux_${arch}.zip nfsync | sha256sum        # its binary

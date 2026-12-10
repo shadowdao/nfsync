@@ -6,10 +6,10 @@ All notable changes to nfsync are recorded here. The format follows
 manifest format, agent settings or command-line interface; such changes are listed under
 **Changed** with migration notes.
 
-## [Unreleased]
+## [0.3.0] - 2026-12-10
 
 The built-in proxy ([docs/design/builtin-proxy.md](docs/design/builtin-proxy.md)): proxy mode no
-longer drives HAProxy. `nfsync proxy` is a TCP proxy in the same binary, run as its own
+longer drives HAProxy. `nfsync proxy` is a TCP and UDP proxy in the same binary, run as its own
 unprivileged service, and the agent hands it the manifest's proxy stanza and lists.
 
 ### Changed
@@ -239,7 +239,7 @@ Tested on Ubuntu 22.04/24.04, Debian 12/13, Amazon Linux 2023, AlmaLinux and Roc
 on amd64 and arm64 (kernels 4.18, 5.14, 6.1, 6.8, 6.12, 6.18, 7.0). See the README for per-kernel
 differences.
 
-[Unreleased]: https://github.com/shadowdao/nfsync/compare/v0.2.0...HEAD
+[0.3.0]: https://github.com/shadowdao/nfsync/releases/tag/v0.3.0
 [0.2.0]: https://github.com/shadowdao/nfsync/releases/tag/v0.2.0
 [0.1.1]: https://github.com/shadowdao/nfsync/releases/tag/v0.1.1
 [0.1.0]: https://github.com/shadowdao/nfsync/releases/tag/v0.1.0
