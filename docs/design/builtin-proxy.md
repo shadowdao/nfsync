@@ -713,7 +713,13 @@ becomes `listeners[].proxy_filtering`, `config_path` becomes `handoff_path`, and
 
 ## 4. Data path
 
-### 4.1 Goroutine model
+### 4.1 Goroutine model (the goroutine engine)
+
+This was the first data path. Since the load test (section 8.4) the default is the event-loop
+engine of section 4.6, which does the same work per connection without goroutines; the
+goroutine engine remains for listeners whose socket has no descriptor and as an internal
+fallback (`NFSYNC_PROXY_ENGINE=goroutine`). The keepalive, connection-table and panic rules
+below apply to both engines.
 
 - One accept goroutine per listener socket. It acquires a limit slot (section 2.8), accepts, and
   starts a handler goroutine.
@@ -853,6 +859,62 @@ Expected limits, in the order they are usually hit: network baseline bandwidth, 
 allowance, kernel conntrack (`docs/aws-nlb-proxy.md:832-856`, unchanged), then proxy memory.
 Connection setup rate is CPU-bound: see section 8.4 for the measured rate and the gap to
 HAProxy.
+
+### 4.6 Event-loop engine (default)
+
+The goroutine engine reached about two thirds of HAProxy's connection rate on `c7g.large`
+(section 8.4.1). The cost was not the proxy's own work but the runtime's per connection: two
+goroutines, a poller registration per socket, scheduler wakeups and timers. On EC2 these cost
+several times what they cost on bare metal. The event-loop engine
+(`internal/proxy/evloop.go`) keeps every decision of sections 2 and 4.1-4.4 and changes only who
+runs them:
+
+- **Loops.** One loop per `GOMAXPROCS`, each a goroutine locked to its thread with its own
+  `epoll` instance. A loop serves every connection it accepted, from start to close: PROXY
+  header, admission, connect, copy, close. No goroutine is created and none parks per
+  connection.
+- **Listening sockets** are duplicated, taken out of the runtime's poller (it would otherwise
+  wake on every arrival), and registered in every loop, level-triggered with `EPOLLEXCLUSIVE`, so
+  that one loop wakes per arrival. A loop accepts at most 64 connections per wakeup. Limits are
+  taken before `accept` as in section 2.8: at a limit, the loop takes the listener out of its
+  `epoll` set until the limiter has a free slot, and connections wait in the kernel's accept
+  queue. Upgrades (section 5.3) hand over duplicates of the same descriptors.
+- **Connect.** `backend.Dialing` gives the loop the manager's server choice, retries and
+  accounting, while the loop makes nonblocking `connect` calls and runs the connect timeout. The
+  outgoing PROXY header is written when the socket becomes writable. A connector that is not the
+  backend manager (tests) connects in a goroutine and hands the socket back.
+- **Copy.** Sockets are registered edge-triggered for reading, writing and hang-up. Data moves
+  through one 32 KiB buffer per loop. Bytes a destination does not take are kept for that
+  connection until it is writable again, and reading from the source stops meanwhile
+  (backpressure). A connection's turn ends after 16 reads, so a fast transfer cannot starve the
+  others. Half-close, reset propagation and the close reasons are those of section 4.4.
+- **Deadlines.** Each connection has one timer in its loop's heap, for its current deadline:
+  PROXY header, connect attempt, or last activity plus the idle timeout (the shorter of
+  `client` and `server`). Activity only records the time, and a timer that fires early is
+  re-armed from it. A connection that closes leaves the heap.
+- **Other goroutines** (revocation, drain, config changes, limiter releases) reach a loop through
+  an inbox signalled by an `eventfd`. Sockets are closed only by their loop, so a descriptor
+  number is never reused while an event for it may still be pending.
+- **Logging.** Loops hand connection events to a writer goroutine through a bounded queue (4096
+  records). When it is full, events are dropped and counted (`proxy_suppressed`,
+  `log_queue_full`), so a stalled log destination cannot stall the loops.
+- **Panics** end only the connection being served, as in section 4.1.
+
+Two details matter for latency on a 2-vCPU host (section 8.4.1):
+
+- **No allocation per connection** beyond the connection-table entry. Connection structures are
+  reused per loop (a late abort or timer from an earlier use is recognised and ignored), the
+  backend dial state is embedded, `accept4`/`connect`/`read`/`write` are raw system calls with
+  their addresses held in the loop, and the timer heap is typed. Before this, the garbage
+  collector ran several times a second over a small heap, and its work delayed the loops: p99
+  connect latency was 250-500 ms at 25-30k connections/s, against 2 ms for HAProxy.
+- **Poll before blocking.** A loop first polls `epoll` without blocking, as a raw system call,
+  and blocks in `epoll_wait` only when nothing is ready. A blocking system call lets the
+  runtime hand the loop's processor to another thread, which costs futex wakeups and delays the
+  loop when it returns.
+
+Memory per idle connection is two sockets and a reused connection structure of about 1 KiB, with
+no goroutine stacks.
 
 ## 5. Lifecycle
 
@@ -1215,7 +1277,26 @@ poller registration, deadlines, and the syscalls `net` adds (`getsockname`, `get
 (one locked thread per CPU, `SO_REUSEPORT`, nonblocking connect, read/write copy, half-close)
 with none of the proxy's features. Locally it uses 13.5 µs per connection (HAProxy 16.5 µs, `nfsync
 proxy` 23.5 µs). So Go can match HAProxy's connection rate, but only by replacing the goroutine
-model of section 4.1 with an event loop (open question 13).
+model of section 4.1 with an event loop (open question 13, decided: build it).
+
+**Event-loop engine (section 4.6), `c7g.large`, plain listener, same day as HAProxy:**
+
+| | HAProxy 3.2 | `nfsync proxy`, goroutines | `nfsync proxy`, event loops |
+|---|---|---|---|
+| L1 maximum (< 0.1 % errors), 4 ramps each | 30k-32.5k/s | 20k/s | 32.5k/s |
+| CPU per connection at 15k/s (user + sys) | 52 µs | 80 µs | 50 µs |
+| p99 connect + 64-byte echo at 25k / 30k / 32.5k/s | 1.8 / 2.5 / 2.7 ms | fails at 22.5k | 1.8 / 2.3-2.4 / 2.9-3.1 ms |
+| Locally, 2 CPUs, 6k/s: CPU per connection | 16.7 µs | 22.3 µs | 16.0 µs |
+
+The first version of the engine reached the same rate but had a long latency tail (p90 29 ms,
+p99 250-500 ms at 25-30k/s). Single-variable runs showed the cause: `GOGC=800` removed it, while
+more processors, one loop, or no asynchronous preemption did not. The garbage collector was
+running several times a second over a small heap. Removing the per-connection allocations
+(section 4.6) removed the tail without changing `GOGC`. In every ramp the first step shows a few
+hundred milliseconds at p99 for both engines (the proxy host warming up after an idle period);
+the maxima above ignore it.
+
+The full matrix (L1-L7, both stacks) with the event-loop engine: see below once it has run.
 
 Other findings:
 
@@ -1323,10 +1404,10 @@ and environment variables (rejected);
     containers sharing an `emptyDir` for the handoff) in scope for 0.3.0?
 12. **Load-test ownership and budget.** Who runs section 8.4 (AWS account, instance hours), and
     is "same run day" alternation enough to control for noisy neighbours, or should dedicated
-13. **Connection rate (L1 fails).** `nfsync proxy` reaches 67 % of HAProxy's new-connection rate
-    on `c7g.large` (section 8.4.1); the criterion is 80 %. Options: (a) accept it and state the
-    measured rates in the sizing guide; (b) build an event-loop engine (accept, connect with
-    retries, copy, deadlines and the upgrade handoff on `epoll`), which the prototype suggests
-    can reach HAProxy's rate, at the cost of replacing section 4.1's model; (c) keep HAProxy as
-    a supported alternative for connection-heavy hosts.
     hosts be used?
+13. **Connection rate (L1 fails).** *Decided 2026-12-10: (b).* With goroutines `nfsync proxy`
+    reached 67 % of HAProxy's new-connection rate on `c7g.large` (section 8.4.1); the criterion
+    is 80 %. Options were: (a) accept it and state the measured rates in the sizing guide;
+    (b) build an event-loop engine; (c) keep HAProxy as a supported alternative for
+    connection-heavy hosts. The event-loop engine (section 4.6) is the default and matches
+    HAProxy's rate and CPU per connection.

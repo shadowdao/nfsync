@@ -774,11 +774,12 @@ it is for very high rates of new connections (item 4). The limits are:
    50,000 connections held (about 15 KB each), 2 file descriptors per connection. The AMI's
    `nfsync-configure` caps the proxy's Go heap at 75% of the instance's memory (`GOMEMLIMIT`, drop-in
    `nfsync-proxy.service.d/30-memory.conf`).
-4. **New connections per second.** Each new connection costs the proxy about 80 µs of CPU on
-   `c7g.large`, so a 2-vCPU host sustains about 20,000 new connections per second (measured with
-   64-byte request/response connections; HAProxy 3.2 managed about 30,000 on the same host).
-   Hosts that mostly carry long-lived connections are far from this; for short connections at
-   high rates, scale out, or see the load test in
+4. **New connections per second.** Each new connection costs the proxy about 50 µs of CPU on
+   `c7g.large`, so a 2-vCPU host sustains about 32,000 new connections per second (measured with
+   64-byte request/response connections; HAProxy 3.2 managed 30,000-32,500 on the same host,
+   with the same CPU per connection and the same p99 latency). Hosts that mostly carry
+   long-lived connections are far from this; for short connections at high rates, scale out. The
+   measurements are in
    [the design note](design/builtin-proxy.md#841-results-so-far-interim-2026-12-10).
 5. **Source ports per server address.** Every proxied connection to one server address and port
    uses one local port from `net.ipv4.ip_local_port_range` (default `32768 60999`, about 28,000

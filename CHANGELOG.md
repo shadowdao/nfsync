@@ -57,9 +57,12 @@ unprivileged service, and the agent hands it the manifest's proxy stanza and lis
 - TCP keepalive on client connections (idle 60s, then 4 probes 15s apart); none towards
   servers, as with the HAProxy config 0.2.0 rendered. Listening sockets use the largest accept
   backlog the kernel allows (`net.core.somaxconn`).
-- Load test against HAProxy 3.2 (`test/load/`, design note section 8.4): idle connections cost
-  about 15 KB and 2 file descriptors each; new connections about 80 µs of CPU each on
-  `c7g.large` (sizing in [docs/aws-nlb-proxy.md](docs/aws-nlb-proxy.md#sizing)).
+- The proxy runs on one `epoll` event loop per CPU (design note section 4.6) instead of two
+  goroutines per connection: on `c7g.large` it accepts about 32,000 new connections per second,
+  as HAProxy 3.2 does, with the same CPU per connection and the same p99 latency (the goroutine
+  model reached 20,000).
+- Load test against HAProxy 3.2 (`test/load/`, design note section 8.4; sizing in
+  [docs/aws-nlb-proxy.md](docs/aws-nlb-proxy.md#sizing)).
 
 ### Removed
 
