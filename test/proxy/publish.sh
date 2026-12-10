@@ -1,14 +1,17 @@
 #!/bin/bash
 # Runs in the proxy container: writes, validates and signs a manifest into
-# the file source /w/src. Usage: publish.sh VERSION SERVER_ADDRESS
+# the file source /w/src. Usage: publish.sh VERSION SERVER_HOST
+#   EXTRA_PORT=8445  adds a listener on that port (the bind-failure test)
+#   EXTRA_BAD=CIDR   adds CIDR to clients-bad (the revocation test)
 #
 # Filter stanza (nftables on the proxy host):
-#   direct  tcp/8443  deny_listed,  deny  [blocked]  (clients connect directly)
-#   from-lb tcp/8444  allow_listed, allow [lbs]      (only the PROXY-sending LB)
-# Proxy stanza (HAProxy):
-#   listener direct  :8443 -> app
-#   listener via-lb  :8444 accept_proxy, deny [clients-bad], allow [clients-ok] -> app
-#   backend app: one server, SERVER_ADDRESS
+#   direct  tcp/8443,8445  deny_listed,  deny  [blocked]  (clients connect directly)
+#   from-lb tcp/8444,8446  allow_listed, allow [lbs]      (only the PROXY-sending LB)
+# Proxy stanza (built-in proxy):
+#   listener direct   :8443 -> app
+#   listener via-lb   :8444 accept_proxy, deny [clients-bad], allow [clients-ok] -> app
+#   listener via-lb-h :8446 the same lists -> hold (long-lived connections)
+#   backend app: SERVER_HOST:9000; backend hold: SERVER_HOST:9001
 set -euo pipefail
 version=$1 server=$2
 src=/w/src
@@ -25,15 +28,22 @@ list blocked "$DENIED_IP"
 list lbs "$LB_IP"
 list clients-ok "198.51.100.0/24
 203.0.113.9"
-list clients-bad "203.0.113.0/24"
+bad="203.0.113.0/24"
+[[ -n ${EXTRA_BAD:-} ]] && bad="$bad
+$EXTRA_BAD"
+list clients-bad "$bad"
+extra=""
+if [[ -n ${EXTRA_PORT:-} ]]; then
+	extra=", { \"name\": \"extra\", \"port\": $EXTRA_PORT, \"backend\": \"app\" }"
+fi
 expires=$(date -u -d '+1 day' +%Y-%m-%dT%H:%M:%SZ)
 cat >"$src/config.json" <<JSON
 {
   "schema_version": 1, "version": $version, "environment": "proxy-it", "expires": "$expires",
   "filter": {
     "policies": [
-      { "name": "direct", "ports": { "tcp": [8443] }, "mode": "deny_listed", "deny": ["blocked"] },
-      { "name": "from-lb", "ports": { "tcp": [8444] }, "mode": "allow_listed", "allow": ["lbs"] }
+      { "name": "direct", "ports": { "tcp": [8443, 8445] }, "mode": "deny_listed", "deny": ["blocked"] },
+      { "name": "from-lb", "ports": { "tcp": [8444, 8446] }, "mode": "allow_listed", "allow": ["lbs"] }
     ],
     "lists": {
       "blocked": ${refs[blocked]},
@@ -46,10 +56,14 @@ cat >"$src/config.json" <<JSON
     "listeners": [
       { "name": "direct", "port": 8443, "backend": "app" },
       { "name": "via-lb", "port": 8444, "backend": "app", "accept_proxy": true,
-        "allow": ["clients-ok"], "deny": ["clients-bad"] }
+        "allow": ["clients-ok"], "deny": ["clients-bad"] },
+      { "name": "via-lb-h", "port": 8446, "backend": "hold", "accept_proxy": true,
+        "allow": ["clients-ok"], "deny": ["clients-bad"] }$extra
     ],
     "backends": [
-      { "name": "app", "servers": [ { "name": "s1", "address": "$server" } ],
+      { "name": "app", "servers": [ { "name": "s1", "address": "$server:9000" } ],
+        "health_check": { "interval": "1s", "fall": 2, "rise": 1 } },
+      { "name": "hold", "servers": [ { "name": "s1", "address": "$server:9001" } ],
         "health_check": { "interval": "1s", "fall": 2, "rise": 1 } }
     ],
     "timeouts": { "connect": "2s", "client": "30s", "server": "30s" }

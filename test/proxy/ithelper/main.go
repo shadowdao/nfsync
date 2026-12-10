@@ -2,8 +2,12 @@
 // test (test/proxy/run.sh). It runs in minimal containers that have no
 // nc, curl or socat.
 //
-//	ithelper echo -listen :9000 -id b1
-//	    TCP server: answers every connection with "<id>\n" and closes it.
+//	ithelper echo -listen :9000 -id b1 [-hold]
+//	    TCP server: answers every connection with "<id>\n" and closes it;
+//	    with -hold, it then echoes until the client closes.
+//	ithelper hold -addr host:port -duration 5s [-proxy-src ip:port]
+//	    Long-lived connection to a -hold backend: pings every 100ms and
+//	    prints "open <id>" if it lasted, or "closed after <d>".
 //	ithelper client -addr host:port [-timeout 2s] [-proxy-src ip:port]
 //	    Connects (optionally sending a PROXY protocol v2 header claiming
 //	    the given source), reads until EOF and prints one word:
@@ -11,12 +15,14 @@
 //	ithelper loop -addr host:port -duration 8s [-interval 50ms]
 //	    Connects repeatedly and prints "ok=N fail=M ids=b1,b2" (ids in
 //	    order of first appearance).
-//	ithelper get URL
-//	    HTTP GET; prints the status code and the body.
+//	ithelper get [-proxy-local] URL
+//	    HTTP GET; prints the status code and the body. -proxy-local sends
+//	    a PROXY v2 LOCAL header first, like an NLB health check.
 package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"flag"
@@ -46,6 +52,8 @@ func main() {
 		err = loop(args)
 	case "get":
 		err = get(args)
+	case "hold":
+		err = hold(args)
 	default:
 		err = fmt.Errorf("unknown command %q", cmd)
 	}
@@ -59,6 +67,7 @@ func echo(args []string) error {
 	fs := flag.NewFlagSet("echo", flag.ExitOnError)
 	listen := fs.String("listen", ":9000", "listen address")
 	id := fs.String("id", "backend", "identity to answer with")
+	holdConn := fs.Bool("hold", false, "echo after the identity until the client closes")
 	fs.Parse(args)
 	ln, err := net.Listen("tcp", *listen)
 	if err != nil {
@@ -71,6 +80,11 @@ func echo(args []string) error {
 		}
 		go func() {
 			defer c.Close()
+			if *holdConn {
+				fmt.Fprintf(c, "%s\n", *id)
+				io.Copy(c, c)
+				return
+			}
 			c.SetDeadline(time.Now().Add(5 * time.Second))
 			fmt.Fprintf(c, "%s\n", *id)
 		}()
@@ -191,11 +205,78 @@ func loop(args []string) error {
 	return nil
 }
 
-func get(args []string) error {
-	if len(args) != 1 {
-		return errors.New("usage: ithelper get URL")
+func hold(args []string) error {
+	fs := flag.NewFlagSet("hold", flag.ExitOnError)
+	addr := fs.String("addr", "", "host:port")
+	duration := fs.Duration("duration", 5*time.Second, "how long to keep the connection")
+	proxySrc := fs.String("proxy-src", "", "send a PROXY v2 header with this source ip:port")
+	fs.Parse(args)
+	c, err := net.DialTimeout("tcp", *addr, 2*time.Second)
+	if err != nil {
+		fmt.Println("error", err)
+		return nil
 	}
-	c := &http.Client{Timeout: 5 * time.Second}
+	defer c.Close()
+	if *proxySrc != "" {
+		src, err := netip.ParseAddrPort(*proxySrc)
+		if err != nil {
+			return err
+		}
+		dst, _ := netip.ParseAddrPort(c.RemoteAddr().String())
+		c.Write(proxyV2Header(src, dst))
+	}
+	start := time.Now()
+	c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	line := make([]byte, 0, 64)
+	buf := make([]byte, 1)
+	for {
+		if _, err := c.Read(buf); err != nil {
+			fmt.Println("closed after", time.Since(start).Round(10*time.Millisecond))
+			return nil
+		}
+		if buf[0] == '\n' {
+			break
+		}
+		line = append(line, buf[0])
+	}
+	for time.Since(start) < *duration {
+		c.SetDeadline(time.Now().Add(2 * time.Second))
+		if _, err := c.Write([]byte("p")); err != nil {
+			fmt.Println("closed after", time.Since(start).Round(10*time.Millisecond))
+			return nil
+		}
+		if _, err := io.ReadFull(c, buf); err != nil {
+			fmt.Println("closed after", time.Since(start).Round(10*time.Millisecond))
+			return nil
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	fmt.Println("open", string(line))
+	return nil
+}
+
+// localHeader is a PROXY v2 LOCAL header, as an NLB health check sends.
+var localHeader = []byte("\r\n\r\n\x00\r\nQUIT\n\x20\x00\x00\x00")
+
+func get(args []string) error {
+	fs := flag.NewFlagSet("get", flag.ExitOnError)
+	local := fs.Bool("proxy-local", false, "send a PROXY v2 LOCAL header first")
+	fs.Parse(args)
+	if fs.NArg() != 1 {
+		return errors.New("usage: ithelper get [-proxy-local] URL")
+	}
+	args = fs.Args()
+	tr := &http.Transport{}
+	if *local {
+		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			c, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+			if err == nil {
+				_, err = c.Write(localHeader)
+			}
+			return c, err
+		}
+	}
+	c := &http.Client{Timeout: 5 * time.Second, Transport: tr}
 	resp, err := c.Get(args[0])
 	if err != nil {
 		fmt.Println("000", err)

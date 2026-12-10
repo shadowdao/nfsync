@@ -3,7 +3,7 @@ VERSION   ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo de
 LDFLAGS   := -s -w -X main.version=$(VERSION)
 export CGO_ENABLED=0
 
-.PHONY: race build build-all dist test vet integration s3-integration consul-integration proxy-integration schema clean packer-validate tf-validate
+.PHONY: race build build-all dist test vet integration s3-integration consul-integration proxy-integration systemd-integration schema clean packer-validate tf-validate
 
 build:
 	$(GO) build -trimpath -ldflags '$(LDFLAGS)' -o bin/nfsync ./cmd/nfsync
@@ -45,10 +45,14 @@ s3-integration:
 consul-integration:
 	./test/consul/run.sh
 
-# proxy mode (nfsync + HAProxy + nftables) end to end; runs in throwaway
+# proxy mode (agent, built-in proxy and nftables) end to end; runs in throwaway
 # containers.
 proxy-integration:
 	./test/proxy/run.sh
+
+# The units from packaging/ under a real systemd (privileged container).
+systemd-integration:
+	./test/systemd/run.sh
 
 # AWS deployment code (packaging/packer, deploy/terraform): fmt + validate with
 # the official images, so neither tool has to be installed. The sources go in
