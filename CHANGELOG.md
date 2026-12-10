@@ -57,6 +57,14 @@ unprivileged service, and the agent hands it the manifest's proxy stanza and lis
 - TCP keepalive on client connections (idle 60s, then 4 probes 15s apart); none towards
   servers, as with the HAProxy config 0.2.0 rendered. Listening sockets use the largest accept
   backlog the kernel allows (`net.core.somaxconn`).
+- Proxy balancing beyond the HAProxy config 0.2.0 rendered: server `weight`, `backup` and
+  `max_connections` (connections over it wait in a FIFO queue for `timeouts.queue`), backend
+  `slow_start`, health check types `tcp` with `send`/`expect`, `http` and `udp`, a check `port` and
+  `tls`, and `nfsync proxy server drain|ready` to take a server out of rotation at run time.
+- Listener `routes`: the backend is chosen by the TLS server name (SNI) without terminating TLS.
+- Listener `per_client` limits: concurrent and new connections per client address.
+- UDP listeners (`mode: "udp"`): per-client flows with an idle timeout (`timeouts.udp`), filtered,
+  limited and balanced like TCP connections ([docs/proxy-mode.md](docs/proxy-mode.md#udp)).
 - The proxy runs on one `epoll` event loop per CPU (design note section 4.6) instead of two
   goroutines per connection: on `c7g.large` it accepts about 32,000 new connections per second,
   as HAProxy 3.2 does, with the same CPU per connection and the same p99 latency (the goroutine

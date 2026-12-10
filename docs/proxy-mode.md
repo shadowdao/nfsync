@@ -245,18 +245,22 @@ would most likely be a manifest meant for other hosts.
 ```
 
 Agents before 0.3.0 reject the fields that are new in 0.3.0 (`max_connections`, `on_failure`,
-`max_staleness` and `revocation` on listeners, `timeouts.proxy_header`, `resolve_interval`), filter-mode
-agents included. Use them only once every agent that reads the manifest runs 0.3.0 or later.
+`max_staleness`, `revocation`, `routes` and `per_client` on listeners, `mode: "udp"`, the servers'
+`weight`, `backup` and `max_connections`, `slow_start`, the health check fields beyond `enabled`,
+`interval`, `fall` and `rise`, `timeouts.proxy_header`, `queue`, `client_hello` and `udp`, and
+`resolve_interval`), filter-mode agents included. Use them only once every agent that reads the manifest runs 0.3.0 or later.
 
 ### Listeners
 
 | Field | Default | Description |
 |---|---|---|
 | `name` | required | Unique, `[a-z][a-z0-9_-]{0,31}`. Used in events, `/status` and metric labels. |
-| `port` | required | TCP port, 1-65535. Two listeners may share a port only on distinct addresses. Ports below 1024: see [Ports below 1024](#ports-below-1024). |
+| `port` | required | Port, 1-65535. Two listeners of the same mode may share a port only on distinct addresses; a TCP and a UDP listener may share one. Ports below 1024: see [Ports below 1024](#ports-below-1024). |
 | `address` | all IPv4 | Local IP to bind. `"::"` binds all IPv6 and IPv4 addresses. |
-| `mode` | `tcp` | Only `tcp`: the proxy forwards the byte stream unchanged (TLS passes through). `http` and `udp` are rejected with an explanation (see [UDP](#udp)). |
-| `backend` | required | A backend name from `backends`. |
+| `mode` | `tcp` | `tcp`: the proxy forwards the byte stream unchanged (TLS passes through). `udp`: see [UDP](#udp). `http` is rejected. |
+| `backend` | required | A backend name from `backends`. On a listener with `routes`, the backend for connections no route matches; optional there (unmatched connections are then closed, `verdict: no_route`). |
+| `routes` | none | Choose the backend by TLS server name: see [Routing by server name](#routing-by-server-name). TCP only. |
+| `per_client` | none | Limits per client address: see [Per-client limits](#per-client-limits). |
 | `accept_proxy` | `false` | Require a PROXY protocol header (v1 or v2) on every connection, complete within `timeouts.proxy_header`. Connections without a valid header are closed without a reply. |
 | `allow`, `deny` | none | List names from `filter.lists`, enforced by the proxy on the client address. See [Source filtering](#source-filtering). |
 | `max_connections` | `0` (unlimited) | Concurrent connections on this listener. At the limit the listener stops accepting until a connection ends; new connections wait in the kernel's accept queue. The global `proxy.max_connections` applies too. |
@@ -269,14 +273,63 @@ agents included. Use them only once every agent that reads the manifest runs 0.3
 | Field | Default | Description |
 |---|---|---|
 | `name` | required | Unique. |
-| `servers` | required | At least one `{ "name": ..., "address": "host:port" }`. `host` is an IP (IPv6 in brackets) or a DNS name. The proxy resolves names at load and every `resolve_interval`; a name that doesn't resolve marks that server down (with the error in `/status`), it does not reject the manifest. On a resolution failure the last good address is kept. |
-| `balance` | `roundrobin` | `roundrobin`, `leastconn` or `source` (rendezvous hashing of the client address, so a server going down only moves its own clients). |
-| `health_check` | on | TCP connect checks: `enabled` (default `true`), `interval` (`2s`), `fall` (`3`), `rise` (`2`). A new server starts up; until it has passed one check, a single failed check marks it down. |
-| `send_proxy_v2` | `false` | Send a PROXY protocol v2 header with the client address to the servers. Health checks then send a v2 `LOCAL` header. |
+| `servers` | required | At least one `{ "name": ..., "address": "host:port" }`, with optional `weight`, `backup` and `max_connections` (see [Weights, backups, queues and draining](#weights-backups-queues-and-draining)). `host` is an IP (IPv6 in brackets) or a DNS name. The proxy resolves names at load and every `resolve_interval`; a name that doesn't resolve marks that server down (with the error in `/status`), it does not reject the manifest. On a resolution failure the last good address is kept. |
+| `balance` | `roundrobin` | `roundrobin` (smooth weighted), `leastconn` (fewest connections relative to weight) or `source` (weighted rendezvous hashing of the client address, so a server going down only moves its own clients). |
+| `health_check` | TCP connect | See [Health checks](#health-checks). Required on backends of UDP listeners. |
+| `send_proxy_v2` | `false` | Send a PROXY protocol v2 header with the client address to the servers. Health checks then send a v2 `LOCAL` header. On UDP backends every datagram carries one. |
+| `slow_start` | none | After a server comes back up, ramp its share of new connections from about 5 % of its weight to all of it over this time. Not used with `source`. |
 
-A connection goes to a server that is up and resolved. A failed connect is retried, up to 3 attempts,
-each on a different server while untried ones remain. If no server is eligible, the client connection
-is closed at once (`verdict: no_server`).
+A backend serves either TCP or UDP listeners, not both. A connection goes to a server that is up,
+resolved, not draining, with weight above 0 and below its `max_connections`; backup servers only
+while no other server qualifies. A failed connect is retried, up to 3 attempts, each on a different
+server while untried ones remain. If no server is eligible, the client connection is closed at once
+(`verdict: no_server`); if every eligible server is full, it waits in the backend's queue.
+
+### Health checks
+
+| Field | Default | Description |
+|---|---|---|
+| `enabled` | `true` | `false`: servers are always up. |
+| `interval`, `fall`, `rise` | `2s`, `3`, `2` | A new server starts up; until it has passed one check, a single failed check marks it down. |
+| `type` | `tcp` | `tcp`: connect, then optionally `send` and `expect`. `http`: a `GET` request, passing on the expected status. `udp`: send a datagram, pass on a reply (UDP backends only; an ICMP port unreachable fails at once). |
+| `port` | the server's | Check this port instead, for example a separate health port. |
+| `send`, `send_hex` | none | Bytes written after connecting (`tcp`) or sent (`udp`, required there): text, or hex for binary payloads. At most 1024 bytes. |
+| `expect`, `expect_hex` | none | Must occur in what the server sends back within the check's time (the shorter of `interval` and `timeouts.connect`); with `send` unset on `tcp`, a banner check. At most 256 bytes. |
+| `http` | `path: "/"` | `path`, `host` (default: the server's host) and `expect_status` (default: any 200-399). |
+| `tls` | `false` | Run a `tcp` or `http` check over TLS. Certificates are not verified: the check tests liveness, not identity. |
+
+```json
+{ "name": "api", "health_check": { "type": "http", "port": 8080, "http": { "path": "/healthz", "expect_status": [200] } }, "servers": [ ... ] }
+{ "name": "redis", "health_check": { "send": "PING\r\n", "expect": "+PONG" }, "servers": [ ... ] }
+{ "name": "dns", "health_check": { "type": "udp", "send_hex": "<a DNS query>", "interval": "5s" }, "servers": [ ... ] }
+```
+
+### Weights, backups, queues and draining
+
+| Server field | Default | Description |
+|---|---|---|
+| `weight` | `1` | Share of new connections relative to the other servers, 0-256. `0` sends the server no new connections (a drain written into the manifest). |
+| `backup` | `false` | Receives connections only while no other server of the backend is available. |
+| `max_connections` | `0` (unlimited) | Concurrent connections (UDP: flows) on this server. |
+
+When every eligible server is at its `max_connections`, a TCP connection waits in the backend's
+queue, first come first served, for up to `timeouts.queue`; a connection that ends hands its slot
+to the first one waiting. A queue that times out closes the client connection (`verdict:
+no_server`, `reason: queue_timeout`). A UDP flow does not wait: its datagram is dropped. Use
+`max_connections` to protect a server, and to keep the proxy below about 10,000 concurrent
+connections to one server address (see [sizing](aws-nlb-proxy.md#sizing): above that, finding a
+free source port costs the kernel more and more CPU).
+
+To take a server out of rotation for maintenance without a manifest change:
+
+```
+nfsync proxy server drain api api-1    # no new connections; existing ones continue
+nfsync proxy server ready api api-1    # back in rotation
+```
+
+The commands talk to the running proxy through `/run/nfsync-proxy/control.sock` (root or the
+`nfsync-proxy` user). A drain survives `systemctl reload` but not a restart; `/status` shows it
+(`draining`). For a drain that lasts, set `weight: 0` in the manifest.
 
 ### Timeouts and resolution
 
@@ -286,10 +339,47 @@ is closed at once (`verdict: no_server`).
 | `timeouts.client` | `10m` | Inactivity on the client side. |
 | `timeouts.server` | `10m` | Inactivity on the server side. |
 | `timeouts.proxy_header` | `3s` | Absolute deadline from accept for the complete PROXY header (`accept_proxy` listeners). Trickling bytes does not extend it. |
+| `timeouts.queue` | `5s` | How long a connection waits for a server below its `max_connections`. |
+| `timeouts.client_hello` | `5s` | Deadline for the TLS ClientHello on listeners with `routes`, after the PROXY header. When it passes, the connection goes to the default backend with whatever arrived (protocols where the server speaks first). |
+| `timeouts.udp` | `30s` | A UDP flow ends after this long without a datagram in either direction. |
 | `resolve_interval` | `30s` | How often backend DNS names are re-resolved (minimum `1s`). An address change applies to new connections. |
 
 Long-lived idle connections (databases) may need larger `client`/`server` values; a load balancer's
 own idle timeout (350 s on an AWS NLB) may be shorter still.
+
+### Routing by server name
+
+A listener with `routes` reads the client's TLS ClientHello, without terminating TLS, and picks the
+backend by its server name (SNI). The first route that matches wins; `*.example.com` matches any
+name below `example.com` (not `example.com` itself); case is ignored. Connections without a server
+name, that are not TLS, or that send nothing within `timeouts.client_hello` go to the listener's
+`backend`. The server receives the ClientHello and everything after it unchanged, after the PROXY
+header if the backend sends one.
+
+```json
+{ "name": "tls", "port": 443, "backend": "web",
+  "routes": [
+    { "sni": ["api.example.com"], "backend": "api" },
+    { "sni": ["*.internal.example.com", "admin.example.com"], "backend": "admin" }
+  ] }
+```
+
+### Per-client limits
+
+```json
+{ "name": "api", "port": 443, "backend": "api", "accept_proxy": true,
+  "per_client": { "max_connections": 50, "max_rate": 100, "rate_period": "10s" } }
+```
+
+`max_connections` bounds a client's concurrent connections, `max_rate` its new connections per
+`rate_period` (default `10s`, 1s-1h; a sliding window, so a client that keeps trying faster than
+the limit is let through at the limit's pace). A client is an IPv4 address, or an IPv6 /64 (one
+host usually holds a whole /64). On `accept_proxy` listeners the address is the one in the PROXY
+header. Connections over a limit are closed after accept (`verdict: limited`, `reason:
+per_client_connections` or `per_client_rate`). Each listener tracks up to about a million clients;
+beyond that, new clients are not limited (a flood of spoofed or distinct sources cannot lock out
+legitimate clients through the table) until idle ones are forgotten. On UDP listeners the limits
+count flows.
 
 ## Source filtering
 
@@ -542,16 +632,36 @@ CapabilityBoundingSet=
 
 ## UDP
 
-nfsync does not proxy UDP, and listeners with `mode: "udp"` are rejected. Instead, in order of
-preference (spec 14):
+A listener with `"mode": "udp"` forwards datagrams:
 
-1. **Load balancer UDP listener straight to the hosts.** An NLB UDP listener (client IP preserved)
-   targets the backend hosts directly, bypassing the proxy hosts. Where the backends can run the
-   agent, filter mode filters UDP like TCP (policy `ports.udp`); where they can't, UDP filtering has
-   to come from their own firewall or security groups (or from option 2).
-2. **nftables DNAT load balancing on the proxy hosts** (possible future option): `dnat to numgen
-   inc mod N map { ... }` or `jhash` for affinity, with the reconciler removing dead backends. The
-   filter policies then filter UDP clients before DNAT, as they already do for Docker-published
-   ports. Not implemented.
-3. **A userspace UDP proxy** (for example nginx `stream`) managed outside nfsync, when neither works.
-   Envoy is not worth adding just for UDP.
+```json
+{ "listeners": [ { "name": "dns", "port": 53, "mode": "udp", "backend": "dns", "allow": ["clients"] } ],
+  "backends": [ { "name": "dns", "health_check": { "type": "udp", "send_hex": "<a DNS query>" },
+                  "servers": [ { "name": "ns1", "address": "10.0.2.10:53" }, { "name": "ns2", "address": "10.0.2.11:53" } ] } ] }
+```
+
+- **Flows.** Each client address and port is a flow, with its own socket to one server, chosen like
+  a TCP connection's (balancing, weights, `max_connections`). Replies from that server go back to
+  the client from the listener's address. A flow ends after `timeouts.udp` (default 30s) without
+  datagrams either way; a client's next datagram may then go to another server. An ICMP "port
+  unreachable" from the server ends the flow at once.
+- **Filtering and limits.** `allow`/`deny`, staleness and revocation work as on TCP listeners,
+  per flow (revocation ends a denied client's flows). `max_connections`, the global limit and
+  `per_client` count flows. A datagram that cannot get a flow (denied, at a limit, no server) is
+  dropped, as the network would, and counted and logged like a refused connection.
+- **What the servers see.** The proxy's address, not the client's: UDP has no PROXY header from
+  load balancers, and the proxy does not spoof sources. With `send_proxy_v2` every datagram to a
+  server starts with a PROXY v2 header (transport DGRAM); only servers that expect it can use that.
+- **Not available:** `accept_proxy` and `routes`. A backend serves either UDP or TCP listeners, and
+  needs an explicit `health_check` (a `udp` check, a `tcp` or `http` check on some port, or
+  `enabled: false`), since the default TCP connect check would test a different service.
+- **Throughput.** One event loop serves each UDP listener, so a listener uses at most one CPU;
+  spread heavy UDP traffic over several listeners. Every datagram costs two system calls each way.
+- **Upgrades.** `systemctl reload` hands the UDP socket over like TCP listeners. The old process
+  keeps delivering replies for its flows until they go idle, while new datagrams, also from
+  existing clients, start flows in the new process.
+
+Behind an NLB, a UDP target group preserves the client address, so nftables on the proxy host
+filters UDP clients with the filter policies (`ports.udp`), as for TCP listeners without
+`accept_proxy`. Where the backends can run the agent, an NLB UDP listener straight to them, with
+filter mode there, needs no proxy at all and remains the cheapest option.

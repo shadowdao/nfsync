@@ -101,13 +101,14 @@ Out of scope:
 
 - **TLS termination and HTTP mode.** Listeners stay byte-stream passthrough. `mode: "http"` is
   still rejected (`internal/config/proxy.go:167-168`).
-- **UDP.** Still rejected, with the section-14 strategy (`docs/proxy-mode.md:353-367`). Reasons:
-  (1) UDP needs per-flow session tracking, affinity and idle expiry in userspace, which is a
-  different design from a TCP stream copier; (2) with client IP preservation, nftables already
-  filters UDP on the target hosts, and nftables DNAT (`numgen`/`jhash`) remains the better
-  proxy-host option because it keeps per-packet filtering and revocation in the kernel; (3) the
-  NLB's PROXY v2 support is for TCP target groups, so option B does not exist for UDP. A UDP
-  design, if ever needed, is a separate note.
+- **UDP** was out of scope at first, for three reasons: (1) UDP needs per-flow session tracking,
+  affinity and idle expiry in userspace, a different design from a TCP stream copier; (2) with
+  client IP preservation, nftables already filters UDP on the target hosts, and nftables DNAT
+  (`numgen`/`jhash`) keeps per-packet filtering and revocation in the kernel; (3) the NLB's
+  PROXY v2 support is for TCP target groups, so option B does not exist for UDP. It was added
+  later (decision D28, section 4.7): the event loops made (1) cheap, the backend manager's
+  health checks, DNS and balancing apply unchanged, and DNAT would need the agent to know server
+  health, which only the proxy has.
 
 ## 2. Feature inventory
 
@@ -368,6 +369,45 @@ Agent config `proxy` block (local):
 
 `allow_fail_open` applies to listeners as it does to policies. It is passed to the proxy in the
 handoff.
+
+### 2.12 Features beyond HAProxy parity (added after the load test, D28)
+
+The HAProxy config nfsync rendered used none of these; they were added once the event-loop engine
+(section 4.6) had made the data path's costs equal to HAProxy's, to close the common gaps with a
+hand-written HAProxy setup. Every new handoff field is omitted when unused, so a config that uses
+none of them stays readable by a proxy that predates them (the handoff decoder rejects unknown
+fields).
+
+- **Weights, backups, slow start** (`internal/proxy/backend`). roundrobin is smooth weighted
+  round robin (nginx's algorithm, per-backend mutex, no allocation); leastconn compares active
+  connections divided by weight; source uses weighted rendezvous hashing, so a weight change moves
+  only a proportional share of clients. Backup servers serve only while no other server is
+  eligible. Slow start ramps a recovered server's effective weight from about 5 % to 100 %
+  (not for source, whose clients would move twice).
+- **Per-server `max_connections` and the backend queue.** HAProxy's model: a full server is
+  skipped; when every eligible server is full, connections queue FIFO per backend for up to
+  `timeouts.queue`, a released slot goes straight to the head of the queue (its active count
+  never drops, so a new arrival cannot overtake), and arrivals queue behind waiters. The event
+  loops wait without blocking (`Dialing.Wait` calls back through the loop's inbox; the waiter is
+  embedded in the connection, no allocation). This also answers the source-port finding of
+  section 8.4.1: a bound on concurrent connections per server address keeps the kernel's port
+  search cheap.
+- **Health check types.** `tcp` with optional send/expect (banner and request/response checks),
+  `http` (status line only, no `net/http`), `udp`, a `port` override and TLS (unverified: the
+  check tests liveness). Servers share a probe only when every probe parameter is equal.
+- **Drain.** `nfsync proxy server drain|ready` through a control socket in the status directory
+  (section 3.7), kept across upgrades in the backend state handoff, not across restarts.
+- **Routing by SNI** (`internal/proxy/tlshello`). The loop reads the ClientHello into a pooled
+  16 KiB buffer (no allocation per connection), parses it without copying (fuzzed), matches the
+  routes in order, and sends the bytes to the server after the PROXY header, as part of the
+  connect. Non-TLS bytes, a ClientHello without SNI and silence until `timeouts.client_hello` go
+  to the default backend, so server-speaks-first protocols still work on such a listener.
+- **Per-client limits** (`internal/proxy/clientlimit`): concurrent connections and new
+  connections per period per client (IPv6: /64), in a 64-way sharded table bounded at 2^20
+  clients per listener that fails open when full (so distinct-source floods cannot lock out
+  legitimate clients); a sliding-window counter of accepted connections, at most 2x the rate in
+  the worst-case window. Checked after the PROXY header, before the backend is chosen.
+- **UDP** (section 4.7).
 
 ## 3. Architecture
 
@@ -700,6 +740,12 @@ Agent-side changes: `nfsync_proxy_applied`, `nfsync_proxy_config_version` and
 becomes `listeners[].proxy_filtering`, `config_path` becomes `handoff_path`, and a new
 `proxy.process` reports `running`, `pid`, `version` and `heartbeat_age_seconds`.
 
+**Control socket** (D28). `control.sock` in the status directory (mode 0600; the peer must be
+root or the proxy's user, checked with `SO_PEERCRED`) takes one JSON request per connection:
+`{"op":"drain"|"ready","backend":...,"server":...}`. `nfsync proxy server drain|ready` is its
+client. On an upgrade the new process removes and rebinds the path; the old one only closes its
+descriptor, never the path.
+
 ### 3.8 Code layout
 
 | Package | Content |
@@ -708,6 +754,8 @@ becomes `listeners[].proxy_filtering`, `config_path` becomes `handoff_path`, and
 | `internal/proxy/handoff` | `config.json`/`freshness.json`/`status.json` types, deterministic encoder (agent), strict reader with directory checks (proxy). |
 | `internal/proxy/ipset` | Immutable IPv4/IPv6 interval sets with expiry, built from `lists.List`. |
 | `internal/proxy` | Runtime: listeners, connection handler, balancer, health checker, resolver, limits, revocation, events, metrics, HTTP endpoint, drain. |
+| `internal/proxy/tlshello` | ClientHello parser (server name, no allocation, fuzzed) and the SNI router. |
+| `internal/proxy/clientlimit` | Per-client connection and rate limits. |
 | `internal/apply/proxyhandoff` | Agent-side `reconcile.ProxyApplier`: compile, write, wait for the acknowledgement. Replaces `internal/apply/haproxy`. |
 | `internal/securedir` | Directory ownership checks, moved from `internal/apply/haproxy/securedir.go` and shared with `state`. |
 
@@ -915,6 +963,35 @@ Two details matter for latency on a 2-vCPU host (section 8.4.1):
 
 Memory per idle connection is two sockets and a reused connection structure of about 1 KiB, with
 no goroutine stacks.
+
+### 4.7 UDP listeners (D28)
+
+`internal/proxy/evudp.go`, on the event loops whatever the TCP engine.
+
+- **Sockets.** One socket per UDP listener (`udp/addr:port` in the upgrade handoff), served by one
+  loop chosen by a hash of its bind key, so the listener's flow table needs no lock. A listener is
+  therefore bounded by one CPU; `SO_REUSEPORT` with a socket per loop would lift that at the cost
+  of more sockets to hand over, and is left until a measurement asks for it.
+- **Flows.** A flow is one client address and port. Its first datagram is decided like a TCP
+  connection: the listener's lists and staleness state, the listener and global limits, the
+  per-client limits, then a server from the backend manager (`Dialing.Next`; a full server set
+  drops the datagram rather than queueing). The flow gets a connected UDP socket to that server,
+  registered level-triggered in the same loop. Datagrams in either direction are forwarded at
+  once (`recvfrom`/`write` and `read`/`sendto`, raw system calls, one 64 KiB buffer per loop, up
+  to 64 datagrams per socket per wakeup). With `send_proxy_v2`, every datagram to the server
+  carries a PROXY v2 header (transport DGRAM), built once per flow and copied in front of the
+  payload in the loop's buffer.
+- **End.** A flow ends after `timeouts.udp` (30s) without datagrams either way (a sweep every
+  second), on an ICMP port unreachable from the server (`ECONNREFUSED`), on revocation or drain
+  (it is in the connection table like a TCP connection), and logs one `proxy_conn` event with
+  its byte counts. A send that would block drops the datagram, as the network would.
+- **Removal and upgrades.** A removed listener stops reading at once but its descriptor stays open
+  until its last flow ends, so the old process of an upgrade keeps delivering replies to its
+  flows while the new one, which reads the same socket, starts new flows.
+- **What servers see.** The proxy's address. UDP from an NLB carries the client address in the IP
+  header (no PROXY header exists for UDP target groups), so the proxy host's nftables filters UDP
+  clients directly; spoofing the source towards servers (`IP_TRANSPARENT`) would need
+  `CAP_NET_ADMIN` and routing changes on the servers, and is not done.
 
 ## 5. Lifecycle
 

@@ -241,8 +241,9 @@ See [publishing.md](docs/publishing.md#building-a-release) for the project forma
   states; each still enforces either the old or the new policy.
 - **EL8 (kernel 4.18).** Expiring entries are removed by the kernel's garbage collector up to about
   a second late, and rejected rulesets report an errno without the kernel's message.
-- **Proxy mode** is TCP passthrough only: no HTTP mode, no TLS termination, no UDP. Health checks are
-  TCP connects. A crash of the proxy drops every proxied connection on that host (systemd restarts it
+- **Proxy mode** forwards TCP byte streams (routing by TLS server name without terminating TLS)
+  and UDP datagrams: no HTTP mode, no TLS termination, and servers see the proxy's address unless
+  they accept PROXY v2 headers (TCP and, per datagram, UDP). A crash of the proxy drops every proxied connection on that host (systemd restarts it
   after a second); planned upgrades with `systemctl reload nfsync-proxy` keep connections. The proxy
   is new code on an internet-facing path (behind the load balancer and nftables); see
   [docs/proxy-mode.md](docs/proxy-mode.md).

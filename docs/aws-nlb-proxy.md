@@ -126,7 +126,7 @@ Alternatives, and when they are the better fit:
 | ALB + AWS WAF | HTTP/HTTPS services: IP sets **and** L7 rules (rate limits, managed rule groups, bot control). | HTTP only. IP sets hold up to 10,000 CIDRs each ([WAF quotas](https://docs.aws.amazon.com/waf/latest/developerguide/limits.html)); a web ACL references at most 50 sets/rule groups. |
 | CloudFront + AWS WAF | Public HTTP(S) with global clients; caching; DDoS absorption at the edge. | HTTP(S) only; origin must then accept only CloudFront. |
 | AWS Network Firewall | VPC-wide stateful inspection (Suricata rules, domain filtering) for many workloads, managed by AWS. | Per-endpoint hourly and per-GB charges (see [costs](#keeping-costs-down)); rules are managed through AWS APIs, not your signed lists. |
-| **NLB + nfsync proxy hosts** (this guide) | TCP services, large or fast-changing IP lists, lists shared with non-AWS hosts, revocation of established connections. | You run and size instances; TCP only (no UDP proxy, no HTTP-level rules). |
+| **NLB + nfsync proxy hosts** (this guide) | TCP services, large or fast-changing IP lists, lists shared with non-AWS hosts, revocation of established connections. | You run and size instances; no HTTP-level rules; UDP servers see the proxy's address. |
 
 These combine: an NLB security group for coarse limits, nfsync lists for the fine-grained ones.
 
@@ -1097,8 +1097,8 @@ the metrics, and as stalled scale-outs or refreshes.
 
 What this setup needs that nfsync doesn't provide:
 
-- **TCP only.** No HTTP mode (no `X-Forwarded-For`, no L7 rules) and no UDP proxying; see
-  [UDP](proxy-mode.md#udp).
+- **No HTTP mode** (no `X-Forwarded-For`, no L7 rules). UDP listeners exist, but the servers
+  behind them see the proxy's address; see [UDP](proxy-mode.md#udp).
 - **No AWS integration.** nfsync doesn't read the NLB's addresses or register targets: the NLB
   subnets in the safe list and in an `nlb-subnets` list are maintained by you (the module derives
   the safe-list entry from its subnets).
